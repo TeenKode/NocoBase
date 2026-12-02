@@ -279,7 +279,7 @@ echo 'Verified live native root ACL across HTTP bridge and broker, installed-ver
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \
-  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1 --updates-web --log-web
+  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1 --updates-web --log-web --verify-web
 sudo nginx -e stderr -t -c "$work/gateway/gateway.conf"
 gateway_unit=otkrytie-v2-gateway-smoke.service
 sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
@@ -328,6 +328,42 @@ grep -F 'id="login"' "$work/status-page"
   -X POST -H 'Origin: https://127.0.0.1:18443' https://127.0.0.1:18443/_otkrytie/updates/status)" == 403 ]]
 sudo systemctl is-active --quiet otkrytie-update-status.service
 echo 'Verified actual systemd status socket and HTTPS route after TLS rotation'
+# Route through the real rotated TLS gateway, with an actual root session.
+# The installed version is refused without network access or an apply action.
+python3 - "$work/replacement.crt" "$source_dir" <<'PYTHON_VERIFY_HTTPS'
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+sys.path.insert(0, sys.argv[2])
+from update_auth import authenticate
+origin = "https://127.0.0.1:18443"
+target = os.environ["OTKRYTIE_CI_VERSION"]
+session = authenticate(os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=sys.argv[1])))
+def check(sent_origin, expected):
+    request = urllib.request.Request(origin + "/_otkrytie/updates/verify", method="POST", data=b"",
+        headers={"Origin": sent_origin, "X-Otkrytie-Origin": sent_origin,
+                 "X-Otkrytie-Version": target, "Authorization": "Bearer " + session})
+    try:
+        with opener.open(request, timeout=40) as response:
+            code, raw = response.status, response.read(4097)
+    except urllib.error.HTTPError as error:
+        with error:
+            code, raw = error.code, error.read(4097)
+    assert code == expected and len(raw) <= 4096
+    if expected == 200:
+        data = json.loads(raw)
+        assert data["state"] == "verification_refused" and data["target"] == target
+        assert data["apply_enabled"] is False
+check("https://unexpected.example", 403)
+check(origin, 200)
+PYTHON_VERIFY_HTTPS
+echo 'Verified actual HTTPS verification route, trusted Origin overwrite and live root ACL after certificate rotation'
+
 echo 'Verified TLS replacement, native authentication and persisted API records'
 # Use the existing native app and HTTPS gateway, not another installation.
 sudo python3 - "$source_dir" "$work" <<'PYTHON_MAINTENANCE'
@@ -335,12 +371,13 @@ from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from gateway_tls import read_gateway
-from maintenance_gateway import render, durable_replace
+from gateway import render_maintenance
+from maintenance_gateway import durable_replace
 directory = Path(sys.argv[2]) / "gateway"
 normal, host, settings, cert = read_gateway(directory)
 durable_replace(directory / "normal-ci.conf", normal.encode("ascii"))
 durable_replace(directory / "maintenance-ci.conf",
-                render(host, settings, cert.parent, normal).encode("ascii"))
+                render_maintenance(host, settings, cert.parent, normal).encode("ascii"))
 PYTHON_MAINTENANCE
 sudo nginx -e stderr -t -c "$work/gateway/maintenance-ci.conf"
 sudo systemctl stop "$gateway_unit"
@@ -357,7 +394,7 @@ for attempt in $(seq 1 20); do
   sleep 1
 done
 [[ "$code" == 503 ]]
-for path in / /api/departments:list /socket.io/ /api/auth:signIn; do
+for path in / /api/departments:list /socket.io/ /api/auth:signIn /_otkrytie/updates/verify; do
   [[ "$(curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 5 -s -o /dev/null -w '%{http_code}' \
     -X POST -d '{}' "$base$path")" == 503 ]]
 done
