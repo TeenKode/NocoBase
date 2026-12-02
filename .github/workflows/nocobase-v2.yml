@@ -127,6 +127,10 @@ jobs:
           python3 v2/pack-delivery.py --signed "$keydir/signed" --launcher "$RUNNER_TEMP/preview-launcher/install-preview.sh" --output "$keydir/delivery" --version "$version"
           (cd "$keydir/delivery" && sha256sum --strict -c DELIVERY.SHA256SUMS)
           bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$fp"
+          # The universal bootstrap uses this separately trusted verifier for every compatible release.
+          curl -q -fsSL --proto "=https" --proto-redir "=https" --connect-timeout 20 --max-time 90 --max-filesize 1048576 https://github.com/TeenKode/NocoBase/releases/download/v0.1.0/otkrytie-0.1.0-install.sh -o "$keydir/universal-verifier.sh"
+          printf "%s  %s\n" 5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73 "$keydir/universal-verifier.sh" | sha256sum --strict -c -
+          bash "$keydir/universal-verifier.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$fp"
           if bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$(printf '%064d' 0)"; then
             echo 'Untrusted fingerprint accepted' >&2; exit 1
           fi
