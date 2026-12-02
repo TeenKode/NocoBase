@@ -149,3 +149,6 @@ UPD-04 follow-up: native interruption rehearsal prepared using the real PostgreS
 
 
 UPD-04 follow-up: CI №105 SUCCESS, PR #32 merged, all eight injected interruption scenarios verified in native PostgreSQL. Bounded guard compatibility prepared: exact or pinned entire legacy snapshot only, with unchanged admission/marker/durability/launcher and no writes to existing guard. Unknown snapshot/protocol migration remains separate; no full reboot/power-loss claim. New CI pending, web apply disabled.
+
+
+UPD-03 follow-up: prepare broker verification bound to exact published preview ZIP size/SHA-256 and repeat metadata selection after signature/compatibility checks; reject changed or missing evidence and dangling failed-storage links. No apply admission, production delivery or web route yet. CI pending.
