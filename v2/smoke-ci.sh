@@ -12,9 +12,14 @@ pid=''
 unit=''
 gateway_unit=''
 status_fixture=0
+start_guard_fixture=0
 cleanup() {
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
+  if (( start_guard_fixture == 1 )); then
+    sudo systemctl stop otkrytie-ci-start-guard.service 2>/dev/null || true
+    sudo rm -f -- /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-start-permit.json
+  fi
   if (( status_fixture == 1 )); then
     sudo systemctl stop otkrytie-update-log.socket otkrytie-update-log.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service 2>/dev/null || true
@@ -378,6 +383,83 @@ sudo systemctl is-active --quiet otkrytie-update-log.service
 echo 'Verified independent HTTPS log read after NocoBase stop, scoped grant and revocation'
 sudo systemctl stop "$gateway_unit"
 gateway_unit=''
+# Exercise the privileged condition in a real systemd service, with no app
+# start and no writes to the synthetic database. Use a stable root-only code
+# directory independent of the current release symlink.
+for path in /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-start-permit.json \
+  /etc/otkrytie/start-guard /etc/otkrytie/update-operation.json; do
+  [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing start guard fixture' >&2; exit 1; }
+done
+start_guard_fixture=1
+sudo install -d -m 0700 /etc/otkrytie/start-guard
+# Use a dedicated protected release tree: hosted runners may own /opt.
+sudo install -d -m 0700 "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app"
+sudo ln -s "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app" /etc/otkrytie/start-guard/current
+sudo install -m 0600 "$source_dir/"{start_guard.py,update_operation.py,maintenance_gateway.py,gateway.py} /etc/otkrytie/start-guard/
+sudo tee /etc/systemd/system/otkrytie-ci-start-guard.service >/dev/null <<'UNIT'
+[Unit]
+Description=Disposable start guard integration fixture
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=www-data
+Group=www-data
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+ExecCondition=+/usr/bin/python3 -I -B /etc/otkrytie/start-guard/start_guard.py
+ExecStart=/usr/bin/true
+UNIT
+# Isolated Python ignores the script directory by default. The root-owned
+# launcher inserts only its fixed trusted directory, not user PYTHONPATH.
+sudo tee /etc/otkrytie/start-guard/launch.py >/dev/null <<'PYTHON_GUARD'
+import sys
+sys.path.insert(0, "/etc/otkrytie/start-guard")
+from pathlib import Path
+import start_guard
+start_guard.ROOT = Path("/etc/otkrytie/start-guard")
+raise SystemExit(start_guard.main())
+PYTHON_GUARD
+sudo chmod 0600 /etc/otkrytie/start-guard/launch.py
+sudo sed -i 's|start-guard/start_guard.py|start-guard/launch.py|' /etc/systemd/system/otkrytie-ci-start-guard.service
+sudo systemctl daemon-reload
+sudo systemctl start otkrytie-ci-start-guard.service
+sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
+sudo systemctl stop otkrytie-ci-start-guard.service
+sudo python3 - "$OTKRYTIE_CI_VERSION" <<'PYTHON_MARKER'
+import sys
+sys.path.insert(0, "/etc/otkrytie/start-guard")
+from pathlib import Path
+from update_operation import OperationStore
+store = OperationStore(Path("/etc/otkrytie"))
+op = store.begin("0.1.0", sys.argv[1], b"old", b"new")
+for before, after in (("prepared","isolated"),("isolated","backed_up"),("backed_up","migrating")):
+    store.advance(op, before, after)
+PYTHON_MARKER
+sudo systemctl start otkrytie-ci-start-guard.service
+! sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
+sudo python3 - <<'PYTHON_PERMIT'
+import sys
+sys.path.insert(0, "/etc/otkrytie/start-guard")
+from pathlib import Path
+import start_guard
+start_guard.ROOT = Path("/etc/otkrytie/start-guard")
+start_guard.issue()
+PYTHON_PERMIT
+sudo systemctl start otkrytie-ci-start-guard.service
+sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
+sudo test ! -e /run/otkrytie-start-permit.json
+sudo systemctl stop otkrytie-ci-start-guard.service
+sudo systemctl start otkrytie-ci-start-guard.service
+! sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
+# Only remove the disposable fixture marker created above.
+sudo rm -- /etc/otkrytie/update-operation.json
+sudo systemctl start otkrytie-ci-start-guard.service
+sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
+sudo systemctl stop otkrytie-ci-start-guard.service
+echo 'Verified systemd start guard: idle start, durable marker refusal, one-shot admission and subsequent refusal'
 # Rehearse the stopped synthetic database on the existing runner; no new container.
 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/rehearse-backup-ci.py"
 # Keep dependency source validation a mandatory gate, but run it after
