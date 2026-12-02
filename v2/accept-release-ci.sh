@@ -65,8 +65,11 @@ inside bash -ec '
   export INIT_ROOT_PASSWORD="$(sed -n "s/^Password: //p" /etc/otkrytie/initial-login.txt)"
   python3 /root/acceptance/v2/test-native-api.py "$@"
 ' create
+echo 'Restarting the entire Debian LXC'
 sudo incus restart "$instance"
 wait_for_systemd
+# systemd can reach running before the Type=simple app opens its listener.
+inside python3 /root/acceptance/v2/api-readiness.py --port 13000 --wait 180
 inside bash /root/acceptance/v2/accept-installed-lxc.sh --disposable-lxc
 inside bash -ec '
   export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
