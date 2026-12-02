@@ -391,6 +391,83 @@ class UpdateTests(unittest.TestCase):
         result = updater.plan_restore_reconciliation(marker, **dict(valid, installed="0.1.2"))
         self.assertEqual(result["next_step"], "acknowledge_storage_install")
 
+    def exercise_restore_reconcile_preflight(self, active_service=False, active_gateway=True, active_admin=False):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            etc, root, backup = (base / name for name in ("etc", "root", "backup"))
+            for directory in (etc, root, backup):
+                directory.mkdir()
+            previous = root / "releases/0.1.0/app"
+            previous.mkdir(parents=True)
+            (root / "current").symlink_to(previous)
+            marker = {"schema": 1, "operation": "a"*32, "previous": "0.1.0",
+                      "target": "0.1.2", "phase": "rollback_failed",
+                      "old_config_sha256": "b"*64, "new_config_sha256": "c"*64}
+            store = Mock()
+            store.read.return_value = marker
+            report = {"restore_reconciliation": {"assessment": "explicit_reconciliation_candidate",
+                                                  "next_step": "record_database_switch_intent"}}
+            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", False, False)
+            normal, blocked = b"previous-normal", b"previous-blocked"
+            cert = etc / "tls.crt"
+            for name, value in (("ETC", etc), ("ROOT", root)):
+                stack.enter_context(patch.object(updater, name, value))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: Path(p)))
+            stack.enter_context(patch.object(updater, "OperationStore", return_value=store))
+            stack.enter_context(patch.object(updater, "inspect_recovery", return_value=report))
+            stack.enter_context(patch.object(updater, "verify_backup"))
+            def read(path, limit):
+                path = Path(path)
+                if path == backup / "previous-gateway.conf":
+                    return normal
+                if path == etc / "gateway.conf":
+                    return blocked
+                if path == etc / "VERSION":
+                    return b"0.1.0\\n"
+                if path == cert:
+                    return b"certificate"
+                raise AssertionError(path)
+            stack.enter_context(patch.object(updater, "read_recovery_file", side_effect=read))
+            stack.enter_context(patch.object(updater, "read_gateway",
+                return_value=(None, "127.0.0.1", settings, cert)))
+            stack.enter_context(patch.object(updater, "render", return_value=blocked))
+            stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
+            stack.enter_context(patch.object(updater, "verify_previous_admin_inventory"))
+            stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+            gateway_probe = stack.enter_context(patch.object(updater, "wait_for_gateway"))
+            stack.enter_context(patch.object(updater, "restore_state",
+                return_value={"phase": "storage_staged"}))
+            stack.enter_context(patch.object(updater, "inspect_restore_resources",
+                return_value={"availability": "available", "database": "before_switch", "storage": "before_move"}))
+            def systemctl(*args, **kwargs):
+                unit = args[-1]
+                if unit == updater.SERVICE:
+                    code = 0 if active_service else 3
+                elif unit == updater.GATEWAY:
+                    code = 0 if active_gateway else 3
+                else:
+                    code = 0 if active_admin else 3
+                return SimpleNamespace(returncode=code)
+            stack.enter_context(patch.object(updater, "run", side_effect=systemctl))
+            result = updater.prepare_restore_reconciliation(marker["operation"], backup)
+            gateway_probe.assert_called_once()
+            self.assertEqual(result[-1], "record_database_switch_intent")
+
+    def test_restore_reconcile_preflight_requires_quiesced_services_and_blocked_gateway(self):
+        self.exercise_restore_reconcile_preflight()
+
+    def test_restore_reconcile_preflight_refuses_running_application(self):
+        with self.assertRaisesRegex(ValueError, "Application service must be stopped"):
+            self.exercise_restore_reconcile_preflight(active_service=True)
+
+    def test_restore_reconcile_preflight_refuses_down_gateway(self):
+        with self.assertRaisesRegex(ValueError, "Blocked gateway must be active"):
+            self.exercise_restore_reconcile_preflight(active_gateway=False)
+
+    def test_restore_reconcile_preflight_refuses_active_admin_unit(self):
+        with self.assertRaisesRegex(ValueError, "Administrative units must be stopped"):
+            self.exercise_restore_reconcile_preflight(active_admin=True)
+
     def test_restore_reconcile_journal_steps_are_sequential_and_data_free(self):
         backup = Path("/synthetic/backup")
         marker = {"phase": "rollback_failed", "operation": "a"*32}
