@@ -1,0 +1,18 @@
+[Unit]
+Description=Otkrytie dedicated HTTPS gateway
+After=network.target
+[Service]
+Type=simple
+RuntimeDirectory=otkrytie-gateway
+RuntimeDirectoryMode=0755
+ExecStartPre=/usr/sbin/nginx -e stderr -t -c /etc/otkrytie/gateway.conf
+ExecStart=/usr/sbin/nginx -e stderr -c /etc/otkrytie/gateway.conf -g 'daemon off;'
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/otkrytie-gateway
+[Install]
+WantedBy=multi-user.target

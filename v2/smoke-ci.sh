@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] || { echo 'Disposable GitHub runner only' >&2; exit 1; }
+cd "$(dirname "$0")"
+source_dir=$PWD
+version=$(cat PLATFORM_VERSION)
+[[ "$version" =~ ^2\.[0-9]+\.[0-9]+$ ]]
+work=$(sudo mktemp -d /opt/otkrytie-v2-ci.XXXXXX)
+sudo chown "$(id -u):$(id -g)" "$work"
+pid=''
+unit=''
+gateway_unit=''
+cleanup() {
+  if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
+  if [[ -n "$unit" ]]; then sudo systemctl stop "$unit" 2>/dev/null || true; fi
+  # Only this freshly created disposable CI directory, never an install path.
+  [[ "$work" == /opt/otkrytie-v2-ci.* ]] && sudo rm -rf -- "$work"
+}
+trap cleanup EXIT
+db_password=$(openssl rand -hex 24)
+root_password=$(openssl rand -hex 24)
+echo "::add-mask::$db_password"
+echo "::add-mask::$root_password"
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "CREATE ROLE otkrytie_v2_ci LOGIN PASSWORD '$db_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+sudo -u postgres createdb -T template0 -E UTF8 -O otkrytie_v2_ci otkrytie_v2_ci
+sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d otkrytie_v2_ci -c 'SHOW server_encoding' | grep -Fx UTF8
+export DB_PASSWORD="$db_password" INIT_ROOT_PASSWORD="$root_password"
+export APP_ENV_PATH="$work/runtime.env" STORAGE_PATH="$work/storage"
+python3 "$source_dir/bootstrap-app.py" --app "$work/app" --runtime "$APP_ENV_PATH" \
+  --storage "$STORAGE_PATH" --database otkrytie_v2_ci --db-user otkrytie_v2_ci --port 13002
+cd "$work/app"
+test ! -e .env
+if grep -q '^INIT_ROOT_PASSWORD=' "$APP_ENV_PATH"; then
+  echo 'Bootstrap secret remained in runtime' >&2
+  exit 1
+fi
+sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d otkrytie_v2_ci -c "SELECT to_regclass('public.departments') IS NOT NULL" | grep -Fx t
+start_server() {
+  env -u INIT_ROOT_PASSWORD -u DB_PASSWORD setsid yarn start --launch-mode node >"$work/server.log" 2>&1 &
+  pid=$!
+  for attempt in $(seq 1 120); do
+    if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13002/ -o "$work/index.html"; then
+      test -s "$work/index.html"
+      kill -0 "$pid"
+      local listeners
+      listeners="$(ss -H -ltn 'sport = :13002' | awk '{print $4}')"
+      [[ "$listeners" == '127.0.0.1:13002' ]] || { echo 'Unexpected V2 listener' >&2; return 1; }
+      return 0
+    fi
+    kill -0 "$pid" || { echo 'Server exited before readiness' >&2; return 1; }
+    sleep 2
+  done
+  echo 'Server readiness timeout' >&2
+  return 1
+}
+start_server
+echo 'V2 native startup and loopback listener passed'
+python3 "$source_dir/test-native-api.py"
+# Restart with the same external runtime configuration and database.
+kill -- "-$pid"
+wait "$pid" || true
+pid=''
+for attempt in $(seq 1 30); do
+  [[ -z "$(ss -H -ltn 'sport = :13002')" ]] && break
+  sleep 1
+done
+start_server
+python3 "$source_dir/test-native-api.py" --verify-restart
+echo 'V2 restart and persisted department checks passed'
+kill -- "-$pid"
+wait "$pid" || true
+pid=''
+for attempt in $(seq 1 30); do
+  [[ -z "$(ss -H -ltn 'sport = :13002')" ]] && break
+  sleep 1
+done
+python3 "$source_dir/configure-plugins.py" --app "$PWD"
+# Exercise the candidate service's exact write exceptions on the installed V2
+# tree. No broad writable release directory, no root application process.
+generated=(tsconfig.paths.json node_modules/@nocobase/app/dist/client/index.html node_modules/@nocobase/app/dist/client/index.html.tpl)
+for path in "${generated[@]}"; do
+  [[ -f "$path" && ! -L "$path" ]] || { echo "Missing generated file: $path" >&2; exit 1; }
+done
+sudo chown -hR root:root "$PWD"
+sudo chmod -R a+rX,go-w "$PWD"
+for path in "${generated[@]}"; do
+  sudo chown "$(id -u):$(id -g)" "$path"
+  sudo chmod 0644 "$path"
+done
+sudo chown "root:$(id -g)" "$APP_ENV_PATH"
+sudo chmod 0640 "$APP_ENV_PATH"
+unit=otkrytie-v2-smoke.service
+sudo systemd-run --unit="$unit" --uid="$(id -u)" --gid="$(id -g)" \
+  --working-directory="$PWD" \
+  --setenv="PATH=$PATH" --setenv="HOME=$STORAGE_PATH" \
+  --setenv="APP_ENV_PATH=$APP_ENV_PATH" --setenv="STORAGE_PATH=$STORAGE_PATH" \
+  --setenv=APP_HOST=127.0.0.1 --setenv=APP_PORT=13002 --setenv=APP_ENV=production \
+  --property=ProtectSystem=strict --property=ProtectHome=yes --property=PrivateTmp=yes \
+  --property=NoNewPrivileges=yes --property=UMask=0077 --property=KillMode=control-group \
+  --property=CapabilityBoundingSet= \
+  --property="ReadWritePaths=$STORAGE_PATH $PWD/${generated[0]} $PWD/${generated[1]} $PWD/${generated[2]}" \
+  "$(command -v node)" "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" start --launch-mode node
+ready=0
+for attempt in $(seq 1 120); do
+  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13002/ -o "$work/index.html"; then
+    test -s "$work/index.html"
+    sudo systemctl is-active --quiet "$unit"
+    ready=1
+    break
+  fi
+  if sudo systemctl is-failed --quiet "$unit"; then
+    echo 'Restricted systemd service failed; inspect permission diagnostics' >&2
+    # No raw runtime journal export: startup logs may contain credentials.
+    exit 1
+  fi
+  sleep 2
+done
+[[ "$ready" == 1 ]] || { echo 'Restricted systemd service readiness timeout' >&2; exit 1; }
+[[ "$(ss -H -ltn 'sport = :13002' | awk '{print $4}')" == '127.0.0.1:13002' ]]
+python3 "$source_dir/test-native-api.py" --verify-restart
+echo 'Restricted non-root systemd startup and persisted API checks passed'
+# Test the actual HTTPS proxy against the protected native service.
+sudo install -d -m 0700 "$work/gateway"
+sudo install -d -m 0755 "$work/nginx-run"
+sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13002 \
+  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1
+sudo nginx -e stderr -t -c "$work/gateway/gateway.conf"
+gateway_unit=otkrytie-v2-gateway-smoke.service
+sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
+  --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+  --property="ReadWritePaths=$work/nginx-run" \
+  /usr/sbin/nginx -e stderr -c "$work/gateway/gateway.conf" -g 'daemon off;'
+# Copy only the public certificate for the unprivileged client.
+sudo install -m 0644 "$work/gateway/tls.crt" "$work/trusted.crt"
+curl --noproxy '*' --cacert "$work/trusted.crt" --retry 5 --retry-connrefused \
+  --retry-delay 1 --max-time 10 -fsS https://127.0.0.1:18443/ -o "$work/index.html"
+NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/test-native-api.py" --verify-restart
+[[ "$(curl --noproxy '*' --cacert "$work/trusted.crt" -s -o /dev/null -w '%{http_code}' \
+  -H 'Host: unexpected.example.test' https://127.0.0.1:18443/)" == 421 ]]
+echo 'Verified HTTPS gateway and native authentication passed'
+sudo systemctl stop "$gateway_unit"
+gateway_unit=''
+sudo systemctl stop "$unit"
+unit=''
+# Keep dependency source validation a mandatory gate, but run it after
+# native tests so an unresolved source cannot hide runtime regressions.
+# Only public dependency metadata; never export .env, app storage or logs.
+metadata_dir="$RUNNER_TEMP/nocobase-v2-dependencies"
+mkdir -p "$metadata_dir"
+python3 "$source_dir/check-dependency-metadata.py" package.json yarn.lock
+install -m 0644 package.json yarn.lock "$metadata_dir/"
+(cd "$metadata_dir" && sha256sum package.json yarn.lock > SHA256SUMS)
+

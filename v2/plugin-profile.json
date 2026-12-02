@@ -1,0 +1,86 @@
+{
+  "platformVersion": "2.2.53",
+  "groups": {
+    "core": [
+      "acl",
+      "users",
+      "auth",
+      "data-source-main",
+      "data-source-manager",
+      "ui-schema-storage",
+      "client",
+      "flow-engine",
+      "system-settings",
+      "departments",
+      "error-handler",
+      "user-data-sync"
+    ],
+    "registries": [
+      "collection-tree",
+      "block-tree",
+      "field-formula",
+      "field-sequence",
+      "field-sort",
+      "multi-keyword-filter",
+      "graph-collection-manager"
+    ],
+    "interface": [
+      "block-grid-card",
+      "block-list",
+      "block-markdown",
+      "block-template",
+      "block-workbench",
+      "block-multi-step-form",
+      "form-drafts",
+      "calendar",
+      "kanban",
+      "gantt",
+      "theme-editor",
+      "localization",
+      "mobile",
+      "ui-layout",
+      "ui-templates"
+    ],
+    "documents": [
+      "file-manager",
+      "action-import",
+      "action-export",
+      "action-bulk-edit",
+      "action-bulk-update",
+      "action-print",
+      "async-task-manager"
+    ],
+    "analytics": [
+      "data-visualization",
+      "data-visualization-echarts"
+    ],
+    "automation": [
+      "workflow",
+      "workflow-action-trigger",
+      "workflow-custom-action-trigger",
+      "workflow-aggregate",
+      "workflow-date-calculation",
+      "workflow-delay",
+      "workflow-loop",
+      "workflow-variable",
+      "workflow-manual",
+      "workflow-cc",
+      "workflow-parallel",
+      "workflow-notification",
+      "notification-manager",
+      "notification-in-app-message"
+    ],
+    "maintenance": [
+      "backups",
+      "logger",
+      "api-doc",
+      "api-keys"
+    ]
+  },
+  "disabled": [
+    "ai",
+    "ai-gigachat",
+    "mcp-server",
+    "public-forms"
+  ]
+}

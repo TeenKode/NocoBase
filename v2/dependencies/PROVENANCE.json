@@ -1,0 +1,17 @@
+{
+  "platformVersion": "2.2.53",
+  "sourceRun": 46772071844,
+  "sourceCommit": "509339a8c33d1395d26f0e3c43539e69effb8df5",
+  "artifactId": 15552058567,
+  "artifactSha256": "acf25053e8594e2ca3cd183a76da534e5804124520282e93dfd127bd90d62f0b",
+  "resolvedSources": 896,
+  "npmRegistrySources": 895,
+  "sheetJsSources": 1,
+  "gitBlobs": {
+    "package.json": "af37d6355c0e3d9ac32dad3b2cc7a08c843fc8c0",
+    "yarn.lock": "14add97166968c243d37a19942b000e9da6cdbd2"
+  },
+  "frozenVerifiedRun": 46772721632,
+  "sourceRepository": "TeenKode/NocoBaseOtkrytie",
+  "importedFromCommit": "c454c92c77129baec86694d6f58123f3345a8155"
+}

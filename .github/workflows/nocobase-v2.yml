@@ -1,0 +1,76 @@
+name: Native V2 validation
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v2-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-v2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: npm install --global yarn@1.22.22
+      - name: Validate installer guards and dependency checks
+        run: |
+          for script in v2/*.sh; do bash -n "$script"; done
+          python3 v2/test-install-preflight.py
+          python3 v2/test-dependency-metadata.py
+          python3 v2/test-plugin-profile.py
+          python3 v2/test-locked-dependencies.py
+          python3 v2/test-bootstrap-app.py
+          python3 v2/test-gateway.py
+      - name: Start native PostgreSQL 17
+        run: |
+          if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
+            # Ubuntu Noble does not ship PostgreSQL 17 in its default repositories.
+            key="$(mktemp)"
+            curl --fail --silent --show-error --location --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+            fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="fpr" && !seen++ {print $10}')"
+            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            sudo install -m 0644 "$key" /usr/share/keyrings/postgresql-pgdg.asc
+            rm -f "$key"
+            echo 'deb [signed-by=/usr/share/keyrings/postgresql-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/otkrytie-pgdg.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17
+          fi
+          while read -r version cluster; do
+            sudo pg_ctlcluster "$version" "$cluster" stop
+          done < <(pg_lsclusters --no-header | awk '$4 ~ /^online/ {print $1, $2}')
+          if ! pg_lsclusters --no-header | awk '$1 == 17 && $2 == "main" {found=1} END {exit !found}'; then
+            sudo pg_createcluster 17 main --port 5432
+          fi
+          sudo pg_conftool 17 main set port 5432
+          sudo pg_ctlcluster 17 main start
+          sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -c "SHOW server_version_num" | grep -E '^17[0-9]{4}$'
+      - name: Ensure native nginx is available
+        run: |
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
+      - name: Verify repository dependency snapshot
+        run: |
+          cd v2/dependencies
+          sha256sum -c SHA256SUMS
+          python3 ../check-dependency-metadata.py package.json yarn.lock
+      - name: Install and smoke-test NocoBase V2 on native PostgreSQL
+        run: bash v2/smoke-ci.sh
+      - name: Save public dependency manifest and lockfile for review
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocobase-v2-dependencies
+          path: ${{ runner.temp }}/nocobase-v2-dependencies/
+          if-no-files-found: error
+          retention-days: 7
