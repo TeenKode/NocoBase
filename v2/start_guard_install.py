@@ -109,13 +109,13 @@ def dropin_contents(launcher=LAUNCHER_PATH):
     if (not isinstance(launcher, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", launcher)
             or ".." in Path(launcher).parts):
         raise ValueError("Invalid start guard launcher path")
-    return (f"[Service]\\nExecCondition=+{PYTHON} -I -B {launcher}\\n").encode("ascii")
+    return ("[Service]" + chr(10) + f"ExecCondition=+{PYTHON} -I -B {launcher}" + chr(10)).encode("ascii")
 
 
 def install_dropin(unit="otkrytie.service", *, systemd_dir=SYSTEMD,
                    launcher=LAUNCHER_PATH):
     """Create one immutable systemd drop-in without replacing foreign config."""
-    if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+\\.service", unit):
+    if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+[.]service", unit):
         raise ValueError("Invalid systemd service name")
     systemd_dir = Path(systemd_dir)
     start_guard.protected_directory(systemd_dir)
