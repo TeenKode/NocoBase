@@ -441,7 +441,7 @@ start_guard_install.install_dropin(
     launcher="/etc/otkrytie/start-guard/fixture-launch.py")
 PYTHON_DROPIN
 sudo systemctl daemon-reload
-condition="$(sudo systemctl show --property=ExecCondition --value otkrytie-ci-start-guard.service)"
+condition="$(sudo systemctl show --property=ExecConditionEx --value otkrytie-ci-start-guard.service)"
 sudo /usr/bin/python3 -I -B - "$source_dir" "$condition" <<'PYTHON_VERIFY_DROPIN'
 import sys
 sys.path.insert(0, sys.argv[1])
