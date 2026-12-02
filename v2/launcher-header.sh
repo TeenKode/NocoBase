@@ -5,15 +5,21 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset PYTHONPATH PYTHONHOME BASH_ENV ENV
-mode="$1"
+mode="${1:-}"
 [[ $# == 4 && ( "$mode" == --install || "$mode" == --verify-only ) ]] || {
-  echo 'Usage: bash install-preview.sh --install|--verify-only ARTIFACT.zip VERSION TRUSTED_KEY_SHA256' >&2
+  echo 'Usage: bash install-preview.sh --install|--verify-only ARTIFACT.zip|--release VERSION TRUSTED_KEY_SHA256' >&2
   exit 2
 }
-artifact="$(realpath -e -- "$2")"
 version="$3"
 fingerprint="$4"
-[[ -f "$artifact" && ! -L "$2" && "$version" =~ ^0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ && "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || {
+if [[ "$2" == --release ]]; then
+  source_args=(--release)
+else
+  artifact="$(realpath -e -- "$2")"
+  [[ -f "$artifact" && ! -L "$2" ]] || exit 2
+  source_args=(--artifact-zip "$artifact")
+fi
+[[ "$version" =~ ^0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ && "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || {
   echo 'Invalid artifact, version or independently trusted fingerprint' >&2
   exit 2
 }
