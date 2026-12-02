@@ -111,6 +111,23 @@ class WebStatusTests(unittest.TestCase):
             auth.assert_not_called()
             snapshot.assert_not_called()
 
+    def test_release_check_is_explicit_and_authorized(self):
+        with patch.object(web, "root_authorized", return_value=True), \
+             patch.object(web, "snapshot", return_value={"schema": 1}) as snapshot, \
+             patch.object(web, "check_preview", return_value={"state": "newer"}) as check:
+            self.assertEqual(exchange()[0], 200)
+            check.assert_not_called()
+            code, _, result = exchange(path=web.RELEASE_ROUTE)
+            self.assertEqual(code, 200)
+            self.assertEqual(result["state"], "newer")
+            check.assert_called_once_with()
+            snapshot.assert_called_once_with()
+        with patch.object(web, "root_authorized", return_value=False), \
+             patch.object(web, "check_preview") as check:
+            self.assertEqual(exchange(path=web.RELEASE_ROUTE)[0], 403)
+            self.assertEqual(exchange(method="GET", path=web.RELEASE_ROUTE)[0], 405)
+            check.assert_not_called()
+
     def test_errors_are_sanitized(self):
         with patch.object(web, "root_authorized", return_value=True), \
              patch.object(web, "snapshot", side_effect=OSError("/private/path")):

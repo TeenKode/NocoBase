@@ -29,6 +29,7 @@ function clear() {
   token = null;
   for (const id of ["version","consistency","checked","history-message"]) setText(id,"—");
   for (const id of ["services","disk","history"]) byId(id).replaceChildren();
+  clearRelease();
   form.reset();
 }
 function render(data) {
@@ -59,6 +60,34 @@ function render(data) {
   }
   byId("login-panel").hidden = true;
   dashboard.hidden = false;
+}
+function clearRelease() {
+  setText("release-state","Проверка не выполнялась.");
+  for (const id of ["release-version","release-checked","release-notes"]) setText(id,"");
+}
+async function checkRelease() {
+  clearRelease();
+  setText("release-state","Проверяем GitHub…");
+  try {
+    const response = await fetch("/_otkrytie/updates/releases", {
+      method:"POST",headers:{Authorization:"Bearer "+token},credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(35000)
+    });
+    if (response.status === 403) {clear();throw new Error("Требуется действующая роль root. Войдите снова.");}
+    if (!response.ok) throw new Error("Проверка релизов временно недоступна.");
+    const data = await response.json();
+    if (data.schema !== 1) throw new Error("Неизвестный формат сведений о релизе.");
+    const labels = {newer:"Найден более новый Preview",no_newer:"Более новых Preview не найдено",no_preview:"Опубликованных Preview нет",installed_unknown:"Установленная версия неизвестна",unavailable:"Не удалось проверить GitHub"};
+    setText("release-state",labels[data.state] ?? "Не удалось проверить GitHub");
+    setText("release-checked","Проверено: "+formatTime(data.checked_at));
+    if (data.release) {
+      setText("release-version",data.release.version);
+      setText("release-notes",data.release.notes ?? "");
+    }
+    message.textContent = "Проверка сведений о релизах завершена.";
+  } catch(error) {
+    if (token) setText("release-state","Проверка не выполнена.");
+    throw error;
+  }
 }
 async function refresh() {
   const response = await fetch("/_otkrytie/updates/status", {
@@ -101,4 +130,5 @@ form.addEventListener("submit", event => {
   });
 });
 byId("refresh").addEventListener("click", () => run(refresh));
+byId("check-release").addEventListener("click", () => run(checkRelease));
 byId("logout").addEventListener("click", () => {clear();message.textContent="Локальная сессия панели очищена.";});

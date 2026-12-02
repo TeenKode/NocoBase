@@ -15,9 +15,11 @@ import socketserver
 # Reuse the existing native ACL check, not the TLS handler or its permissions.
 from gateway_tls_web import root_authorized
 from update_status import snapshot
+from release_metadata import check_preview
 
 PAGE = "/_otkrytie/updates"
 ROUTE = PAGE + "/status"
+RELEASE_ROUTE = PAGE + "/releases"
 STATIC = {PAGE: ("update-web.html", "text/html; charset=utf-8"),
           PAGE + "/client.js": ("update-web.js", "text/javascript; charset=utf-8"),
           PAGE + "/style.css": ("update-web.css", "text/css; charset=utf-8")}
@@ -73,7 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         resource = STATIC.get(self.path)
         if resource is None:
-            return self.result(405 if self.path == ROUTE else 404, "Запрос отклонён")
+            return self.result(405 if self.path in (ROUTE, RELEASE_ROUTE) else 404, "Запрос отклонён")
         name, content_type = resource
         try:
             with Path(__file__).with_name(name).open("rb") as stream:
@@ -85,10 +87,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_OPTIONS(self):
-        self.result(405 if self.path in (ROUTE, *STATIC) else 404, "Запрос отклонён")
+        self.result(405 if self.path in (ROUTE, RELEASE_ROUTE, *STATIC) else 404, "Запрос отклонён")
 
     def do_POST(self):
-        if self.path != ROUTE:
+        if self.path not in (ROUTE, RELEASE_ROUTE):
             return self.result(404, "Страница не найдена")
         origin = self.single_header("Origin")
         expected = self.single_header("X-Otkrytie-Origin")
@@ -101,7 +103,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not authorization or not root_authorized(authorization):
             return self.result(403, "Требуется действующая роль root")
         try:
-            data = snapshot()
+            data = check_preview() if self.path == RELEASE_ROUTE else snapshot()
         except (OSError, ValueError, RuntimeError):
             return self.result(503, "Диагностика временно недоступна")
         self.respond(200, data)
