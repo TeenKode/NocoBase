@@ -448,7 +448,7 @@ def check_rollback_start_readiness(directory, marker, *, migration_started):
     migration could have started from its live control flow or a validated
     pre-migration recovery candidate, never from a user request.
     """
-    if marker["phase"] != "rolling_back" or type(migration_started) is not bool:
+    if marker["phase"] not in ("rolling_back", "rollback_failed") or type(migration_started) is not bool:
         raise ValueError("Invalid rollback startup context")
     backup_identity(directory, marker)
     progress = restore_state(directory, marker)
@@ -1134,6 +1134,214 @@ def inspect_recovery(operation, backup):
             "automatic_replay_allowed": False}
 
 
+
+def verify_previous_admin_inventory(backup, settings):
+    flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+    evidence = json.loads(read_recovery_file(backup / "previous-admin-units.json", 4096),
+                          object_pairs_hook=unique_object)
+    names = {name for group, enabled in zip(ADMIN_UNITS, flags) if enabled for name in group}
+    if not isinstance(evidence, dict) or set(evidence) != names:
+        raise ValueError("Previous administrative unit inventory mismatch")
+    for group, enabled in zip(ADMIN_UNITS, flags):
+        for name in group:
+            path = UNITS / name
+            if enabled:
+                if digest(read_recovery_file(path, 65536)) != evidence[name]:
+                    raise ValueError("Previous administrative unit changed")
+            elif path.exists() or path.is_symlink():
+                raise ValueError("Unexpected administrative unit before restore reconciliation")
+        if enabled:
+            run("systemctl", "is-enabled", "--quiet", group[1])
+    return flags
+
+
+def prepare_restore_reconciliation(operation, backup):
+    """Revalidate every prerequisite before one explicit restore step."""
+    report = inspect_recovery(operation, backup)
+    if report["restore_reconciliation"]["assessment"] != "explicit_reconciliation_candidate":
+        raise ValueError("Restore evidence requires manual review")
+    store = OperationStore(protected(ETC))
+    marker = store.read()
+    if marker is None or marker["operation"] != operation or marker["phase"] not in ("rolling_back", "rollback_failed"):
+        raise ValueError("Restore operation is not recoverable")
+    backup = protected(backup)
+    verify_backup(backup, marker)
+    current = ROOT / "current"
+    previous = ROOT / "releases" / marker["previous"] / "app"
+    protected(previous)
+    if (not current.is_symlink() or current.resolve(strict=True) != previous
+            or not previous.is_dir()):
+        raise ValueError("Previous release is not active")
+    installed = read_recovery_file(ETC / "VERSION", 64).decode("ascii").strip()
+    if installed not in (marker["previous"], marker["target"]):
+        raise ValueError("Installed version differs from the operation")
+    normal = read_recovery_file(backup / "previous-gateway.conf", 16384)
+    _, host, settings, cert = read_gateway(ETC, rendered=normal.decode("ascii"))
+    blocked = render(host, settings, cert.parent, normal.decode("ascii")).encode("ascii")
+    if read_recovery_file(ETC / "gateway.conf", 16384) != blocked:
+        raise ValueError("Previous gateway is not in its exact blocked configuration")
+    certificate = leaf_der(read_recovery_file(cert, 256 * 1024))
+    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
+        raise ValueError("Application service must be stopped before restore reconciliation")
+    if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
+        raise ValueError("Blocked gateway must be active during restore reconciliation")
+    flags = verify_previous_admin_inventory(backup, settings)
+    # Previous administrative units may have been restarted by systemd after
+    # a reboot. Keep the public gateway blocked, then stop the verified old
+    # socket/service pairs before touching PostgreSQL or storage.
+    for group, enabled in zip(ADMIN_UNITS, flags):
+        if enabled:
+            stop_admin_group(group)
+    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
+        raise ValueError("Application service became active during restore reconciliation")
+    for group in ADMIN_UNITS:
+        for name in group:
+            if run("systemctl", "is-active", "--quiet", name, check=False).returncode == 0:
+                raise ValueError("Administrative units remain active after quiescing")
+    verify_installed_start_guard()
+    wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
+    progress = restore_state(backup, marker)
+    if progress is None:
+        raise ValueError("Restore progress is missing; manual review required")
+    resources = inspect_restore_resources(backup, marker)
+    if resources["availability"] != "available":
+        raise ValueError("Restore resource identities are unavailable")
+    action = report["restore_reconciliation"]["next_step"]
+    if RESTORE_RECONCILIATION.get((progress["phase"], resources["database"], resources["storage"])) != action:
+        raise ValueError("Restore evidence changed during reconciliation preflight")
+    return marker, backup, progress, resources, action
+
+
+def require_restore_resources(backup, marker, database, storage):
+    observed = inspect_restore_resources(backup, marker)
+    if (observed["availability"] != "available"
+            or observed["database"] != database or observed["storage"] != storage):
+        raise ValueError("Restore resource identities changed before operation")
+    return observed
+
+
+def apply_restore_reconciliation_step(backup, marker, progress, resources, action):
+    """Perform exactly one verified restore step; never start the app."""
+    phase = progress["phase"]
+    database, storage = resources["database"], resources["storage"]
+    transitions = {
+        "record_database_switch_intent": ("storage_staged", "database_switch_pending", "switch_database"),
+        "acknowledge_database_switch": ("database_switch_pending", "database_switched", "record_storage_move_intent"),
+        "record_storage_move_intent": ("database_switched", "storage_move_pending", "move_old_storage"),
+        "acknowledge_storage_move": ("storage_move_pending", "storage_moved", "record_storage_install_intent"),
+        "record_storage_install_intent": ("storage_moved", "storage_install_pending", "install_restored_storage"),
+        "acknowledge_storage_install": ("storage_install_pending", "storage_installed", "finalize_staging"),
+    }
+    if action in transitions:
+        expected, next_phase, next_step = transitions[action]
+        if phase != expected:
+            raise ValueError("Restore journal changed before reconciliation")
+        expected_resources = {
+            "record_database_switch_intent": ("before_switch", "before_move"),
+            "acknowledge_database_switch": ("after_switch", "before_move"),
+            "record_storage_move_intent": ("after_switch", "before_move"),
+            "acknowledge_storage_move": ("after_switch", "between_moves"),
+            "record_storage_install_intent": ("after_switch", "between_moves"),
+            "acknowledge_storage_install": ("after_switch", "after_install"),
+        }[action]
+        if (database, storage) != expected_resources:
+            raise ValueError("Restore resources changed before journal reconciliation")
+        advance_restore(backup, marker, expected, next_phase)
+        return {"action": action, "restore_phase": next_phase, "next_step": next_step, "data_mutated": False}
+
+    if action == "switch_database":
+        if (phase, database, storage) != ("database_switch_pending", "before_switch", "before_move"):
+            raise ValueError("Database switch evidence changed")
+        require_restore_resources(backup, marker, "before_switch", "before_move")
+        sessions = postgres("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname IN "
+                            "('otkrytie','otkrytie_restore') AND pid <> pg_backend_pid()",
+                            capture_output=True, text=True).stdout.strip()
+        if sessions != "0":
+            raise ValueError("Database switch refused while application database sessions remain")
+        postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
+                 "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
+                 "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
+        observed = inspect_restore_resources(backup, marker)
+        if (observed["availability"] != "available" or observed["database"] != "after_switch"
+                or observed["storage"] != "before_move"):
+            raise ValueError("Database switch result does not match the captured identity")
+        return {"action": action, "restore_phase": phase,
+                "observed_database": observed["database"], "data_mutated": True,
+                "next_step": "acknowledge_database_switch"}
+
+    if action == "move_old_storage":
+        if (phase, database, storage) != ("storage_move_pending", "after_switch", "before_move"):
+            raise ValueError("Old storage move evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "before_move")
+        live, failed = DATA / "storage", DATA / "storage.failed"
+        if live.is_symlink() or not live.is_dir() or live.is_mount() or failed.exists() or failed.is_symlink():
+            raise ValueError("Live storage layout changed before move")
+        live.rename(failed)
+        sync_directory(DATA)
+        observed = inspect_restore_resources(backup, marker)
+        if (observed["availability"] != "available" or observed["database"] != "after_switch"
+                or observed["storage"] != "between_moves"):
+            raise ValueError("Old storage move result does not match the captured identity")
+        return {"action": action, "restore_phase": phase,
+                "observed_storage": observed["storage"], "data_mutated": True,
+                "next_step": "acknowledge_storage_move"}
+
+    if action == "install_restored_storage":
+        if (phase, database, storage) != ("storage_install_pending", "after_switch", "between_moves"):
+            raise ValueError("Restored storage installation evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "between_moves")
+        staging = DATA.parent / (".otkrytie-restore-" + marker["operation"])
+        source, live = staging / "storage", DATA / "storage"
+        if (staging.is_symlink() or not staging.is_dir() or source.is_symlink()
+                or not source.is_dir() or source.is_mount() or live.exists() or live.is_symlink()):
+            raise ValueError("Restored storage staging layout changed")
+        source.rename(live)
+        sync_directory(DATA)
+        sync_directory(staging)
+        observed = inspect_restore_resources(backup, marker)
+        if (observed["availability"] != "available" or observed["database"] != "after_switch"
+                or observed["storage"] != "after_install"):
+            raise ValueError("Restored storage result does not match the captured identity")
+        return {"action": action, "restore_phase": phase,
+                "observed_storage": observed["storage"], "data_mutated": True,
+                "next_step": "acknowledge_storage_install"}
+
+    if action == "finalize_staging":
+        if (phase, database, storage) != ("storage_installed", "after_switch", "after_install"):
+            raise ValueError("Restore staging finalization evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "after_install")
+        staging = DATA.parent / (".otkrytie-restore-" + marker["operation"])
+        if staging.exists() or staging.is_symlink():
+            protected(staging)
+            info = staging.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != BACKUP_OWNER
+                    or info.st_mode & 0o077 or staging.is_mount() or any(staging.iterdir())):
+                raise ValueError("Restore staging is not an empty protected directory")
+            staging.rmdir()
+            sync_directory(DATA.parent)
+        advance_restore(backup, marker, "storage_installed", "complete")
+        return {"action": action, "restore_phase": "complete", "next_step": "verify_rollback_start_readiness", "data_mutated": False}
+
+    if action == "verify_rollback_start_readiness":
+        check_rollback_start_readiness(backup, marker, migration_started=True)
+        return {"action": action, "restore_phase": "complete",
+                "restore_complete": True, "application_started": False,
+                "requires_explicit_rollback_completion": True, "data_mutated": False,
+                "next_step": "complete_rollback"}
+
+    raise ValueError("Unsupported restore reconciliation action")
+
+
+def reconcile_restore(operation, backup):
+    """Explicit one-step restore reconciliation. No application start or gateway reopen."""
+    marker, backup, progress, resources, action = prepare_restore_reconciliation(operation, backup)
+    result = apply_restore_reconciliation_step(backup, marker, progress, resources, action)
+    result.update({"operation": operation,
+                   "next_invocation_required": result.get("next_step") != "complete_rollback"})
+    return result
+
+
 def recover_before_migration(operation, backup):
     """Explicitly restore availability of the OLD app, never restore data.
 
@@ -1260,6 +1468,7 @@ def main():
     recovery.add_argument("--recover-terminal", metavar="OPERATION_ID")
     recovery.add_argument("--inspect-recovery", metavar="OPERATION_ID", help="Read-only recovery evidence check")
     recovery.add_argument("--recover-before-migration", metavar="OPERATION_ID", help="Explicit recovery of old release before migration only")
+    recovery.add_argument("--reconcile-restore", metavar="OPERATION_ID", help="Perform exactly one evidence-checked restore reconciliation step")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
@@ -1267,7 +1476,7 @@ def main():
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration
+    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore
     if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
         parser.error("Choose a version to update or exactly one recovery command")
     if os.geteuid() != 0:
@@ -1285,6 +1494,9 @@ def main():
                                  ensure_ascii=False, indent=2))
             elif args.recover_before_migration:
                 recover_before_migration(args.recover_before_migration, args.backup_dir)
+            elif args.reconcile_restore:
+                print(json.dumps(reconcile_restore(args.reconcile_restore, args.backup_dir),
+                                 ensure_ascii=False, indent=2))
             elif args.recover_terminal:
                 recover_terminal(args.recover_terminal, args.backup_dir)
             else:

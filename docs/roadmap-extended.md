@@ -137,3 +137,6 @@
 | Подписанные выпуски, HTTPS и веб-загрузка CRT/KEY | 0.1.0 | CI выпуска подтверждён, отдельная приёмка владельцем открыта |
 
 Следующий шаг: UPD-03/04 — безопасный maintenance gate и актуальные полномочия, затем broker, устойчивое состояние и журнал. Read-only часть UPD-02 подтверждена CI №51; допуск применения отдельно. Не возвращаться к автономному комплекту автоматически. Старый репозиторий не изменять.
+
+
+UPD-04 follow-up: implemented explicit `--reconcile-restore` one step per invocation. Strict preflight (verified backup/identity, previous current pointer, blocked HTTP 503 gateway, stopped app service, unit inventory and enabled state; stop verified previous admin units behind blocked gateway, exact start guard); DB switch checks no active sessions; storage renames require matching captured identities; journal transitions are acknowledged separately after physical actions; staging cleanup only when empty. It never starts the app or opens gateway. Final `complete_rollback` handoff is intentionally not implemented. CI for PR #30 and Proxmox acceptance pending.
