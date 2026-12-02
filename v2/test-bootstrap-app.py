@@ -23,11 +23,13 @@ class BootstrapTests(unittest.TestCase):
                 mod.fresh_paths(app, runtime, runtime)
 
     def test_reject_bad_inputs(self):
-        mod.validate_inputs("otkrytie", "otkrytie", 13000, "a" * 48, "b" * 48)
-        for args in (("bad;sql", "user", 13000, "a"*48, "b"*48),
-                     ("db", "user", 0, "a"*48, "b"*48),
-                     ("db", "user", 13000, "short", "b"*48),
-                     ("db", "user", 13000, "a"*48, "a"*48)):
+        mod.validate_inputs("otkrytie", "otkrytie", 13000, "a" * 48, "School_admin", "Пароль #1234")
+        for args in (("bad;sql", "user", 13000, "a"*48, "School_admin", "b"*48),
+                     ("db", "user", 0, "a"*48, "School_admin", "b"*48),
+                     ("db", "user", 13000, "short", "School_admin", "b"*48),
+                     ("db", "user", 13000, "a"*48, "School_admin", "a"*48),
+                     ("db", "user", 13000, "a"*48, "bad;user", "safe-password"),
+                     ("db", "user", 13000, "a"*48, "School_admin", "too\nshort")):
             with self.assertRaises(ValueError):
                 mod.validate_inputs(*args)
 
@@ -39,16 +41,13 @@ class BootstrapTests(unittest.TestCase):
                 self.assertNotIn(key, env)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "runtime.env"
-            values = mod.runtime_values("db", "user", 13000, "a"*48, "b"*48)
+            values = mod.runtime_values("db", "user", 13000, "a"*48, "School_admin")
             mod.write_runtime(path, values)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(FileExistsError):
                 mod.write_runtime(path, values)
-            key = values["APP_KEY"]
-            del values["INIT_ROOT_PASSWORD"]
-            mod.write_runtime(path, values, replace=True)
             self.assertNotIn("INIT_ROOT_PASSWORD", path.read_text())
-            self.assertIn("APP_KEY=" + key, path.read_text())
+            self.assertIn("INIT_ROOT_USERNAME=School_admin\n", path.read_text())
 
     def test_database_gate(self):
         with patch.object(mod, "checked", return_value="db|user|UTF8|170007|true|false|0\n"):

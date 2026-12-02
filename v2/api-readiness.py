@@ -2,14 +2,13 @@
 import argparse
 import ipaddress
 import json
-import os
 from pathlib import Path
-import re
 import ssl
-import stat
 import time
 import urllib.error
 import urllib.request
+
+from initial_login import read_login
 
 class NotReady(Exception):
     pass
@@ -82,21 +81,9 @@ def wait_ready(opener, base, seconds):
                 raise ValueError("Native API readiness timeout") from None
             time.sleep(min(2, max(0, deadline - time.monotonic())))
 
-def initial_password(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-            raise ValueError("Initial login must be a protected root-owned file")
-        raw = stream.read(4097)
-    match = re.fullmatch(rb"Username: nocobase\nPassword: ([a-f0-9]{48})\n", raw)
-    if not match:
-        raise ValueError("Unexpected initial login file")
-    return match[1].decode()
-
-def verify_login(opener, base, password):
+def verify_login(opener, base, username, password):
     status, doc = request(opener, base, "auth:signIn",
-                          {"account": "nocobase", "password": password})
+                          {"account": username, "password": password})
     data = doc.get("data")
     token = data.get("token") if isinstance(data, dict) else None
     if status != 200 or not isinstance(token, str) or not token:
@@ -118,7 +105,7 @@ def main():
     opener, base = client(a.host, a.port, a.ca)
     wait_ready(opener, base, a.wait)
     if a.initial_login:
-        verify_login(opener, base, initial_password(a.initial_login))
+        verify_login(opener, base, *read_login(a.initial_login))
         print("Verified HTTPS, native administrator authentication and guest ACL")
     else:
         print("Native API ready; guest ACL enforced")

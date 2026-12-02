@@ -11,7 +11,8 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
+
+from initial_login import DEFAULT_USERNAME, valid_password, valid_username
 
 HERE = Path(__file__).resolve().parent
 
@@ -49,15 +50,16 @@ def checked(command, cwd, env, stage, timeout=600):
         raise RuntimeError(f"{stage} failed (exit {result.returncode})")
     return result.stdout
 
-def validate_inputs(database, user, port, db_password, root_password):
+def validate_inputs(database, user, port, db_password, root_username, root_password):
     for value in (database, user):
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", value):
             raise ValueError("Invalid PostgreSQL identifier")
     if not 1024 <= port <= 65535:
         raise ValueError("Invalid application port")
-    for value in (db_password, root_password):
-        if not re.fullmatch(r"[a-f0-9]{32,128}", value):
-            raise ValueError("Expected generated hexadecimal secret")
+    if not re.fullmatch(r"[a-f0-9]{32,128}", db_password):
+        raise ValueError("Expected generated hexadecimal database secret")
+    if not valid_username(root_username) or not valid_password(root_password):
+        raise ValueError("Invalid initial administrator credentials")
     if db_password == root_password:
         raise ValueError("Database and initial administrator secrets must differ")
 
@@ -83,7 +85,7 @@ def verify_empty_db(database, user, password, cwd, env):
             or fields[4:] != ["true", "false", "0"]):
         raise ValueError("Database is not an empty dedicated UTF8 PostgreSQL 17 database")
 
-def runtime_values(database, user, port, db_password, root_password):
+def runtime_values(database, user, port, db_password, root_username):
     return {
         "APP_ENV": "production",
         "APP_HOST": "127.0.0.1",
@@ -97,28 +99,17 @@ def runtime_values(database, user, port, db_password, root_password):
         "DB_USER": user,
         "DB_PASSWORD": db_password,
         "DB_LOGGING": "off",
-        "INIT_ROOT_USERNAME": "nocobase",
+        "INIT_ROOT_USERNAME": root_username,
         "INIT_ROOT_EMAIL": "admin@nocobase.com",
         "INIT_ROOT_NICKNAME": "Administrator",
-        "INIT_ROOT_PASSWORD": root_password,
     }
 
-def write_runtime(path, values, *, replace=False):
+def write_runtime(path, values):
     data = "".join(f"{key}={value}\n" for key, value in values.items())
-    if not replace:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as out:
-            out.write(data)
-        return
-    # Atomic replacement in the same directory; no partially written secret file.
-    fd, temp = tempfile.mkstemp(prefix=".runtime-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as out:
-            out.write(data)
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(data)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -134,8 +125,9 @@ def main():
     os.umask(0o077)
     fresh_paths(args.app, args.runtime, args.storage)
     db_password = os.environ["DB_PASSWORD"]
+    root_username = os.environ.get("INIT_ROOT_USERNAME", DEFAULT_USERNAME)
     root_password = os.environ["INIT_ROOT_PASSWORD"]
-    validate_inputs(args.database, args.db_user, args.port, db_password, root_password)
+    validate_inputs(args.database, args.db_user, args.port, db_password, root_username, root_password)
     env = clean_environment()
     verify_empty_db(args.database, args.db_user, db_password, args.app.parent, env)
     version = (HERE / "PLATFORM_VERSION").read_text().strip()
@@ -153,16 +145,13 @@ def main():
     checked(["bash", str(HERE / "install-locked-dependencies.sh"), str(args.app)],
             args.app.parent, env, "Install reviewed dependencies")
     args.storage.mkdir(mode=0o700)
-    values = runtime_values(args.database, args.db_user, args.port, db_password, root_password)
+    values = runtime_values(args.database, args.db_user, args.port, db_password, root_username)
     write_runtime(args.runtime, values)
     app_env = dict(env, APP_ENV_PATH=str(args.runtime), STORAGE_PATH=str(args.storage))
     checked(["yarn", "nocobase", "install", "--lang=ru-RU"], args.app,
-            app_env, "Initialize native database")
+            dict(app_env, INIT_ROOT_PASSWORD=root_password), "Initialize native database")
     checked(["python3", str(HERE / "configure-plugins.py"), "--app", str(args.app),
              "--fresh-install"], args.app, app_env, "Apply native plugin profile")
-    # Keep APP_KEY and DB password, drop the bootstrap administrator secret.
-    del values["INIT_ROOT_PASSWORD"]
-    write_runtime(args.runtime, values, replace=True)
     print("Fresh V2 initialized; no public listener started", flush=True)
 
 if __name__ == "__main__":
