@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import socketserver
+import struct
 import time
 
 from update_status_web import Handler as StatusHandler, ORIGIN
@@ -33,6 +34,9 @@ def verify_via_broker(target, token):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         client.connect(BROKER_PATH)
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != 0:
+            raise ValueError("Unexpected broker peer")
         client.sendall(request)
         raw = bytearray()
         while len(raw) <= LIMIT and not raw.endswith(b"\n"):
@@ -49,7 +53,7 @@ def verify_via_broker(target, token):
     result = json.loads(raw, object_pairs_hook=unique_object)
     if (not isinstance(result, dict) or type(result.get("schema")) is not int
             or result["schema"] != 1 or result.get("apply_enabled") is not False
-            or result.get("state") not in STATES):
+            or not isinstance(result.get("state"), str) or result["state"] not in STATES):
         raise ValueError("Invalid broker response")
     state = result["state"]
     if state not in ("denied", "invalid_request") and result.get("target") != target:
