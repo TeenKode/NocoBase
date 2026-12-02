@@ -1150,6 +1150,8 @@ def verify_previous_admin_inventory(backup, settings):
                     raise ValueError("Previous administrative unit changed")
             elif path.exists() or path.is_symlink():
                 raise ValueError("Unexpected administrative unit before restore reconciliation")
+        if enabled:
+            run("systemctl", "is-enabled", "--quiet", group[1])
     return flags
 
 
@@ -1201,6 +1203,14 @@ def prepare_restore_reconciliation(operation, backup):
     return marker, backup, progress, resources, action
 
 
+def require_restore_resources(backup, marker, database, storage):
+    observed = inspect_restore_resources(backup, marker)
+    if (observed["availability"] != "available"
+            or observed["database"] != database or observed["storage"] != storage):
+        raise ValueError("Restore resource identities changed before operation")
+    return observed
+
+
 def apply_restore_reconciliation_step(backup, marker, progress, resources, action):
     """Perform exactly one verified restore step; never start the app."""
     phase = progress["phase"]
@@ -1233,6 +1243,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     if action == "switch_database":
         if (phase, database, storage) != ("database_switch_pending", "before_switch", "before_move"):
             raise ValueError("Database switch evidence changed")
+        require_restore_resources(backup, marker, "before_switch", "before_move")
         sessions = postgres("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
                             "SELECT count(*) FROM pg_stat_activity WHERE datname IN "
                             "('otkrytie','otkrytie_restore') AND pid <> pg_backend_pid()",
@@ -1253,6 +1264,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     if action == "move_old_storage":
         if (phase, database, storage) != ("storage_move_pending", "after_switch", "before_move"):
             raise ValueError("Old storage move evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "before_move")
         live, failed = DATA / "storage", DATA / "storage.failed"
         if live.is_symlink() or not live.is_dir() or live.is_mount() or failed.exists() or failed.is_symlink():
             raise ValueError("Live storage layout changed before move")
@@ -1269,6 +1281,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     if action == "install_restored_storage":
         if (phase, database, storage) != ("storage_install_pending", "after_switch", "between_moves"):
             raise ValueError("Restored storage installation evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "between_moves")
         staging = DATA.parent / (".otkrytie-restore-" + marker["operation"])
         source, live = staging / "storage", DATA / "storage"
         if (staging.is_symlink() or not staging.is_dir() or source.is_symlink()
@@ -1288,6 +1301,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     if action == "finalize_staging":
         if (phase, database, storage) != ("storage_installed", "after_switch", "after_install"):
             raise ValueError("Restore staging finalization evidence changed")
+        require_restore_resources(backup, marker, "after_switch", "after_install")
         staging = DATA.parent / (".otkrytie-restore-" + marker["operation"])
         if staging.exists() or staging.is_symlink():
             protected(staging)
