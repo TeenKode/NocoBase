@@ -17,7 +17,7 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/bundle"
 mkdir -p "$bundle/"{v2/dependencies,v2/deploy,scripts,deploy,runtime/bin,runtime/lib/node_modules}
 install -m 0644 "$here/VERSION" "$here/.node-version" "$bundle/"
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,install-preflight.sh,install-native-preview.sh,prepare-system.sh,validate-runtime.py,gateway.py,INSTALLER.md} "$bundle/v2/"
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,install-preflight.sh,install-native-preview.sh,prepare-system.sh,validate-runtime.py,gateway.py,api-readiness.py,INSTALLER.md} "$bundle/v2/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS,PROVENANCE.json} "$bundle/v2/dependencies/"
 install -m 0644 "$here/v2/deploy/otkrytie.service" "$bundle/v2/deploy/"
 install -m 0644 "$here/scripts/native-install-helpers.sh" "$bundle/scripts/"
