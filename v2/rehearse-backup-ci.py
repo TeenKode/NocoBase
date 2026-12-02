@@ -170,7 +170,7 @@ def cleanup_restore_fixture():
     pg("dropuser", "otkrytie")
 
 
-def interruption_scenario(work, failure_phase, expected_first):
+def interruption_scenario(work, failure_phase, boundary, expected_first):
     work.mkdir(mode=0o700)
     etc, data, backup = (work / name for name in ("etc", "data", "backup"))
     for directory in (etc, data, backup):
@@ -202,9 +202,12 @@ def interruption_scenario(work, failure_phase, expected_first):
             store.advance(operation, "migrating", "rolling_back")
             real_advance = updater.advance_restore
             def interrupt(directory, marker, expected, phase):
-                if phase == failure_phase:
+                if phase == failure_phase and boundary == "before":
                     raise InjectedInterruption(phase)
-                return real_advance(directory, marker, expected, phase)
+                result = real_advance(directory, marker, expected, phase)
+                if phase == failure_phase and boundary == "after":
+                    raise InjectedInterruption(phase)
+                return result
             with patch.object(updater, "advance_restore", side_effect=interrupt):
                 try:
                     updater.restore(backup)
@@ -214,6 +217,7 @@ def interruption_scenario(work, failure_phase, expected_first):
                     raise ValueError("Expected restore interruption did not occur")
             store.advance(operation, "rolling_back", "rollback_failed")
             marker = store.read()
+            captured = updater.read_restore_identity(backup, marker)
             actions = []
             for _ in range(len(updater.RESTORE_RECONCILIATION) + 1):
                 updater.verify_backup(backup, marker)
@@ -241,6 +245,15 @@ def interruption_scenario(work, failure_phase, expected_first):
                 raise ValueError("Restore journal incomplete")
             if store.read() != marker:
                 raise ValueError("Reconciliation modified the operation marker")
+            if updater.read_restore_identity(backup, marker) != captured:
+                raise ValueError("Reconciliation modified captured resource identities")
+            observed = updater.observe_restore_resources(operation)
+            if observed["databases"] != dict(zip(updater.RESTORE_DATABASES,
+                    (captured["restored_database"], None, captured["old_database"]))):
+                raise ValueError("Final database OIDs differ from captured identity")
+            if observed["storage"] != {"live": captured["restored_storage"],
+                    "failed": captured["old_storage"], "staged": None}:
+                raise ValueError("Final storage identities differ from captured identity")
             actual = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie",
                         "-c", "SELECT id,value FROM fixture ORDER BY id")
             failed = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie_failed",
@@ -252,19 +265,22 @@ def interruption_scenario(work, failure_phase, expected_first):
                     or (data.parent / (".otkrytie-restore-" + operation)).exists()):
                 raise ValueError("Reconciled storage contents or staging differ")
             updater.verify_backup(backup, marker)
-            print("Verified native restore interruption: " + failure_phase, flush=True)
+            print("Verified native restore interruption: " + boundary + " " + failure_phase, flush=True)
     finally:
         cleanup_restore_fixture()
 
 
 def rehearse_interrupted_restore(work):
-    for index, (phase, action) in enumerate((
-            ("database_switch_pending", "record_database_switch_intent"),
-            ("database_switched", "acknowledge_database_switch"),
-            ("storage_moved", "acknowledge_storage_move"),
-            ("storage_installed", "acknowledge_storage_install"),
-            ("complete", "finalize_staging"))):
-        interruption_scenario(work / ("interrupt-" + str(index)), phase, action)
+    for index, (phase, boundary, action) in enumerate((
+            ("database_switch_pending", "before", "record_database_switch_intent"),
+            ("database_switch_pending", "after", "switch_database"),
+            ("database_switched", "before", "acknowledge_database_switch"),
+            ("storage_move_pending", "after", "move_old_storage"),
+            ("storage_moved", "before", "acknowledge_storage_move"),
+            ("storage_install_pending", "after", "install_restored_storage"),
+            ("storage_installed", "before", "acknowledge_storage_install"),
+            ("complete", "before", "finalize_staging"))):
+        interruption_scenario(work / ("interrupt-" + str(index)), phase, boundary, action)
 
 
 def main():
