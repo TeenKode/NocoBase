@@ -166,6 +166,7 @@ def verify_effective_condition(output, launcher=LAUNCHER_PATH):
     records = re.findall(r"[{]([^{}]*)[}]", output)
     if (len(records) != 1 or output.count(launcher) != 1
             or not re.search(r"(?:^|;) *path=" + re.escape(PYTHON) + r" *(?:;|$)", records[0])
-            or not re.search(r"(?:^|;) *argv\[\]=" + re.escape(command) + r" *(?:;|$)", records[0])):
+            or not re.search(r"(?:^|;) *argv\[\]=" + re.escape(command) + r" *(?:;|$)", records[0])
+            or not re.search(r"(?:^|;) *flags=privileged *(?:;|$)", records[0])):
         raise ValueError("Effective systemd unit does not contain exactly one exact start guard")
     return True
