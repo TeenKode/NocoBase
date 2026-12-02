@@ -1155,11 +1155,36 @@ def verify_previous_admin_inventory(backup, settings):
     return flags
 
 
-def prepare_restore_reconciliation(operation, backup):
+def require_stopped_unit(unit, *, allow_absent=False):
+    """Do not interpret a failed or transitional systemctl query as stopped."""
+    result = run("systemctl", "show", "--property=LoadState,ActiveState",
+                 unit, capture_output=True, text=True)
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in ("LoadState", "ActiveState") or key in fields:
+            raise ValueError("Invalid systemd state evidence")
+        fields[key] = value
+    if fields == {"LoadState": "not-found", "ActiveState": "inactive"} and allow_absent:
+        return
+    if fields.get("LoadState") != "loaded" or fields.get("ActiveState") not in ("inactive", "failed"):
+        raise ValueError("Unit is not confirmed stopped: " + unit)
+
+
+def require_no_start_permit():
+    guard = load_local("start_guard")
+    path = guard.RUN / guard.PERMIT
+    if path.exists() or path.is_symlink():
+        raise ValueError("Outstanding startup permit requires manual review")
+
+
+def prepare_restore_reconciliation(operation, backup, *, required_action=None):
     """Revalidate every prerequisite before one explicit restore step."""
     report = inspect_recovery(operation, backup)
     if report["restore_reconciliation"]["assessment"] != "explicit_reconciliation_candidate":
         raise ValueError("Restore evidence requires manual review")
+    if required_action is not None and report["restore_reconciliation"]["next_step"] != required_action:
+        raise ValueError("Restore reconciliation is not complete")
     store = OperationStore(protected(ETC))
     marker = store.read()
     if marker is None or marker["operation"] != operation or marker["phase"] not in ("rolling_back", "rollback_failed"):
@@ -1181,10 +1206,12 @@ def prepare_restore_reconciliation(operation, backup):
     if read_recovery_file(ETC / "gateway.conf", 16384) != blocked:
         raise ValueError("Previous gateway is not in its exact blocked configuration")
     certificate = leaf_der(read_recovery_file(cert, 256 * 1024))
-    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
-        raise ValueError("Application service must be stopped before restore reconciliation")
+    verify_installed_start_guard()
+    require_no_start_permit()
+    require_stopped_unit(SERVICE)
     if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
         raise ValueError("Blocked gateway must be active during restore reconciliation")
+    wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
     flags = verify_previous_admin_inventory(backup, settings)
     # Previous administrative units may have been restarted by systemd after
     # a reboot. Keep the public gateway blocked, then stop the verified old
@@ -1192,14 +1219,11 @@ def prepare_restore_reconciliation(operation, backup):
     for group, enabled in zip(ADMIN_UNITS, flags):
         if enabled:
             stop_admin_group(group)
-    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
-        raise ValueError("Application service became active during restore reconciliation")
-    for group in ADMIN_UNITS:
+    require_stopped_unit(SERVICE)
+    for group, enabled in zip(ADMIN_UNITS, flags):
         for name in group:
-            if run("systemctl", "is-active", "--quiet", name, check=False).returncode == 0:
-                raise ValueError("Administrative units remain active after quiescing")
-    verify_installed_start_guard()
-    wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
+            require_stopped_unit(name, allow_absent=not enabled)
+    require_no_start_permit()
     progress = restore_state(backup, marker)
     if progress is None:
         raise ValueError("Restore progress is missing; manual review required")
@@ -1246,6 +1270,14 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
         }[action]
         if (database, storage) != expected_resources:
             raise ValueError("Restore resources changed before journal reconciliation")
+        # A prior rename may have succeeded just before an fsync failure.
+        # Reflush both affected directories before acknowledging its result.
+        if action == "acknowledge_storage_move":
+            sync_directory(DATA)
+        elif action == "acknowledge_storage_install":
+            staging = protected(DATA.parent / (".otkrytie-restore-" + marker["operation"]))
+            sync_directory(DATA)
+            sync_directory(staging)
         advance_restore(backup, marker, expected, next_phase)
         return {"action": action, "restore_phase": next_phase, "next_step": next_step, "data_mutated": False}
 
@@ -1319,7 +1351,9 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
                     or info.st_mode & 0o077 or staging.is_mount() or any(staging.iterdir())):
                 raise ValueError("Restore staging is not an empty protected directory")
             staging.rmdir()
-            sync_directory(DATA.parent)
+        # Also flush an already absent directory: previous rmdir may have
+        # succeeded before its parent fsync failed.
+        sync_directory(DATA.parent)
         advance_restore(backup, marker, "storage_installed", "complete")
         return {"action": action, "restore_phase": "complete", "next_step": "verify_rollback_start_readiness", "data_mutated": False}
 
