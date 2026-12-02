@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Full install of a signed test bundle in a new unprivileged Debian 13 LXC.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && $# == 2 ]]
+source_dir="$(cd "$(dirname "$0")/.." && pwd -P)"
+bundle="$(realpath -e "$1")"
+launcher="$(realpath -e "$2")"
+work="$(mktemp -d)"
+instance=otkrytie-acceptance
+cleanup() {
+  sudo incus delete "$instance" --force >/dev/null 2>&1 || true
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+umask 077
+version="$(cat "$source_dir/VERSION")"
+install -d "$work"/{key,delivery}
+openssl genpkey -algorithm Ed25519 -out "$work/key/private.pem"
+openssl pkey -in "$work/key/private.pem" -pubout -out "$work/release.pub"
+fingerprint="$(openssl pkey -pubin -in "$work/release.pub" -outform DER | sha256sum | cut -d' ' -f1)"
+cp -- "$bundle/SHA256SUMS" "$bundle/otkrytie-$version-preview.tar.gz" "$work/"
+openssl pkeyutl -sign -rawin -inkey "$work/key/private.pem" -in "$work/SHA256SUMS" -out "$work/SHA256SUMS.sig"
+mkdir "$work/signed"
+mv "$work"/{release.pub,SHA256SUMS,SHA256SUMS.sig,"otkrytie-$version-preview.tar.gz"} "$work/signed/"
+python3 "$source_dir/v2/pack-delivery.py" --signed "$work/signed" --launcher "$launcher" --output "$work/delivery" --version "$version"
+rm -- "$work/key/private.pem"
+sudo incus launch images:debian/13 "$instance" -c security.privileged=false -c security.nesting=true
+inside() { sudo incus exec "$instance" -- "$@"; }
+inside timeout 60 systemctl is-system-running --wait || inside systemctl --failed
+inside awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}' /proc/self/uid_map
+inside bash -c 'for i in {1..60}; do if ip -4 route show default | grep -q .; then exit 0; fi; sleep 1; done; exit 1'
+sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" --uid=0 --gid=0 --mode=0600
+inside install -d -m 0700 /root/acceptance
+tar -C "$source_dir" -cf - VERSION scripts/native-install-helpers.sh \
+  v2/{accept-installed-lxc.sh,api-readiness.py,initial_login.py,install-preflight.sh,test-native-api.py} \
+  | sudo incus exec "$instance" -T -- tar -C /root/acceptance -xf -
+python3 "$source_dir/v2/test-interactive-install.py" "$instance" "$version" "$fingerprint"
+inside bash /root/acceptance/v2/accept-installed-lxc.sh --disposable-lxc
+inside bash -ec '
+  export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
+  export NOCOBASE_TEST_HTTPS_CA=/etc/otkrytie/tls.crt
+  source /root/acceptance/scripts/native-install-helpers.sh
+  export NOCOBASE_TEST_HTTPS_HOST="$(detect_native_ipv4)" NOCOBASE_TEST_HTTPS_PORT=443
+  export INIT_ROOT_USERNAME="$(sed -n "s/^Username: //p" /etc/otkrytie/initial-login.txt)"
+  export INIT_ROOT_PASSWORD="$(sed -n "s/^Password: //p" /etc/otkrytie/initial-login.txt)"
+  python3 /root/acceptance/v2/test-native-api.py "$@"
+' create
+sudo incus restart "$instance"
+inside bash /root/acceptance/v2/accept-installed-lxc.sh --disposable-lxc
+inside bash -ec '
+  export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
+  export NOCOBASE_TEST_HTTPS_CA=/etc/otkrytie/tls.crt
+  source /root/acceptance/scripts/native-install-helpers.sh
+  export NOCOBASE_TEST_HTTPS_HOST="$(detect_native_ipv4)" NOCOBASE_TEST_HTTPS_PORT=443
+  export INIT_ROOT_USERNAME="$(sed -n "s/^Username: //p" /etc/otkrytie/initial-login.txt)"
+  export INIT_ROOT_PASSWORD="$(sed -n "s/^Password: //p" /etc/otkrytie/initial-login.txt)"
+  python3 /root/acceptance/v2/test-native-api.py --verify-restart
+'
+if inside bash "/root/otkrytie-$version-install.sh" --install "/root/otkrytie-$version-signed.zip" "$version" "$fingerprint"; then
+  echo 'Repeated full installer accepted an existing installation' >&2
+  exit 1
+fi
+echo 'Unprivileged Debian 13 LXC: interactive install, reboot, persisted records and full repeat refusal passed'

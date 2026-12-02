@@ -10,7 +10,9 @@ import urllib.request
 assert os.environ.get("GITHUB_ACTIONS") == "true"
 assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
 CA = os.environ.get("NOCOBASE_TEST_HTTPS_CA")
-BASE = "https://127.0.0.1:18443/api/" if CA else "http://127.0.0.1:13002/api/"
+HOST = os.environ.get("NOCOBASE_TEST_HTTPS_HOST", "127.0.0.1")
+PORT = int(os.environ.get("NOCOBASE_TEST_HTTPS_PORT", "18443"))
+BASE = f"https://{HOST}:{PORT}/api/" if CA else "http://127.0.0.1:13002/api/"
 # Prevent proxying credentials, following redirects, or printing response bodies.
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
