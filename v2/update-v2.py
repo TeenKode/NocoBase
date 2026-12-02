@@ -1155,11 +1155,38 @@ def verify_previous_admin_inventory(backup, settings):
     return flags
 
 
-def prepare_restore_reconciliation(operation, backup):
+def require_stopped_unit(unit, *, allow_absent=False):
+    """Do not interpret a failed or transitional systemctl query as stopped."""
+    result = run("systemctl", "show", "--property=LoadState,ActiveState",
+                 unit, capture_output=True, text=True, check=False)
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in ("LoadState", "ActiveState") or key in fields:
+            raise ValueError("Invalid systemd state evidence")
+        fields[key] = value
+    if (allow_absent and result.returncode in (0, 1, 4)
+            and fields == {"LoadState": "not-found", "ActiveState": "inactive"}):
+        return
+    if (allow_absent or result.returncode != 0 or fields.get("LoadState") != "loaded"
+            or fields.get("ActiveState") not in ("inactive", "failed")):
+        raise ValueError("Unit is not confirmed stopped: " + unit)
+
+
+def require_no_start_permit():
+    guard = load_local("start_guard")
+    path = guard.RUN / guard.PERMIT
+    if path.exists() or path.is_symlink():
+        raise ValueError("Outstanding startup permit requires manual review")
+
+
+def prepare_restore_reconciliation(operation, backup, *, required_action=None):
     """Revalidate every prerequisite before one explicit restore step."""
     report = inspect_recovery(operation, backup)
     if report["restore_reconciliation"]["assessment"] != "explicit_reconciliation_candidate":
         raise ValueError("Restore evidence requires manual review")
+    if required_action is not None and report["restore_reconciliation"]["next_step"] != required_action:
+        raise ValueError("Restore reconciliation is not complete")
     store = OperationStore(protected(ETC))
     marker = store.read()
     if marker is None or marker["operation"] != operation or marker["phase"] not in ("rolling_back", "rollback_failed"):
@@ -1181,10 +1208,12 @@ def prepare_restore_reconciliation(operation, backup):
     if read_recovery_file(ETC / "gateway.conf", 16384) != blocked:
         raise ValueError("Previous gateway is not in its exact blocked configuration")
     certificate = leaf_der(read_recovery_file(cert, 256 * 1024))
-    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
-        raise ValueError("Application service must be stopped before restore reconciliation")
+    verify_installed_start_guard()
+    require_no_start_permit()
+    require_stopped_unit(SERVICE)
     if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
         raise ValueError("Blocked gateway must be active during restore reconciliation")
+    wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
     flags = verify_previous_admin_inventory(backup, settings)
     # Previous administrative units may have been restarted by systemd after
     # a reboot. Keep the public gateway blocked, then stop the verified old
@@ -1192,14 +1221,11 @@ def prepare_restore_reconciliation(operation, backup):
     for group, enabled in zip(ADMIN_UNITS, flags):
         if enabled:
             stop_admin_group(group)
-    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
-        raise ValueError("Application service became active during restore reconciliation")
-    for group in ADMIN_UNITS:
+    require_stopped_unit(SERVICE)
+    for group, enabled in zip(ADMIN_UNITS, flags):
         for name in group:
-            if run("systemctl", "is-active", "--quiet", name, check=False).returncode == 0:
-                raise ValueError("Administrative units remain active after quiescing")
-    verify_installed_start_guard()
-    wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
+            require_stopped_unit(name, allow_absent=not enabled)
+    require_no_start_permit()
     progress = restore_state(backup, marker)
     if progress is None:
         raise ValueError("Restore progress is missing; manual review required")
@@ -1246,6 +1272,14 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
         }[action]
         if (database, storage) != expected_resources:
             raise ValueError("Restore resources changed before journal reconciliation")
+        # A prior rename may have succeeded just before an fsync failure.
+        # Reflush both affected directories before acknowledging its result.
+        if action == "acknowledge_storage_move":
+            sync_directory(DATA)
+        elif action == "acknowledge_storage_install":
+            staging = protected(DATA.parent / (".otkrytie-restore-" + marker["operation"]))
+            sync_directory(DATA)
+            sync_directory(staging)
         advance_restore(backup, marker, expected, next_phase)
         return {"action": action, "restore_phase": next_phase, "next_step": next_step, "data_mutated": False}
 
@@ -1319,7 +1353,9 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
                     or info.st_mode & 0o077 or staging.is_mount() or any(staging.iterdir())):
                 raise ValueError("Restore staging is not an empty protected directory")
             staging.rmdir()
-            sync_directory(DATA.parent)
+        # Also flush an already absent directory: previous rmdir may have
+        # succeeded before its parent fsync failed.
+        sync_directory(DATA.parent)
         advance_restore(backup, marker, "storage_installed", "complete")
         return {"action": action, "restore_phase": "complete", "next_step": "verify_rollback_start_readiness", "data_mutated": False}
 
@@ -1340,6 +1376,70 @@ def reconcile_restore(operation, backup):
     result.update({"operation": operation,
                    "next_invocation_required": result.get("next_step") != "complete_rollback"})
     return result
+
+
+def complete_reconciled_rollback(operation, backup):
+    """Start the old release only after explicit, fully reconciled restore.
+
+    Caller holds both locks. No database or storage mutation is performed.
+    Failed rollback markers can be re-entered only here, after the exact
+    completed restore and stopped services have been revalidated; the
+    stable guard's transition graph and immutable files remain unchanged.
+    """
+    marker, backup, _, _, action = prepare_restore_reconciliation(
+        operation, backup, required_action="verify_rollback_start_readiness")
+    if action != "verify_rollback_start_readiness":
+        raise ValueError("Restore reconciliation is not complete")
+    check_rollback_start_readiness(backup, marker, migration_started=True)
+    store = OperationStore(protected(ETC))
+    if store.read() != marker:
+        raise ValueError("Rollback marker changed during completion preflight")
+    previous, target = marker["previous"], marker["target"]
+    normal = read_recovery_file(backup / "previous-gateway.conf", 16384)
+    if digest(normal) != marker["old_config_sha256"]:
+        raise ValueError("Previous gateway digest differs from operation")
+    _, host, settings, cert = read_gateway(ETC, rendered=normal.decode("ascii"))
+    blocked = render(host, settings, cert.parent, normal.decode("ascii")).encode("ascii")
+    if read_recovery_file(ETC / "gateway.conf", 16384) != blocked:
+        raise ValueError("Previous gateway is not blocked")
+    flags = verify_previous_admin_inventory(backup, settings)
+    plan = {"host": host, "port": settings[0],
+            "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
+            "old": normal, "blocked_old": blocked}
+    require_no_start_permit()
+    # No generic retry transition or force-clear exists. Re-enter only the
+    # exact failed rollback whose restore completion was proved above.
+    if marker["phase"] == "rollback_failed":
+        store.write(dict(marker, phase="rolling_back"))
+        record_phase("rollback_reentered", previous, target, backup, operation)
+    try:
+        write_file(ETC / "VERSION", (previous + "\n").encode("ascii"), mode=0o644)
+        start_with_permit(lambda: issue_rollback_start_permit(backup, migration_started=True))
+        ready(load_local("api-readiness"))
+        for group, enabled in zip(ADMIN_UNITS, flags):
+            if enabled:
+                run("systemctl", "start", group[1])
+        probe_admin_routes(plan, flags)
+        wait_for_gateway(host, settings[0], plan["certificate"], None, expected_status=503)
+        ready(load_local("api-readiness"))
+    except BaseException:
+        # Keep gateway closed. Stop the app and verified admin routes on
+        # failure; even failed cleanup must retain the rollback marker.
+        try:
+            run("systemctl", "stop", SERVICE)
+            for group, enabled in zip(ADMIN_UNITS, flags):
+                if enabled:
+                    stop_admin_group(group)
+        finally:
+            store.advance(operation, "rolling_back", "rollback_failed")
+            record_phase("rollback_failed", previous, target, backup, operation)
+        raise
+    # A failure persisting terminal state is ambiguous. Never re-enter
+    # restoration or roll back data again after this boundary.
+    store.advance(operation, "rolling_back", "rolled_back")
+    record("rolled_back", previous, target, backup, operation)
+    finish_gateway(plan, store, operation, previous, committed=False)
+    print("Reconciled rollback completed; previous release verified and reopened", flush=True)
 
 
 def recover_before_migration(operation, backup):
@@ -1469,6 +1569,7 @@ def main():
     recovery.add_argument("--inspect-recovery", metavar="OPERATION_ID", help="Read-only recovery evidence check")
     recovery.add_argument("--recover-before-migration", metavar="OPERATION_ID", help="Explicit recovery of old release before migration only")
     recovery.add_argument("--reconcile-restore", metavar="OPERATION_ID", help="Perform exactly one evidence-checked restore reconciliation step")
+    recovery.add_argument("--complete-rollback", metavar="OPERATION_ID", help="Start the previous release after completed restore reconciliation")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
@@ -1476,7 +1577,7 @@ def main():
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore
+    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore or args.complete_rollback
     if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
         parser.error("Choose a version to update or exactly one recovery command")
     if os.geteuid() != 0:
@@ -1497,6 +1598,8 @@ def main():
             elif args.reconcile_restore:
                 print(json.dumps(reconcile_restore(args.reconcile_restore, args.backup_dir),
                                  ensure_ascii=False, indent=2))
+            elif args.complete_rollback:
+                complete_reconciled_rollback(args.complete_rollback, args.backup_dir)
             elif args.recover_terminal:
                 recover_terminal(args.recover_terminal, args.backup_dir)
             else:
