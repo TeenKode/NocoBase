@@ -30,6 +30,7 @@ jobs:
           python3 v2/test-locked-dependencies.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
+          python3 v2/test-runtime.py
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
@@ -73,4 +74,17 @@ jobs:
           name: nocobase-v2-dependencies
           path: ${{ runner.temp }}/nocobase-v2-dependencies/
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Build unsigned native acceptance bundle
+        run: |
+          mkdir -p "$RUNNER_TEMP/v2-preview-bundle"
+          bash v2/build-preview-bundle.sh "$RUNNER_TEMP/v2-preview-bundle"
+      - name: Save acceptance candidate (not a signed release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: otkrytie-v2-preview
+          path: ${{ runner.temp }}/v2-preview-bundle/
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7
