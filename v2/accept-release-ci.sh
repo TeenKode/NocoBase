@@ -36,12 +36,16 @@ wait_for_systemd() {
 wait_for_systemd
 inside awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}' /proc/self/uid_map
 inside bash -c 'for i in {1..60}; do if ip -4 route show default | grep -q .; then exit 0; fi; sleep 1; done; exit 1'
-sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" --uid=0 --gid=0 --mode=0600
+sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" -q --uid=0 --gid=0 --mode=0600
 inside install -d -m 0700 /root/acceptance
 tar -C "$source_dir" -cf - VERSION scripts/native-install-helpers.sh \
   v2/{accept-installed-lxc.sh,api-readiness.py,initial_login.py,install-preflight.sh,test-native-api.py} \
   | sudo incus exec "$instance" -T -- tar -C /root/acceptance -xf -
-python3 "$source_dir/v2/test-interactive-install.py" "$instance" "$version" "$fingerprint"
+if ! python3 "$source_dir/v2/test-interactive-install.py" "$instance" "$version" "$fingerprint"; then
+  inside systemctl show otkrytie.service otkrytie-gateway.service postgresql.service \
+    -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus
+  exit 1
+fi
 inside bash /root/acceptance/v2/accept-installed-lxc.sh --disposable-lxc
 inside bash -ec '
   export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted

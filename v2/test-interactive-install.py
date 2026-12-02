@@ -1,4 +1,5 @@
 """Drive the signed installer through a real terminal in the CI container."""
+import io
 import os
 import secrets
 import sys
@@ -14,21 +15,34 @@ def main(instance, version, fingerprint):
                  f"/root/otkrytie-{version}-signed.zip", version, fingerprint],
         encoding="utf-8", timeout=600, env=dict(os.environ, TERM="dumb"),
     )
-    with child:
-        child.expect_exact("Логин администратора [nocobase]: ")
-        child.sendline("SchoolLxc")
-        child.expect_exact("Пароль (Enter для генерации): ")
-        child.sendline(password)
-        child.expect_exact("Повторите пароль: ")
-        child.sendline(password)
-        child.expect_exact(f"NocoBase «Открытие» {version} установлен.")
-        if password in child.before:
-            raise ValueError("Password echoed by the installer")
-        child.expect_exact("Логин администратора: SchoolLxc")
-        child.expect_exact("/etc/otkrytie/initial-login.txt")
-        child.expect(pexpect.EOF)
+    diagnostics = io.StringIO()
+    child.logfile_read = diagnostics
+    try:
+        checked_interaction(child, version, password)
+    except (ValueError, pexpect.ExceptionPexpect):
+        output = diagnostics.getvalue().replace(password, "[masked]")
+        if output:
+            print(output[-6000:], file=sys.stderr)
+        raise
+    finally:
+        child.close()
     if child.exitstatus != 0:
         raise ValueError("Installer did not exit successfully")
+
+
+def checked_interaction(child, version, password):
+    child.expect_exact("Логин администратора [nocobase]: ")
+    child.sendline("SchoolLxc")
+    child.expect_exact("Пароль (Enter для генерации): ")
+    child.sendline(password)
+    child.expect_exact("Повторите пароль: ")
+    child.sendline(password)
+    child.expect_exact(f"NocoBase «Открытие» {version} установлен.")
+    if password in child.before:
+        raise ValueError("Password echoed by the installer")
+    child.expect_exact("Логин администратора: SchoolLxc")
+    child.expect_exact("/etc/otkrytie/initial-login.txt")
+    child.expect(pexpect.EOF)
 
 
 if __name__ == "__main__":
