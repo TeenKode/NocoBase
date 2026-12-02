@@ -163,3 +163,8 @@ CI №76/77 SUCCESS; #24 merged (6260d9e). Перенесён CI-only startup gu
 ## UPD-04: rollback startup readiness (preparation)
 
 CI №80 SUCCESS, #25 merged. Подготовлен отказ выдачи permit в `rolling_back` без trusted rollback verifier. Проверка связывает каталог backup с operation marker; при потенциальном начале миграции требует durable restore phase `complete`, сверку PostgreSQL OID (`after_switch`) и storage identity (`after_install`). При доказанном pre-migration rollback требует отсутствия restore state и identity. Это не самостоятельное доказательство содержимого данных и не разрешение автоматического replay. Добавлены отрицательные регрессии неполных фаз, несовпадения ресурсов и противоречивого pre-migration evidence. Новый CI ещё требуется. Production вызовы, стабильный bootstrap/drop-in и Proxmox acceptance не подключены; выпуск и web apply не включать.
+
+
+## UPD-04: stable root-only guard bootstrap preparation
+
+CI №82 SUCCESS, #26 merged. Добавлен staging фиксированного набора guard-модулей в отдельный root-only каталог, независимый от current; изолированный launcher, проверка inventory/permissions/content, атомарная установка и отказ менять неизвестную существующую копию. Native synthetic smoke теперь использует staging helper и проверяет реальный launcher в idle. Пять unit regressions, CI нового head требуется. Подписанный комплект и fresh/upgrade activation намеренно ещё не меняются: guard должен быть подключён одновременно с проверенной выдачей permit и проверкой effective unit до marker. VERSION/RELEASE без изменений, публикация отключена.
