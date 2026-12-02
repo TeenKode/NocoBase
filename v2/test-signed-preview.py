@@ -70,6 +70,11 @@ class SignedTests(unittest.TestCase):
                     item.type = tarfile.DIRTYPE
                     item.mode = 0o755
                     tar.addfile(item)
+                link = tarfile.TarInfo("runtime/bin/npm")
+                link.type = tarfile.SYMTYPE
+                link.mode = 0o777
+                link.linkname = "node"
+                tar.addfile(link)
                 for name, data in files.items():
                     item = tarfile.TarInfo(name)
                     item.mode = 0o755 if name == "runtime/bin/node" else 0o644
@@ -80,6 +85,7 @@ class SignedTests(unittest.TestCase):
             mod.unpack(archive, out, "0.0.3")
             self.assertEqual((out / "runtime/bin").stat().st_mode & 0o777, 0o755)
             self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((out / "runtime/bin/npm").resolve(), out / "runtime/bin/node")
 
     def test_snapshot_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:

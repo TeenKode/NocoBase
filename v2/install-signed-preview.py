@@ -80,8 +80,12 @@ def unpack(archive, target, version):
                 raise ValueError("Unsafe archive path")
             if path in members or len(members) >= 50000:
                 raise ValueError("Duplicate path or too many archive members")
-            if not (item.isfile() or item.isdir() or item.issym()) or item.mode & 0o7022:
-                raise ValueError("Unsafe archive member")
+            if not (item.isfile() or item.isdir() or item.issym()):
+                raise ValueError("Unsupported archive member type")
+            # POSIX symlinks normally have mode 0777; the kernel ignores it.
+            # Check modes of regular files/directories and validate link targets separately.
+            if not item.issym() and item.mode & 0o7022:
+                raise ValueError("Unsafe archive member permissions")
             if item.issym():
                 link = PurePosixPath(item.linkname)
                 if path.parts[0] != "runtime" or link.is_absolute():
