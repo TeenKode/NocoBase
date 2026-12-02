@@ -42,7 +42,7 @@ BOOTSTRAP_FILES = (
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
-    "maintenance_gateway.py", "update_operation.py", "update_auth.py",
+    "maintenance_gateway.py", "update_operation.py", "start_guard.py", "start_guard_install.py", "update_auth.py",
     "update_log_access.py", "update_log_web.py",
 )
 
@@ -417,11 +417,58 @@ def check_rollback_start_readiness(directory, marker, *, migration_started):
         raise ValueError("Rollback restore resources do not match completed switch")
 
 
+def issue_start_permit():
+    """Issue one permit for the exact active operation/release."""
+    return load_local("start_guard").issue()
+
+
 def issue_rollback_start_permit(directory, *, migration_started):
-    """CI-only integration seam; no production unit or call site yet."""
-    import start_guard
-    start_guard.issue(rollback_check=lambda marker: check_rollback_start_readiness(
+    """Issue a permit only after the operation-bound rollback is ready."""
+    guard = load_local("start_guard")
+    return guard.issue(rollback_check=lambda marker: check_rollback_start_readiness(
         directory, marker, migration_started=migration_started))
+
+
+def ensure_start_guard(bundle):
+    """Install and verify the stable guard before writing an operation marker."""
+    installer = load_local("start_guard_install")
+    installer.stage(bundle / "v2")
+    result = run("systemctl", "show", "--property=ExecConditionEx", "--value",
+                 SERVICE, capture_output=True, text=True)
+    current = result.stdout
+    if current.strip():
+        installer.verify_effective_condition(current)
+    # Also verify the exact persisted drop-in, even when systemd already
+    # reports the command. Reload to reject stale in-memory configuration.
+    installer.install_dropin()
+    run("systemctl", "daemon-reload")
+    result = run("systemctl", "show", "--property=ExecConditionEx", "--value",
+                 SERVICE, capture_output=True, text=True)
+    installer.verify_effective_condition(result.stdout)
+
+
+def verify_installed_start_guard():
+    """Recovery must use an existing verified guard, not install a new one."""
+    installer = load_local("start_guard_install")
+    installer.verify(installer.DIRECTORY, installer.expected_files(Path(__file__).parent))
+    path = installer.SYSTEMD / (SERVICE + ".d") / installer.DROPIN_NAME
+    if installer.read_regular(path, installed=True, expected_mode=0o644) != installer.dropin_contents():
+        raise ValueError("Installed systemd guard drop-in differs")
+    result = run("systemctl", "show", "--property=ExecConditionEx", "--value",
+                 SERVICE, capture_output=True, text=True)
+    installer.verify_effective_condition(result.stdout)
+
+
+def start_with_permit(issue):
+    """A skipped systemd condition is not a successful application start."""
+    permit = issue()
+    try:
+        run("systemctl", "start", SERVICE)
+    finally:
+        unused = load_local("start_guard").revoke(permit)
+    if unused:
+        raise ValueError("Startup permit was not consumed")
+    run("systemctl", "is-active", "--quiet", SERVICE)
 
 
 def restore(directory):
@@ -849,6 +896,9 @@ def update(args):
                 # Revalidate the live role after local preflight, before any
                 # operation marker is written or read capability issued.
                 require_root(session)
+            # Install and verify the effective systemd guard while the old app
+            # is healthy and before a durable marker can block its next start.
+            ensure_start_guard(bundle)
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
@@ -876,7 +926,7 @@ def update(args):
                 # even if school-model.py has not yet run.
                 migration_started = True
                 switch_active(target / "app")
-                run("systemctl", "start", SERVICE)
+                start_with_permit(issue_start_permit)
                 ready(readiness)
                 model = boot / "school-model.py"
                 if model.exists():
@@ -910,7 +960,8 @@ def update(args):
                     if migration_started:
                         restore(root)
                     write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
-                    run("systemctl", "start", SERVICE)
+                    start_with_permit(lambda: issue_rollback_start_permit(
+                        root, migration_started=migration_started))
                     ready(readiness)
                 except BaseException:
                     store.advance(operation, "rolling_back", "rollback_failed")
@@ -1073,6 +1124,8 @@ def recover_before_migration(operation, backup):
     # Never start a service until the old config, old version and all
     # previously installed units have been matched. No restore, rename,
     # candidate removal or VERSION/current change anywhere in this path.
+    # Refuse to enter recovery if a configured guard was changed.
+    verify_installed_start_guard()
     set_gateway(plan, blocked, 503)
     store.advance(operation, phase, "rolling_back")
     record_phase("rolling_back", previous, marker["target"], backup, operation)
@@ -1080,7 +1133,10 @@ def recover_before_migration(operation, backup):
         for group, enabled in zip(ADMIN_UNITS, flags):
             if enabled:
                 run("systemctl", "start", group[1])
-        run("systemctl", "start", SERVICE)
+        # The old app may still be running. Do not issue a permit for an
+        # already active service: stop it explicitly under the closed gateway.
+        run("systemctl", "stop", SERVICE)
+        start_with_permit(lambda: issue_rollback_start_permit(backup, migration_started=False))
         ready(load_local("api-readiness"))
         probe_admin_routes(plan, flags)
     except BaseException:
@@ -1130,8 +1186,12 @@ def recover_terminal(operation, backup):
             "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
             "old": normal, "candidate": normal,
             "blocked_old": blocked, "blocked_new": blocked}
-    # Do not restart the app, change VERSION/current or restore any data.
-    # Check health before reopening, then validate the exact HTTPS endpoint.
+    # A terminal marker can survive a reboot. Start only the already
+    # verified release, behind the closed gateway, without restoring data.
+    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode != 0:
+        verify_installed_start_guard()
+        set_gateway(plan, blocked, 503)
+        start_with_permit(issue_start_permit)
     ready(load_local("api-readiness"))
     # A dead gateway must not prevent recovery. Establish the known closed
     # configuration before probing admin routes, then reopen normally.

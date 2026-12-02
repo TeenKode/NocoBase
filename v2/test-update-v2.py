@@ -18,14 +18,15 @@ spec.loader.exec_module(updater)
 
 class UpdateTests(unittest.TestCase):
     def test_rollback_start_readiness_requires_complete_matching_restore(self):
-        import start_guard
         marker = {"phase": "rolling_back"}
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             directory = Path(tmp)
             stack.enter_context(patch.object(updater, "backup_identity"))
             progress = stack.enter_context(patch.object(updater, "restore_state"))
             resources = stack.enter_context(patch.object(updater, "inspect_restore_resources"))
-            issue = stack.enter_context(patch.object(start_guard, "issue", side_effect=lambda **kw: kw["rollback_check"](marker)))
+            guard = Mock()
+            guard.issue.side_effect = lambda **kw: kw["rollback_check"](marker)
+            issue = stack.enter_context(patch.object(updater, "load_local", return_value=guard))
             for phase in (None, *updater.RESTORE_PHASES[:-1]):
                 progress.return_value = None if phase is None else {"phase": phase}
                 with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "incomplete"):
@@ -38,7 +39,7 @@ class UpdateTests(unittest.TestCase):
                     updater.issue_rollback_start_permit(directory, migration_started=True)
             resources.return_value = dict(availability="available", database="after_switch", storage="after_install")
             updater.issue_rollback_start_permit(directory, migration_started=True)
-            issue.assert_called()
+            guard.issue.assert_called()
 
     def test_pre_migration_start_refuses_any_restore_evidence(self):
         marker = {"phase": "rolling_back"}
@@ -166,6 +167,10 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, name, value))
             records = stack.enter_context(patch.object(updater, "record"))
             stack.enter_context(patch.object(updater, "quiesce_admin_routes"))
+            stack.enter_context(patch.object(updater, "ensure_start_guard"))
+            stack.enter_context(patch.object(updater, "issue_start_permit"))
+            stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
+            stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
             if failure == "progress_log":
                 def fail_progress(event, *args):
                     if event == "migrating":
@@ -651,6 +656,9 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, "record"))
                 restore = stack.enter_context(patch.object(updater, "restore"))
                 switch = stack.enter_context(patch.object(updater, "switch_active"))
+                stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+                stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
+                stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
                 store = update_operation.OperationStore(etc)
                 ident = store.begin("0.1.0", "0.1.1", old, new)
                 (backup / "operation-id").write_text(ident + "\n")
@@ -681,6 +689,11 @@ class UpdateTests(unittest.TestCase):
                 switch.assert_not_called()
 
     def test_terminal_recovery_never_restores_data(self):
+        for app_active in (True, False):
+            with self.subTest(app_active=app_active):
+                self.exercise_terminal_recovery(app_active)
+
+    def exercise_terminal_recovery(self, app_active):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             from gateway import config
             from maintenance_gateway import render
@@ -703,7 +716,9 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
-            run = stack.enter_context(patch.object(updater, "run", return_value=SimpleNamespace(returncode=1)))
+            run = stack.enter_context(patch.object(updater, "run", side_effect=lambda *args, **kw: SimpleNamespace(returncode=0 if app_active and args[-1] == updater.SERVICE else 1)))
+            verify = stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+            start = stack.enter_context(patch.object(updater, "start_with_permit"))
             stack.enter_context(patch.object(updater, "ready"))
             stack.enter_context(patch.object(updater, "wait_for_gateway"))
             restore = stack.enter_context(patch.object(updater, "restore"))
@@ -730,8 +745,15 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((etc / "gateway.conf").read_bytes(), normal)
             self.assertEqual((root / "current").resolve(), active)
             restore.assert_not_called()
-            self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
-            self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+            self.assertTrue(all(c.args[-1] in (updater.GATEWAY, updater.SERVICE) for c in run.call_args_list))
+            if app_active:
+                verify.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+            else:
+                verify.assert_called_once_with()
+                start.assert_called_once_with(updater.issue_start_permit)
+                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 3)
 
     def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -773,6 +795,71 @@ class UpdateTests(unittest.TestCase):
         for changed in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS", "node"):
             with self.subTest(changed=changed):
                 self.exercise_reuse(changed)
+
+
+    def test_ensure_start_guard_installs_and_verifies_before_marker(self):
+        installer = Mock()
+        installer.LAUNCHER_PATH = "/etc/otkrytie/start-guard/launch.py"
+        installer.verify_effective_condition.return_value = True
+        run = Mock(side_effect=[
+            SimpleNamespace(stdout=""),
+            SimpleNamespace(returncode=0),  # daemon-reload
+            SimpleNamespace(stdout="{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/launch.py ; flags=privileged ; pid=0 }"),
+        ])
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(updater, "load_local", return_value=installer))
+            stack.enter_context(patch.object(updater, "run", run))
+            updater.ensure_start_guard(Path("/verified/bundle"))
+        installer.stage.assert_called_once_with(Path("/verified/bundle") / "v2")
+        installer.install_dropin.assert_called_once_with()
+        installer.verify_effective_condition.assert_called_once()
+        self.assertEqual(run.call_args_list[0].args,
+                         ("systemctl", "show", "--property=ExecConditionEx", "--value", updater.SERVICE))
+        self.assertEqual(run.call_args_list[1].args, ("systemctl", "daemon-reload"))
+        self.assertEqual(run.call_args_list[2].args,
+                         ("systemctl", "show", "--property=ExecConditionEx", "--value", updater.SERVICE))
+
+    def test_ensure_start_guard_refuses_unmanaged_condition_before_marker(self):
+        installer = Mock()
+        installer.LAUNCHER_PATH = "/etc/otkrytie/start-guard/launch.py"
+        installer.verify_effective_condition.side_effect = ValueError("manual review")
+        run = Mock(return_value=SimpleNamespace(stdout="ExecCondition=/usr/bin/true"))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(updater, "load_local", return_value=installer))
+            stack.enter_context(patch.object(updater, "run", run))
+            with self.assertRaisesRegex(ValueError, "manual review"):
+                updater.ensure_start_guard(Path("/verified/bundle"))
+        installer.stage.assert_called_once()
+        installer.install_dropin.assert_not_called()
+        self.assertEqual(run.call_count, 1)
+
+    def test_start_with_permit_requires_consumption_and_active_service(self):
+        for unused in (True, False):
+            with self.subTest(unused=unused), ExitStack() as stack:
+                permit = {"operation": "synthetic"}
+                issue = Mock(return_value=permit)
+                guard = Mock()
+                guard.revoke.return_value = unused
+                stack.enter_context(patch.object(updater, "load_local", return_value=guard))
+                run = stack.enter_context(patch.object(updater, "run"))
+                if unused:
+                    with self.assertRaisesRegex(ValueError, "not consumed"):
+                        updater.start_with_permit(issue)
+                    run.assert_called_once_with("systemctl", "start", updater.SERVICE)
+                else:
+                    updater.start_with_permit(issue)
+                    self.assertEqual(run.call_args_list[-1].args, ("systemctl", "is-active", "--quiet", updater.SERVICE))
+                guard.revoke.assert_called_once_with(permit)
+
+    def test_failed_start_revokes_permit(self):
+        guard = Mock()
+        permit = {"operation": "synthetic"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(updater, "load_local", return_value=guard))
+            stack.enter_context(patch.object(updater, "run", side_effect=OSError("start failed")))
+            with self.assertRaisesRegex(OSError, "start failed"):
+                updater.start_with_permit(lambda: permit)
+        guard.revoke.assert_called_once_with(permit)
 
 
 if __name__ == "__main__":

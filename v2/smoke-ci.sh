@@ -19,6 +19,8 @@ cleanup() {
   if (( start_guard_fixture == 1 )); then
     sudo systemctl stop otkrytie-ci-start-guard.service 2>/dev/null || true
     sudo rm -f -- /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-start-permit.json
+    sudo rm -rf -- /etc/systemd/system/otkrytie-ci-start-guard.service.d
+    sudo systemctl daemon-reload
   fi
   if (( status_fixture == 1 )); then
     sudo systemctl stop otkrytie-update-log.socket otkrytie-update-log.service 2>/dev/null || true
@@ -386,8 +388,7 @@ gateway_unit=''
 # Exercise the privileged condition in a real systemd service, with no app
 # start and no writes to the synthetic database. Use a stable root-only code
 # directory independent of the current release symlink.
-for path in /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-start-permit.json \
-  /etc/otkrytie/start-guard /etc/otkrytie/update-operation.json; do
+for path in /etc/systemd/system/otkrytie-ci-start-guard.service /etc/systemd/system/otkrytie-ci-start-guard.service.d /run/otkrytie-start-permit.json /etc/otkrytie/start-guard /etc/otkrytie/update-operation.json; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing start guard fixture' >&2; exit 1; }
 done
 start_guard_fixture=1
@@ -418,11 +419,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 CapabilityBoundingSet=
-ExecCondition=+/usr/bin/python3 -I -B /etc/otkrytie/start-guard/start_guard.py
 ExecStart=/usr/bin/true
 UNIT
-# Isolated Python ignores the script directory by default. The root-owned
-# launcher inserts only its fixed trusted directory, not user PYTHONPATH.
+# The fixture launcher changes only the synthetic release root.
 sudo tee /etc/otkrytie/start-guard/fixture-launch.py >/dev/null <<'PYTHON_GUARD'
 import sys
 sys.path.insert(0, "/etc/otkrytie/start-guard")
@@ -432,8 +431,24 @@ start_guard.ROOT = Path("/etc/otkrytie/start-guard")
 raise SystemExit(start_guard.main())
 PYTHON_GUARD
 sudo chmod 0600 /etc/otkrytie/start-guard/fixture-launch.py
-sudo sed -i 's|start-guard/start_guard.py|start-guard/fixture-launch.py|' /etc/systemd/system/otkrytie-ci-start-guard.service
+sudo /usr/bin/python3 -I -B - "$source_dir" <<'PYTHON_DROPIN'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import start_guard_install
+start_guard_install.install_dropin(
+    "otkrytie-ci-start-guard.service",
+    launcher="/etc/otkrytie/start-guard/fixture-launch.py")
+PYTHON_DROPIN
 sudo systemctl daemon-reload
+condition="$(sudo systemctl show --property=ExecConditionEx --value otkrytie-ci-start-guard.service)"
+sudo /usr/bin/python3 -I -B - "$source_dir" "$condition" <<'PYTHON_VERIFY_DROPIN'
+import sys
+sys.path.insert(0, sys.argv[1])
+import start_guard_install
+start_guard_install.verify_effective_condition(
+    sys.argv[2], "/etc/otkrytie/start-guard/fixture-launch.py")
+PYTHON_VERIFY_DROPIN
 sudo systemctl start otkrytie-ci-start-guard.service
 sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
 sudo systemctl stop otkrytie-ci-start-guard.service

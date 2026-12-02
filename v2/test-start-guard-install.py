@@ -73,5 +73,58 @@ class StartGuardInstallTests(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
 
+    def test_dropin_is_atomic_idempotent_and_exact(self):
+        systemd = self.root / "systemd"
+        systemd.mkdir()
+        path = installer.install_dropin(
+            "demo.service", systemd_dir=systemd, launcher="/etc/otkrytie/start-guard/fixture.py")
+        expected = (b"[Service]\nExecCondition=+/usr/bin/python3 -I -B "
+                    b"/etc/otkrytie/start-guard/fixture.py\n")
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        inode = path.stat().st_ino
+        installer.install_dropin(
+            "demo.service", systemd_dir=systemd, launcher="/etc/otkrytie/start-guard/fixture.py")
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertTrue(installer.verify_effective_condition(
+            "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/fixture.py ; flags=privileged ; pid=0 }",
+            "/etc/otkrytie/start-guard/fixture.py"))
+
+    def test_dropin_refuses_foreign_content_and_symlinks(self):
+        systemd = self.root / "systemd"
+        systemd.mkdir()
+        path = installer.install_dropin("demo.service", systemd_dir=systemd)
+        path.write_text("[Service]\\nExecStart=/bin/true\\n")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            installer.install_dropin("demo.service", systemd_dir=systemd)
+        path.unlink()
+        path.symlink_to(self.source / installer.MODULES[0])
+        with self.assertRaises(OSError):
+            installer.install_dropin("demo.service", systemd_dir=systemd)
+
+    def test_dropin_rejects_unsafe_unit_and_launcher(self):
+        systemd = self.root / "systemd"
+        systemd.mkdir()
+        for unit in ("../otkrytie.service", "otkrytie.service/evil", "bad"):
+            with self.subTest(unit=unit), self.assertRaises(ValueError):
+                installer.install_dropin(unit, systemd_dir=systemd)
+        for launcher in ("relative.py", "/tmp/../evil.py", "/tmp/evil.py\\nExecStart=/bin/true"):
+            with self.subTest(launcher=launcher), self.assertRaises(ValueError):
+                installer.dropin_contents(launcher)
+
+    def test_effective_condition_must_be_unique(self):
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            installer.verify_effective_condition("ExecCondition=/bin/true")
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            installer.verify_effective_condition(installer.LAUNCHER_PATH * 2)
+        command = f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {installer.LAUNCHER_PATH} ; flags=privileged ; pid=0 }}"
+        self.assertTrue(installer.verify_effective_condition(command))
+        for invalid in (command.replace("privileged", "ignore-failure"),
+                        command.replace("privileged", ""), command.replace(" -I ", " "),
+                        command.replace("pid=0", "pid=0") + " { path=/bin/true ; flags= }"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                installer.verify_effective_condition(invalid)
+
+
 if __name__ == "__main__":
     unittest.main()

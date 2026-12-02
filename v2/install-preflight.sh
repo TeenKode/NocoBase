@@ -24,7 +24,7 @@ v2_check_paths() {
 v2_check_clean_host() {
   v2_check_paths /opt/otkrytie /opt/otkrytie-node /etc/otkrytie /var/lib/otkrytie \
     /var/lib/otkrytie-updates /etc/.otkrytie-tls-rollback \
-    /etc/systemd/system/otkrytie.service /etc/systemd/system/otkrytie-monitor.service \
+    /etc/systemd/system/otkrytie.service /etc/systemd/system/otkrytie.service.d /run/otkrytie-start-permit.json /etc/systemd/system/otkrytie-monitor.service \
     /etc/systemd/system/otkrytie-updater.socket /etc/systemd/system/otkrytie-updater@.service \
     /etc/systemd/system/otkrytie-gateway.service /etc/systemd/system/otkrytie-tls.socket \
     /etc/systemd/system/otkrytie-tls.service /etc/systemd/system/otkrytie-tls@.service \
