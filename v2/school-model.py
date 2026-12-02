@@ -1,0 +1,187 @@
+"""Bootstrap the school registries with the native NocoBase modeling API."""
+import argparse
+import importlib.util
+import os
+import json
+from pathlib import Path
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from initial_login import read_login
+
+# Stable collection names, build order, plain fields, and native many-to-one links.
+# Dates refer to the period of an actual record, rather than its creation timestamp.
+REGISTRIES = [
+    ("schoolOrganizations", "Юридические лица", [("code", "Код", "input")], []),
+    ("schoolSites", "Корпуса и площадки", [("code", "Код", "input"), ("published", "Показывать в справочнике", "checkbox")],
+     [("organization", "Юридическое лицо", "schoolOrganizations"), ("department", "Подразделение", "departments")]),
+    ("schoolReportingScopes", "Отчётные периметры", [("code", "Код", "input")],
+     [("organization", "Юридическое лицо", "schoolOrganizations")]),
+    ("schoolPeople", "Люди", [], []),
+    ("schoolPersonRoles", "Роли людей", [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Человек", "schoolPeople"), ("department", "Подразделение", "departments")]),
+    ("schoolPersonRelations", "Связи людей",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly"),
+      ("legalRepresentation", "Законное представительство подтверждено", "checkbox")],
+     [("person", "Человек", "schoolPeople"), ("relatedPerson", "Связанное лицо", "schoolPeople")]),
+    ("schoolAcademicYears", "Учебные годы", [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")], []),
+    ("schoolEducationPrograms", "Образовательные программы", [], []),
+    ("schoolClasses", "Классы", [],
+     [("year", "Учебный год", "schoolAcademicYears"), ("department", "Подразделение", "departments"),
+      ("program", "Программа", "schoolEducationPrograms")]),
+    ("schoolEnrollments", "Зачисления и переводы",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Ученик", "schoolPeople"), ("classGroup", "Класс", "schoolClasses")]),
+    ("schoolPositions", "Должности", [], []),
+    ("schoolAssignments", "Кадровые назначения",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Сотрудник", "schoolPeople"), ("position", "Должность", "schoolPositions"),
+      ("department", "Подразделение", "departments")]),
+    ("schoolPreschoolGroups", "Дошкольные группы", [],
+     [("year", "Учебный год", "schoolAcademicYears"), ("department", "Подразделение", "departments")]),
+    ("schoolPreschoolEnrollments", "Зачисления воспитанников",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Воспитанник", "schoolPeople"), ("group", "Группа", "schoolPreschoolGroups")]),
+    ("schoolReportPeriods", "Отчётные периоды",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")], []),
+    ("schoolReportDrafts", "Черновики отчётов", [("definitionVersion", "Версия определения", "input")],
+     [("period", "Период", "schoolReportPeriods"), ("scope", "Периметр", "schoolReportingScopes")]),
+]
+
+
+def collection(name, title, scalars, relations):
+    fields = [{"name": "title", "title": "ФИО" if name == "schoolPeople" else "Название",
+               "interface": "input", "allowNull": False}]
+    fields += [{"name": key, "title": label, "interface": interface} for key, label, interface in scalars]
+    fields += [{"name": key, "title": label, "interface": "m2o", "target": target,
+                "targetTitleField": "title", "onDelete": "RESTRICT"}
+               for key, label, target in relations]
+    return {"name": name, "title": title, "template": "general", "titleField": "title", "fields": fields}
+
+
+def page(name, title, fields, portal):
+    group = "Справочники" if name == SITES else "Школьные реестры"
+    navigation = {"group": {"title": group}, "item": {"title": title}}
+    if portal:
+        navigation["portalUid"] = portal
+    popup_labels = {"addNew": "Добавить запись", "view": "Карточка записи", "edit": "Редактировать запись"}
+    return {
+        "version": "1", "mode": "create", "navigation": navigation, "page": {"title": title},
+        "defaults": {"collections": {name: {"popups": {
+            key: {"name": label, "description": f"{title}. {label}."} for key, label in popup_labels.items()
+        }}}},
+        "tabs": [{"title": "Реестр", "blocks": [{"type": "table", "collection": name,
+                 "fields": fields, "actions": ["filter", "refresh", "addNew"],
+                 "recordActions": ["view", "edit"]}]}],
+    }
+
+
+class Api:
+    def __init__(self, host, port, ca, login_file, *, synthetic=False):
+        # Launch with verified local HTTPS in the LXC; use the same transport as readiness.
+        spec = importlib.util.spec_from_file_location("api_readiness", Path(__file__).with_name("api-readiness.py"))
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        self.opener, self.base = api.client(host, port, ca)
+        username, password = ((os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+                              if synthetic else read_login(login_file))
+        self.synthetic = synthetic
+        self.token = self.call("auth:signIn", {"account": username, "password": password})["data"]["token"]
+
+    def call(self, action, values=None, **query):
+        url = self.base + action
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        headers = {"X-Authenticator": "basic", "Accept": "application/json"}
+        if hasattr(self, "token"):
+            headers |= {"Authorization": "Bearer " + self.token, "X-Role": "root"}
+        payload = None
+        if values is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(values).encode()
+        try:
+            with self.opener.open(urllib.request.Request(url, payload, headers), timeout=45) as response:
+                payload = response.read()
+                return json.loads(payload) if payload else {}
+        except urllib.error.HTTPError as exc:
+            # CI contains only synthetic records. Never log login or real response payloads.
+            detail = ""
+            if self.synthetic and action in {"collections:apply", "flowSurfaces:applyBlueprint"}:
+                content = exc.read(4096).decode(errors="replace")
+                detail = f": {content}"
+            raise ValueError(f"{action} returned HTTP {exc.code}{detail}") from None
+
+
+READER_ROLE = "schoolCatalogReader"
+SITES = "schoolSites"
+SCOPE_NAME = "Опубликованные площадки"
+
+
+def configure_reader(api, group_id, page_id):
+    query = {"filterByTk": READER_ROLE}
+    roles = api.call("roles:list", filter=json.dumps({"name": READER_ROLE}))["data"]
+    if not roles:
+        api.call("roles:create", {"name": READER_ROLE, "title": "Читатель справочника площадок",
+                 "allowConfigure": False, "allowNewMenu": False, "default": False})
+    scopes_resource = "dataSources/main/rolesResourcesScopes"
+    scopes = api.call(scopes_resource + ":list", filter=json.dumps({"name": SCOPE_NAME, "resourceName": SITES}))["data"]
+    if not scopes:
+        scope = api.call(scopes_resource + ":create", {
+            "name": SCOPE_NAME, "resourceName": SITES, "scope": {"published": {"$eq": True}},
+        })["data"]
+    else:
+        scope = scopes[0]
+    api.call("roles:applyDataPermissions", {"dataSourceKey": "main", "resources": [{
+        "name": SITES, "usingActionsConfig": True,
+        "actions": [{"name": "view", "fields": ["id", "title"], "scopeId": scope["id"]}],
+    }]}, **query)
+    api.call(f"roles/{READER_ROLE}/desktopRoutes:set", [group_id, page_id])
+
+
+def configure(api):
+    for entry in REGISTRIES:
+        print(f"Штатная коллекция: {entry[1]}", flush=True)
+        api.call("collections:apply", collection(*entry))
+    targets = api.call("flowSurfaces:listNavigationTargets", {})
+    catalog = targets.get("data", targets)
+    if catalog["capabilities"]["multiPortal"]:
+        raise ValueError("School registry bootstrap expects the default desktop layout")
+    def routes():
+        return api.call("desktopRoutes:list", pageSize=200)["data"]
+    existing = {row.get("title") for row in routes() if row.get("parentId") is not None}
+    for name, title, scalars, _ in REGISTRIES:
+        if title in existing:
+            continue
+        print(f"Штатная страница: {title}", flush=True)
+        fields = ["title", *[field[0] for field in scalars]]
+        api.call("flowSurfaces:applyBlueprint", page(name, title, fields, None))
+    rows = routes()
+    group = next(row for row in rows if row.get("title") == "Справочники" and row.get("type") == "group")
+    sites = next(row for row in rows if row.get("title") == "Корпуса и площадки" and str(row.get("parentId")) == str(group["id"]))
+    configure_reader(api, group["id"], sites["id"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, default=443)
+    parser.add_argument("--ca", type=Path, default=Path("/etc/otkrytie/tls.crt"))
+    parser.add_argument("--local-http", action="store_true")
+    parser.add_argument("--synthetic-ci", action="store_true")
+    parser.add_argument("--initial-login", type=Path, default=Path("/etc/otkrytie/initial-login.txt"))
+    params = parser.parse_args()
+    if params.synthetic_ci and (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT")) != ("true", "github-hosted"):
+        parser.error("Synthetic mode is available only on a disposable GitHub runner")
+    if params.local_http and params.host != "127.0.0.1":
+        parser.error("Plain HTTP is limited to the loopback interface")
+    try:
+        configure(Api(params.host, params.port, None if params.local_http else params.ca,
+                      params.initial_login, synthetic=params.synthetic_ci))
+    except (ValueError, OSError, KeyError, StopIteration) as exc:
+        sys.exit(f"Инициализация школьных реестров: {exc}")
+
+
+if __name__ == "__main__":
+    main()

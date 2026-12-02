@@ -1,0 +1,51 @@
+"""Native tests for the school catalog reader and deny-by-default access."""
+import importlib.util
+import os
+from pathlib import Path
+import secrets
+
+spec = importlib.util.spec_from_file_location("native_api", Path(__file__).with_name("test-native-api.py"))
+native = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native)
+call = native.call
+
+
+def check():
+    root = call("auth:signIn", values={
+        "account": os.environ["INIT_ROOT_USERNAME"],
+        "password": os.environ["INIT_ROOT_PASSWORD"],
+    })["token"]
+    public = call("schoolSites:create", values={
+        "title": "Синтетическая площадка", "code": "internal", "published": True,
+    }, token=root, expected=(200, 201))
+    private = call("schoolSites:create", values={
+        "title": "Закрытая площадка", "code": "closed", "published": False,
+    }, token=root, expected=(200, 201))
+    person = call("schoolPeople:create", values={"title": "Синтетический человек"},
+                  token=root, expected=(200, 201))
+    role = "schoolCatalogReader"
+    account = "school_reader_ci"
+    password = secrets.token_hex(24)
+    user = call("users:create", values={
+        "username": account, "nickname": "Читатель", "email": "reader@example.test",
+        "password": password, "roles": [role],
+    }, token=root, expected=(200, 201))
+    reader = call("auth:signIn", values={"account": account, "password": password})["token"]
+    call("schoolSites:list", expected=(401, 403))
+    allowed = call("schoolSites:list", token=reader)
+    assert [str(row["id"]) for row in allowed] == [str(public["id"])]
+    assert allowed[0]["title"] == public["title"] and "code" not in allowed[0]
+    assert "organizationId" not in allowed[0] and "organization" not in allowed[0]
+    call("schoolSites:get", query={"filterByTk": str(private["id"])}, token=reader, expected=(403, 404))
+    call("schoolSites:export", token=reader, post=True, expected=(401, 403))
+    call("schoolPeople:list", token=reader, expected=(401, 403))
+    call("schoolPeople:get", query={"filterByTk": str(person["id"])}, token=reader, expected=(401, 403))
+    call("schoolSites:update", query={"filterByTk": str(public["id"])}, values={"title": "Forbidden"},
+         token=reader, expected=(401, 403))
+    call(f"roles/{role}/users:remove", values=[user["id"]], token=root, expected=(200, 204))
+    call("schoolSites:list", token=reader, expected=(401, 403))
+    print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")
+
+
+if __name__ == "__main__":
+    check()

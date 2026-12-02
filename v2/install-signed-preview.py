@@ -216,25 +216,37 @@ def main():
     p.add_argument("--public-key", type=Path)
     p.add_argument("--fingerprint", required=True)
     p.add_argument("--version", required=True)
-    p.add_argument("--install", action="store_true")
+    action = p.add_mutually_exclusive_group()
+    action.add_argument("--install", action="store_true")
+    action.add_argument("--update", action="store_true")
+    p.add_argument("--backup-dir", type=Path)
     a = p.parse_args()
     if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", a.version):
         p.error("Expected explicit preview version")
     if bool(a.directory) != bool(a.public_key):
         p.error("--directory requires --public-key; ZIP uses its included public key")
-    if a.install and os.geteuid() != 0:
+    if a.update and (a.directory or a.backup_dir is None):
+        p.error("--update requires a signed ZIP or --release and --backup-dir")
+    if a.backup_dir and not a.update:
+        p.error("--backup-dir requires --update")
+    if (a.install or a.update) and os.geteuid() != 0:
         p.error("Installation requires root")
     os.umask(0o077)
     # Root extraction must be below a protected ancestor, not /tmp.
-    with tempfile.TemporaryDirectory(prefix=".otkrytie-verified-", dir="/root" if a.install else None) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".otkrytie-verified-", dir="/root" if (a.install or a.update) else None) as tmp:
         stage = Path(tmp)
         name = f"otkrytie-{a.version}-preview.tar.gz"
         if a.release:
             downloaded = fetch_release(a.version, stage / "download.zip")
             snapshot_zip(downloaded, stage, a.version)
-            downloaded.unlink()
+            if not a.update:
+                downloaded.unlink()
         elif a.artifact_zip:
-            snapshot_zip(a.artifact_zip, stage, a.version)
+            downloaded = a.artifact_zip
+            if a.update:
+                downloaded = stage / "delivery.zip"
+                snapshot(a.artifact_zip, downloaded, MAX_ARCHIVE + 1024**2)
+            snapshot_zip(downloaded, stage, a.version)
         else:
             for source, filename, limit in ((a.public_key, "release.pub", 4096),
                 (a.directory / "SHA256SUMS", "SHA256SUMS", 4096),
@@ -253,6 +265,10 @@ def main():
             with Path("/etc/otkrytie/release.pub").open("xb") as out:
                 out.write((stage / "release.pub").read_bytes())
             Path("/etc/otkrytie/release.pub").chmod(0o644)
+        if a.update:
+            subprocess.run(["/usr/bin/python3", str(bundle / "v2/update-v2.py"), a.version,
+                            "--bundle", str(downloaded), "--backup-dir", str(a.backup_dir)],
+                           env=SAFE_ENV, check=True)
 
 if __name__ == "__main__":
     try:
