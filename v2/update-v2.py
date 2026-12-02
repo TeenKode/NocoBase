@@ -1328,7 +1328,8 @@ def reconcile_restore(operation, backup):
     """Explicit one-step restore reconciliation. No application start or gateway reopen."""
     marker, backup, progress, resources, action = prepare_restore_reconciliation(operation, backup)
     result = apply_restore_reconciliation_step(backup, marker, progress, resources, action)
-    result.update({"operation": operation, "next_invocation_required": True})
+    result.update({"operation": operation,
+                   "next_invocation_required": result.get("next_step") != "complete_rollback"})
     return result
 
 
