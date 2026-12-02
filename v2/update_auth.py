@@ -4,6 +4,7 @@ Only the fixed loopback NocoBase API is contacted. Credentials and tokens are
 never written to disk by this module, placed in argv, or returned to a browser.
 """
 import getpass
+import io
 import json
 import re
 import urllib.request
@@ -50,11 +51,15 @@ def session_from_login(login_file, *, prompt=False):
     # No echo and no fallback to redirected stdin. Do not generate a new
     # password or silently use the original installation password.
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty, warnings.catch_warnings():
+        with io.TextIOWrapper(io.FileIO("/dev/tty", "r+"), encoding="utf-8",
+                              line_buffering=True) as tty, warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             tty.write("Логин действующего администратора: ")
             tty.flush()
-            account = tty.readline().strip()
+            line = tty.readline()
+            if not line:
+                raise EOFError
+            account = line.strip()
             password = getpass.getpass("Текущий пароль: ", stream=tty)
             return authenticate(account, password)
     except (OSError, EOFError, getpass.GetPassWarning):
