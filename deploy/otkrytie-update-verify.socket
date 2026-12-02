@@ -1,0 +1,13 @@
+[Unit]
+Description=Otkrytie advisory preview verification HTTP socket
+
+[Socket]
+ListenStream=/run/otkrytie-update-verify.sock
+SocketUser=root
+SocketGroup=www-data
+SocketMode=0660
+Backlog=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
