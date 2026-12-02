@@ -206,6 +206,54 @@ grep -F 'id="login"' "$work/status-page"
 sudo systemctl is-active --quiet otkrytie-update-status.service
 echo 'Verified actual systemd status socket and HTTPS route after TLS rotation'
 echo 'Verified TLS replacement, native authentication and persisted API records'
+# Use the existing native app and HTTPS gateway, not another installation.
+sudo python3 - "$source_dir" "$work" <<'PYTHON_MAINTENANCE'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from gateway_tls import read_gateway
+from maintenance_gateway import render, durable_replace
+directory = Path(sys.argv[2]) / "gateway"
+normal, host, settings, cert = read_gateway(directory)
+durable_replace(directory / "normal-ci.conf", normal.encode("ascii"))
+durable_replace(directory / "maintenance-ci.conf",
+                render(host, settings, cert.parent, normal).encode("ascii"))
+PYTHON_MAINTENANCE
+sudo nginx -e stderr -t -c "$work/gateway/maintenance-ci.conf"
+sudo systemctl stop "$gateway_unit"
+sudo install -m 0600 "$work/gateway/maintenance-ci.conf" "$work/gateway/gateway.conf"
+gateway_unit=otkrytie-v2-gateway-maintenance.service
+sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
+  --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+  --property="ReadWritePaths=$work/nginx-run" \
+  /usr/sbin/nginx -e stderr -c "$work/gateway/gateway.conf" -g 'daemon off;'
+base=https://127.0.0.1:18443
+for attempt in $(seq 1 20); do
+  code="$(curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 3 -s -o /dev/null -w '%{http_code}' "$base/" || true)"
+  [[ "$code" == 503 ]] && break
+  sleep 1
+done
+[[ "$code" == 503 ]]
+for path in / /api/departments:list /socket.io/ /api/auth:signIn; do
+  [[ "$(curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 5 -s -o /dev/null -w '%{http_code}' \
+    -X POST -d '{}' "$base$path")" == 503 ]]
+done
+[[ "$(curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 5 -s -o /dev/null -w '%{http_code}' \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' "$base/socket.io/")" == 503 ]]
+curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 5 -fsS \
+  -D "$work/maintenance-headers" "$base/_otkrytie/updates" -o /dev/null
+grep -Fi 'X-Otkrytie-Updates: 1' "$work/maintenance-headers"
+python3 "$source_dir/api-readiness.py" --port 13000
+sudo systemctl stop "$gateway_unit"
+sudo install -m 0600 "$work/gateway/normal-ci.conf" "$work/gateway/gateway.conf"
+gateway_unit=otkrytie-v2-gateway-restored.service
+sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
+  --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+  --property="ReadWritePaths=$work/nginx-run" \
+  /usr/sbin/nginx -e stderr -c "$work/gateway/gateway.conf" -g 'daemon off;'
+curl --noproxy '*' --cacert "$work/replacement.crt" --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 -fsS "$base/" -o /dev/null
+NOCOBASE_TEST_HTTPS_CA="$work/replacement.crt" python3 "$source_dir/test-native-api.py" --verify-restart
+echo 'Verified maintenance gate: external POST and WebSocket handshake blocked, administrative page and loopback retained, normal route restored'
 sudo systemctl stop "$gateway_unit"
 gateway_unit=''
 sudo systemctl stop "$unit"

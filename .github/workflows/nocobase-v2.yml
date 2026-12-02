@@ -52,6 +52,7 @@ jobs:
           python3 v2/test-universal-install.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
+          python3 v2/test-maintenance-gateway.py
           python3 v2/test-gateway-tls.py
           python3 v2/test-initial-login.py
           python3 v2/test-network-install-command.py
