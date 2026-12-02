@@ -1185,11 +1185,19 @@ def prepare_restore_reconciliation(operation, backup):
         raise ValueError("Application service must be stopped before restore reconciliation")
     if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
         raise ValueError("Blocked gateway must be active during restore reconciliation")
+    flags = verify_previous_admin_inventory(backup, settings)
+    # Previous administrative units may have been restarted by systemd after
+    # a reboot. Keep the public gateway blocked, then stop the verified old
+    # socket/service pairs before touching PostgreSQL or storage.
+    for group, enabled in zip(ADMIN_UNITS, flags):
+        if enabled:
+            stop_admin_group(group)
+    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode == 0:
+        raise ValueError("Application service became active during restore reconciliation")
     for group in ADMIN_UNITS:
         for name in group:
             if run("systemctl", "is-active", "--quiet", name, check=False).returncode == 0:
-                raise ValueError("Administrative units must be stopped before restore reconciliation")
-    verify_previous_admin_inventory(backup, settings)
+                raise ValueError("Administrative units remain active after quiescing")
     verify_installed_start_guard()
     wait_for_gateway(host, settings[0], certificate, None, expected_status=503)
     progress = restore_state(backup, marker)
