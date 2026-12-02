@@ -63,6 +63,7 @@ jobs:
           python3 v2/test-update-v2.py
           python3 v2/test-update-status.py
           python3 v2/test-update-status-web.py
+          node --check v2/update-web.js
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then

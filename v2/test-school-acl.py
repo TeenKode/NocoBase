@@ -3,6 +3,10 @@ import importlib.util
 import os
 from pathlib import Path
 import secrets
+from unittest.mock import patch
+import urllib.request
+
+import update_status_web as status_web
 
 spec = importlib.util.spec_from_file_location("native_api", Path(__file__).with_name("test-native-api.py"))
 native = importlib.util.module_from_spec(spec)
@@ -31,6 +35,18 @@ def check():
         "password": password, "roles": [role],
     }, token=root, expected=(200, 201))
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
+    # Exercise the actual shared ACL probe against the real native API.
+    # Only the fixed production loopback port changes on the disposable runner.
+    request = urllib.request.Request
+    def ci_request(url, *args, **kwargs):
+        assert url == "http://127.0.0.1:13000/api/roles:check"
+        return request("http://127.0.0.1:13002/api/roles:check", *args, **kwargs)
+    with patch.object(urllib.request, "Request", side_effect=ci_request):
+        assert status_web.root_authorized("Bearer " + root), "Native root denied"
+        assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
+        assert not status_web.root_authorized("Bearer invalid-ci-token"), "Invalid session accepted"
+        assert not status_web.root_authorized(""), "Guest granted host administration"
+    print("Native host status authorization: root allowed, reader/invalid/guest denied")
     call("schoolSites:list", expected=(401, 403))
     allowed = call("schoolSites:list", token=reader)
     assert [str(row["id"]) for row in allowed] == [str(public["id"])]

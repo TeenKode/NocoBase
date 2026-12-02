@@ -7,6 +7,7 @@ No web request may install an update or supply a command, URL or file path.
 import http.server
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import socketserver
@@ -15,7 +16,12 @@ import socketserver
 from gateway_tls_web import root_authorized
 from update_status import snapshot
 
-ROUTE = "/_otkrytie/updates/status"
+PAGE = "/_otkrytie/updates"
+ROUTE = PAGE + "/status"
+STATIC = {PAGE: ("update-web.html", "text/html; charset=utf-8"),
+          PAGE + "/client.js": ("update-web.js", "text/javascript; charset=utf-8"),
+          PAGE + "/style.css": ("update-web.css", "text/css; charset=utf-8")}
+CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 SOCKET_PATH = "/run/otkrytie-update-status.sock"
 ORIGIN = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?")
 MAX_RESPONSE = 64 * 1024
@@ -32,15 +38,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def respond(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_bytes(code, body, "application/json; charset=utf-8",
+                        "default-src 'none'; frame-ancestors 'none'")
+
+    def send_bytes(self, code, body, content_type, csp):
         if len(body) > MAX_RESPONSE:
             code = 503
             body = b'{"message":"Status unavailable"}'
+            content_type = "application/json; charset=utf-8"
         self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -60,10 +71,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return values[0] if len(values) == 1 else None
 
     def do_GET(self):
-        self.result(405 if self.path == ROUTE else 404, "Запрос отклонён")
+        resource = STATIC.get(self.path)
+        if resource is None:
+            return self.result(405 if self.path == ROUTE else 404, "Запрос отклонён")
+        name, content_type = resource
+        try:
+            with Path(__file__).with_name(name).open("rb") as stream:
+                body = stream.read(MAX_RESPONSE + 1)
+        except OSError:
+            return self.result(503, "Страница временно недоступна")
+        self.send_bytes(200, body, content_type, CSP)
 
     do_HEAD = do_GET
-    do_OPTIONS = do_GET
+
+    def do_OPTIONS(self):
+        self.result(405 if self.path in (ROUTE, *STATIC) else 404, "Запрос отклонён")
 
     def do_POST(self):
         if self.path != ROUTE:

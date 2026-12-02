@@ -32,7 +32,8 @@ def exchange(method="POST", path=web.ROUTE, headers=None):
             chunks.append(chunk)
     head, body = b"".join(chunks).split(b"\r\n\r\n", 1)
     code = int(head.splitlines()[0].split()[1])
-    return code, head, json.loads(body) if body else None
+    payload = (json.loads(body) if b"Content-Type: application/json" in head else body) if body else None
+    return code, head, payload
 
 
 GOOD = [
@@ -88,6 +89,25 @@ class WebStatusTests(unittest.TestCase):
             self.assertEqual(exchange(path="/_otkrytie/updates/apply")[0], 404)
             self.assertEqual(exchange(method="GET")[0], 405)
             self.assertEqual(exchange(method="OPTIONS")[0], 405)
+            auth.assert_not_called()
+            snapshot.assert_not_called()
+
+    def test_static_resources_do_not_expose_diagnostics(self):
+        with patch.object(web, "root_authorized") as auth, patch.object(web, "snapshot") as snapshot:
+            for path, content_type, marker in (
+                (web.PAGE, b"text/html", b'id="login"'),
+                (web.PAGE + "/client.js", b"text/javascript", b"credentials:"),
+                (web.PAGE + "/style.css", b"text/css", b"prefers-color-scheme"),
+            ):
+                code, head, body = exchange(method="GET", path=path, headers=[])
+                self.assertEqual(code, 200)
+                self.assertIn(content_type, head)
+                self.assertIn(b"Cache-Control: no-store", head)
+                self.assertIn(b"Content-Security-Policy:", head)
+                self.assertIn(marker, body)
+            self.assertEqual(exchange(method="GET", path=web.PAGE+"?anything")[0], 404)
+            self.assertEqual(exchange(method="GET", path=web.PAGE+"/../tls")[0], 404)
+            self.assertEqual(exchange(method="POST", path=web.PAGE)[0], 404)
             auth.assert_not_called()
             snapshot.assert_not_called()
 
