@@ -24,7 +24,7 @@ def nginx_path(path):
         raise ValueError("Unsafe nginx path")
     return str(path)
 
-def config(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False, log_web=False, certificate_directory=None):
+def config(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False, log_web=False, verify_web=False, *, certificate_directory=None):
     name, _ = authority(host, port)
     if upstream not in (13000, 13002) or bind not in ("0.0.0.0", "127.0.0.1"):
         raise ValueError("Unsupported gateway endpoint")
@@ -66,6 +66,18 @@ def config(host, port, upstream, directory, run, bind, tls_web=False, updates_we
             proxy_pass http://unix:/run/otkrytie-update-log.sock:;
         }}
 """
+    verify_location = ""
+    if verify_web:
+        if not updates_web:
+            raise ValueError("Verification route requires update diagnostics")
+        verify_location = f"""        location = /_otkrytie/updates/verify {{
+            client_max_body_size 1k;
+            proxy_set_header X-Otkrytie-Origin https://{name};
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 770s;
+            proxy_pass http://unix:/run/otkrytie-update-verify.sock:;
+        }}
+"""
     return f"""user www-data;
 worker_processes 1;
 pid {run}/nginx.pid;
@@ -88,7 +100,7 @@ http {{
         ssl_session_tickets off;
         if ($host != {host}) {{ return 421; }}
         client_max_body_size 32m;
-{tls_location}{updates_location}{log_location}        location / {{
+{tls_location}{updates_location}{log_location}{verify_location}        location / {{
             proxy_pass http://127.0.0.1:{upstream};
             proxy_http_version 1.1;
             proxy_set_header Host {name};
@@ -106,9 +118,35 @@ http {{
 }}
 """
 
-def create(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False, log_web=False):
+def render_maintenance(host, settings, certificate_directory, normal):
+    """Keep the immutable legacy start-guard module compatible.
+
+    The verification route is explicitly blocked during maintenance; it
+    must not reach the broker or fall through to the application.
+    """
+    from maintenance_gateway import render
+    if len(settings) in (7, 8):
+        return render(host, settings, certificate_directory, normal)
+    if len(settings) != 9 or settings[-1] is not True:
+        raise ValueError("Unexpected gateway settings")
+    if config(host, *settings, certificate_directory=certificate_directory) != normal:
+        raise ValueError("Unsupported normal gateway configuration")
+    base = config(host, *settings[:-1], certificate_directory=certificate_directory)
+    blocked = render(host, settings[:-1], certificate_directory, base)
+    anchor = "        location / {"
+    if blocked.count(anchor) != 1:
+        raise ValueError("Ambiguous maintenance route")
+    return blocked.replace(anchor, """        location = /_otkrytie/updates/verify {
+            add_header Retry-After 60 always;
+            add_header Cache-Control "no-store" always;
+            return 503;
+        }
+""" + anchor, 1)
+
+
+def create(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False, log_web=False, verify_web=False):
     _, san = authority(host, port)
-    rendered = config(host, port, upstream, directory, run, bind, tls_web, updates_web, log_web)
+    rendered = config(host, port, upstream, directory, run, bind, tls_web, updates_web, log_web, verify_web)
     if not directory.is_dir() or directory.is_symlink() or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o022:
         raise ValueError("Root-owned protected configuration directory required")
     if any((directory / name).exists() or (directory / name).is_symlink()
@@ -137,11 +175,12 @@ def main():
     parser.add_argument("--tls-web", action="store_true")
     parser.add_argument("--updates-web", action="store_true")
     parser.add_argument("--log-web", action="store_true")
+    parser.add_argument("--verify-web", action="store_true")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("Gateway configuration requires root")
     create(args.host, args.port, args.upstream, args.directory, args.run, args.bind,
-           args.tls_web, args.updates_web, args.log_web)
+           args.tls_web, args.updates_web, args.log_web, args.verify_web)
 
 if __name__ == "__main__":
     main()
