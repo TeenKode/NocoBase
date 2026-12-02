@@ -1,9 +1,7 @@
-"""CI-only one-shot start admission during an unfinished update.
+"""One-shot start admission during an unfinished update.
 
-Intended for a future privileged systemd ExecCondition. No service changes,
-no network access. A boot without the volatile permit cannot start an app
-while a durable operation marker exists. Never deploy before the updater
-and unit migration are integrated.
+Privileged systemd ExecCondition; no network access. A boot without the
+volatile permit cannot start the app while a durable operation marker exists.
 """
 import json
 import os
@@ -89,7 +87,25 @@ def issue(*, rollback_check=None):
     if path.exists() or path.is_symlink():
         raise ValueError("Existing permit requires explicit review")
     permit = {**expected_permit(marker, version), "issued_ns": time.monotonic_ns()}
-    durable_replace(path, (json.dumps(permit, sort_keys=True) + "\n").encode("ascii"))
+    try:
+        durable_replace(path, (json.dumps(permit, sort_keys=True) + "\n").encode("ascii"))
+    except BaseException:
+        # Publication may have succeeded before directory fsync failed.
+        revoke(permit)
+        raise
+    return permit
+
+
+def revoke(permit):
+    """Remove only this exact unconsumed permit, never a foreign one."""
+    try:
+        current = read_permit()
+        if current != permit:
+            raise ValueError("Unexpected outstanding start permit")
+        (RUN / PERMIT).unlink()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def admit():
