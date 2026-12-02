@@ -68,6 +68,7 @@ jobs:
           python3 v2/test-school-model.py
           python3 v2/test-update-v2.py
           python3 v2/test-start-guard.py
+          python3 v2/test-start-guard-install.py
           python3 v2/test-admin-routes-upgrade.py
           python3 v2/test-update-status.py
           python3 v2/test-update-status-web.py
