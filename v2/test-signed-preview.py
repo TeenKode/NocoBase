@@ -6,6 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 spec = importlib.util.spec_from_file_location("signed", Path(__file__).with_name("install-signed-preview.py"))
 mod = importlib.util.module_from_spec(spec)
@@ -86,6 +87,28 @@ class SignedTests(unittest.TestCase):
             self.assertEqual((out / "runtime/bin").stat().st_mode & 0o777, 0o755)
             self.assertEqual(out.stat().st_mode & 0o777, 0o700)
             self.assertEqual((out / "runtime/bin/npm").resolve(), out / "runtime/bin/node")
+
+    def test_zip_exact_inventory(self):
+        files = {"otkrytie-0.0.5-preview.tar.gz": b"test archive",
+                 "release.pub": b"test key", "SHA256SUMS": b"test digest",
+                 "SHA256SUMS.sig": b"a"*64}
+        for extra in (None, "../escape", "release.pub"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "artifact.zip"
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, data in files.items():
+                        archive.writestr(name, data)
+                    if extra:
+                        archive.writestr(extra, b"unexpected")
+                stage = root / "stage"
+                stage.mkdir()
+                if extra:
+                    with self.assertRaises(ValueError):
+                        mod.snapshot_zip(path, stage, "0.0.5")
+                else:
+                    mod.snapshot_zip(path, stage, "0.0.5")
+                    self.assertEqual({p.name: p.read_bytes() for p in stage.iterdir()}, files)
 
     def test_snapshot_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:

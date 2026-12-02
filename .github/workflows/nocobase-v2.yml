@@ -96,6 +96,29 @@ jobs:
           openssl pkeyutl -sign -rawin -inkey "$keydir/private.pem" -in "$keydir/SHA256SUMS" -out "$keydir/SHA256SUMS.sig"
           cp "$bundle/"*.tar.gz "$keydir/"
           python3 v2/install-signed-preview.py --directory "$keydir" --public-key "$keydir/public.pem" --fingerprint "$fp" --version "$(cat VERSION)"
+          mkdir -p "$RUNNER_TEMP/preview-launcher"
+          bash v2/build-install-launcher.sh "$RUNNER_TEMP/preview-launcher/install-preview.sh"
+          python3 - "$keydir" "$(cat VERSION)" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          d = Path(sys.argv[1])
+          name = "otkrytie-" + sys.argv[2] + "-preview.tar.gz"
+          with zipfile.ZipFile(d / "test-artifact.zip", "w") as z:
+              for src, dst in [(name, name), ("public.pem", "release.pub"),
+                               ("SHA256SUMS", "SHA256SUMS"), ("SHA256SUMS.sig", "SHA256SUMS.sig")]:
+                  z.write(d / src, dst)
+          PY
+          bash "$RUNNER_TEMP/preview-launcher/install-preview.sh" --verify-only "$keydir/test-artifact.zip" "$(cat VERSION)" "$fp"
+          if bash "$RUNNER_TEMP/preview-launcher/install-preview.sh" --verify-only "$keydir/test-artifact.zip" "$(cat VERSION)" "$(printf '%064d' 0)"; then
+            echo 'Untrusted fingerprint accepted' >&2; exit 1
+          fi
+      - name: Save separately trusted launcher candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: otkrytie-preview-launcher
+          path: ${{ runner.temp }}/preview-launcher/install-preview.sh
+          if-no-files-found: error
+          retention-days: 7
       - name: Save acceptance candidate (not a signed release)
         uses: actions/upload-artifact@v4
         with:
