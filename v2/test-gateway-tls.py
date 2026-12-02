@@ -101,6 +101,20 @@ class GatewayTlsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manually modified"):
             tls.read_gateway(self.directory)
 
+    def test_verify_route_roundtrip_and_tamper_refusal(self):
+        for log_web in (False, True):
+            with self.subTest(log_web=log_web):
+                rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
+                                          Path("/run/test"), "127.0.0.1",
+                                          True, True, log_web, True)
+                self.configuration.write_text(rendered)
+                actual, host, settings, cert = tls.read_gateway(self.directory)
+                self.assertEqual(settings[5:], (True, True, log_web, True))
+                self.assertEqual(gateway.config(host, *settings, certificate_directory=cert.parent), actual)
+                self.configuration.write_text(actual.replace("770s;", "771s;", 1))
+                with self.assertRaisesRegex(ValueError, "manually modified"):
+                    tls.read_gateway(self.directory)
+
     def test_tls_replacement_retains_update_routes(self):
         rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
                                   Path("/run/test"), "127.0.0.1", True, True)
