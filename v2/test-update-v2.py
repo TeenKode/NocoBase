@@ -286,6 +286,116 @@ class UpdateTests(unittest.TestCase):
     def test_backup_seal_failure_prevents_migration(self):
         self.exercise_reuse(failure="seal")
 
+    def test_restore_resource_classification_requires_matching_identities(self):
+        identity = {"old_database": 101, "restored_database": 102,
+                    "old_storage": [1,10], "restored_storage": [1,11]}
+        for db, storage, expected in (
+            ((101,102,None), ([1,10],None,[1,11]), ("before_switch","before_move")),
+            ((102,None,101), (None,[1,10],[1,11]), ("after_switch","between_moves")),
+            ((102,None,101), ([1,11],[1,10],None), ("after_switch","after_install")),
+            ((103,None,101), ([1,99],[1,10],None), ("unknown","unknown")),
+        ):
+            actual = updater.classify_restore_resources(identity, {
+                "databases":dict(zip(updater.RESTORE_DATABASES,db)),
+                "storage":dict(zip(("live","failed","staged"),storage))})
+            self.assertEqual((actual["database"],actual["storage"]),expected)
+            self.assertFalse(actual["automatic_replay_allowed"])
+
+    def test_restore_identity_bound_to_operation_and_real_directory_renames(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data, backup = base / "data", base / "backup"
+            marker = {"schema":1,"operation":"a"*32,"previous":"0.1.0","target":"0.1.2",
+                      "phase":"rolling_back","old_config_sha256":"b"*64,"new_config_sha256":"c"*64}
+            stage = base / (".otkrytie-restore-" + marker["operation"])
+            (data / "storage").mkdir(parents=True)
+            stage.mkdir(mode=0o700)
+            (stage / "storage").mkdir()
+            backup.mkdir()
+            (backup / "operation-id").write_text(marker["operation"]+"\n")
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p.resolve(strict=True)))
+            postgres = stack.enter_context(patch.object(updater, "postgres",
+                return_value=SimpleNamespace(stdout="otkrytie|101\notkrytie_restore|102\n")))
+            updater.capture_restore_identity(backup, marker)
+            self.assertEqual((backup / updater.RESTORE_IDENTITY).stat().st_mode & 0o777,0o600)
+            actual = updater.inspect_restore_resources(backup,marker)
+            self.assertEqual((actual["database"],actual["storage"]),("before_switch","before_move"))
+            postgres.return_value.stdout = "otkrytie|102\notkrytie_failed|101\n"
+            (data / "storage").rename(data / "storage.failed")
+            self.assertEqual(updater.inspect_restore_resources(backup,marker)["storage"],"between_moves")
+            (stage / "storage").rename(data / "storage")
+            self.assertEqual(updater.inspect_restore_resources(backup,marker)["storage"],"after_install")
+            self.assertEqual(updater.inspect_restore_resources(backup,dict(marker,target="0.1.3"))["availability"],"invalid")
+            with self.assertRaises(ValueError):
+                updater.capture_restore_identity(backup,marker)
+            self.assertTrue(all(c.args[0]=="psql" and "SELECT datname, oid" in c.args[-1]
+                                for c in postgres.call_args_list))
+
+    def test_restore_progress_is_operation_bound_and_strict(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p.resolve(strict=True)))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            marker = {"schema":1,"operation":"a"*32,"previous":"0.1.0","target":"0.1.2",
+                      "phase":"rolling_back","old_config_sha256":"b"*64,"new_config_sha256":"c"*64}
+            (directory / "operation-id").write_text(marker["operation"]+"\n")
+            self.assertIsNone(updater.restore_state(directory, marker))
+            updater.advance_restore(directory, marker, None, "prepared")
+            self.assertEqual(updater.restore_state(directory, marker)["phase"], "prepared")
+            with self.assertRaises(ValueError):
+                updater.advance_restore(directory, marker, None, "prepared")
+            with self.assertRaises(ValueError):
+                updater.advance_restore(directory, marker, "prepared", "database_switched")
+            with self.assertRaises(ValueError):
+                updater.restore_state(directory, dict(marker, target="0.1.3"))
+            for before, after in zip(updater.RESTORE_PHASES, updater.RESTORE_PHASES[1:]):
+                updater.advance_restore(directory, marker, before, after)
+            self.assertEqual(updater.restore_state(directory, marker)["phase"], "complete")
+            state = directory / updater.RESTORE_STATE
+            state.write_text('{"schema":1,"schema":1}')
+            with self.assertRaises(ValueError):
+                updater.restore_state(directory, marker)
+
+    def test_restore_switch_failure_preserves_staged_storage_and_pending_state(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data, backup = base / "data", base / "backup"
+            (data / "storage").mkdir(parents=True)
+            backup.mkdir()
+            (data / "storage/old").write_bytes(b"old")
+            marker = {"schema":1,"operation":"a"*32,"previous":"0.1.0","target":"0.1.2",
+                      "phase":"rolling_back","old_config_sha256":"b"*64,"new_config_sha256":"c"*64}
+            (backup / "operation-id").write_text(marker["operation"]+"\n")
+            (backup / "database.dump").write_bytes(b"synthetic")
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p))
+            store = stack.enter_context(patch.object(updater, "OperationStore"))
+            store.return_value.read.return_value = marker
+            stack.enter_context(patch.object(updater, "verify_backup"))
+            stack.enter_context(patch.object(updater, "validate_storage_archive"))
+            def postgres(command, *args, **kwargs):
+                if command == "psql":
+                    raise OSError("synthetic ambiguous database commit")
+            stack.enter_context(patch.object(updater, "postgres", side_effect=postgres))
+            capture = stack.enter_context(patch.object(updater, "capture_restore_identity"))
+            def extract(*args, **kwargs):
+                path = Path(args[2]) / "storage"
+                path.mkdir()
+                (path / "new").write_bytes(b"new")
+            stack.enter_context(patch.object(updater, "run", side_effect=extract))
+            with self.assertRaisesRegex(OSError, "ambiguous"):
+                updater.restore(backup)
+            stage = base / (".otkrytie-restore-" + marker["operation"])
+            self.assertEqual((stage / "storage/new").read_bytes(), b"new")
+            self.assertEqual((data / "storage/old").read_bytes(), b"old")
+            self.assertEqual(updater.restore_state(backup, marker)["phase"], "database_switch_pending")
+            capture.assert_called_once_with(backup, marker)
+            with self.assertRaisesRegex(ValueError, "manual review"):
+                updater.restore(backup)
+
     def test_storage_archive_rejects_unsafe_members_before_extract(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(updater, "protected", side_effect=lambda p:p):
             archive = Path(tmp) / "storage.tar"
@@ -441,6 +551,7 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse(result["automatic_replay_allowed"])
             self.assertFalse(result["restore_verified"])
             self.assertEqual(result["backup_integrity"], "absent")
+            self.assertEqual(result["restore_progress"], {"availability": "absent", "phase": None})
             self.assertEqual(store.path.read_bytes(), marker_before)
             self.assertEqual((etc / "gateway.conf").read_bytes(), blocked)
             (etc / "gateway.conf").write_bytes(b"unknown")
