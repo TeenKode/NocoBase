@@ -25,6 +25,14 @@ class PreflightTests(unittest.TestCase):
                 self.run_guard("v2_check_paths " + shlex.quote(str(p / name)), False)
             self.run_guard("v2_check_paths " + shlex.quote(str(p / "absent")), True)
 
+    def test_clean_host_includes_new_log_and_broker_artifacts(self):
+        result = self.run_guard("v2_check_paths() { printf '%s\\n' \"$@\"; return 1; }; v2_check_clean_host", False)
+        for path in ("/run/otkrytie-update-log", "/run/otkrytie-update-log.sock",
+                     "/etc/systemd/system/otkrytie-update-log.service",
+                     "/etc/systemd/system/otkrytie-update-log.socket",
+                     "/run/otkrytie-update-broker.sock", "/var/cache/otkrytie-update-preflight"):
+            self.assertIn(path, result.stdout.splitlines())
+
     def test_system_identities(self):
         prefix = "v2_check_paths() { return 0; }\n"
         self.run_guard(prefix + "getent() { return 2; }; v2_check_clean_host", True)

@@ -27,7 +27,8 @@ DATA = Path("/var/lib/otkrytie")
 UNITS = Path("/etc/systemd/system")
 TLS_UNITS = ("otkrytie-tls.service", "otkrytie-tls.socket")
 STATUS_UNITS = ("otkrytie-update-status.service", "otkrytie-update-status.socket")
-ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS)
+LOG_UNITS = ("otkrytie-update-log.service", "otkrytie-update-log.socket")
+ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS, LOG_UNITS)
 HISTORY = Path("/var/lib/otkrytie-updates")
 SERVICE = "otkrytie.service"
 GATEWAY = "otkrytie-gateway.service"
@@ -39,6 +40,7 @@ BOOTSTRAP_FILES = (
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
     "maintenance_gateway.py", "update_operation.py", "update_auth.py",
+    "update_log_access.py", "update_log_web.py",
 )
 
 
@@ -206,16 +208,15 @@ def gateway_lock():
 def prepare_admin_routes(bundle, staging):
     """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
-    if len(settings) != 7:
-        raise ValueError("Independent log route requires a supported updater migration")
-    old_flags = tuple(settings[5:])
+    # Legacy gateways expose two flags; a missing log route is false.
+    old_flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
     old_certificate = leaf_der(protected(certificate).read_bytes())
-    desired = config(host, *settings[:5], tls_web=True, updates_web=True,
+    desired = config(host, *settings[:5], tls_web=True, updates_web=True, log_web=True,
                      certificate_directory=certificate.parent)
     candidate = staging / "gateway-candidate.conf"
     durable_replace(candidate, desired.encode("ascii"))
     blocked_old = render(host, settings, certificate.parent, old_config).encode("ascii")
-    blocked_new = render(host, (*settings[:5], True, True), certificate.parent, desired).encode("ascii")
+    blocked_new = render(host, (*settings[:5], True, True, True), certificate.parent, desired).encode("ascii")
     for name, contents in (("gateway-blocked-old.conf", blocked_old),
                            ("gateway-blocked-new.conf", blocked_new)):
         path = staging / name
@@ -262,11 +263,13 @@ def quiesce_admin_routes(plan):
 
 
 def probe_admin_routes(plan, flags):
-    for enabled, path, header in zip(flags, ("/_otkrytie/tls", "/_otkrytie/updates"),
-                                     ("X-Otkrytie-TLS", "X-Otkrytie-Updates")):
+    endpoints = (("/_otkrytie/tls", "X-Otkrytie-TLS", 200),
+                 ("/_otkrytie/updates", "X-Otkrytie-Updates", 200),
+                 ("/_otkrytie/updates/log", "X-Otkrytie-Updates", 405))
+    for enabled, (path, header, status) in zip(flags, endpoints):
         if enabled:
             wait_for_gateway(plan["host"], plan["port"], plan["certificate"], None,
-                             path=path, header=(header, "1"))
+                             path=path, header=(header, "1"), expected_status=status)
 
 
 def activate_admin_routes(plan, *, maintenance=False):
@@ -287,7 +290,7 @@ def activate_admin_routes(plan, *, maintenance=False):
             run("systemctl", "start", group[1])
     durable_replace(ETC / "gateway.conf", plan["blocked_new"] if maintenance else plan["candidate"])
     reload_service("otkrytie-gateway.service")
-    probe_admin_routes(plan, (True, True))
+    probe_admin_routes(plan, (True, True, True))
 
 
 def restore_admin_routes(plan, *, maintenance=False):
