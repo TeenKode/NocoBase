@@ -99,7 +99,7 @@ install -d -m 0750 -o otkrytie -g otkrytie "$app_root" /var/lib/otkrytie
 install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,start_guard.py,start_guard_install.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
 install -d -m 0755 "$app_root/bootstrap"
 cp -a /opt/otkrytie/bootstrap/. "$app_root/bootstrap/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS} /opt/otkrytie/bootstrap/dependencies/
@@ -131,7 +131,24 @@ chmod 0750 /etc/otkrytie
 ln -s "$app" /opt/otkrytie/current
 install -m 0644 "$here/v2/deploy/otkrytie.service" /etc/systemd/system/otkrytie.service
 install -m 0644 "$here/deploy/"{otkrytie-gateway.service,otkrytie-tls.service,otkrytie-tls.socket,otkrytie-update-status.service,otkrytie-update-status.socket,otkrytie-update-log.service,otkrytie-update-log.socket} /etc/systemd/system/
+# Install the stable root-only guard before the first application start.
+python3 - "$here/v2" <<'PYTHON_START_GUARD'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import start_guard_install
+source = Path(sys.argv[1])
+start_guard_install.stage(source)
+start_guard_install.install_dropin()
+PYTHON_START_GUARD
 systemctl daemon-reload
+condition="$(systemctl show --property=ExecCondition --value otkrytie.service)"
+python3 - "$here/v2" "$condition" <<'PYTHON_VERIFY_GUARD'
+import sys
+sys.path.insert(0, sys.argv[1])
+import start_guard_install
+start_guard_install.verify_effective_condition(sys.argv[2])
+PYTHON_VERIFY_GUARD
 started=1
 systemctl enable --now otkrytie.service
 ready=0
