@@ -45,6 +45,25 @@ class AuthTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 auth.read_session(io.BytesIO(b"revoked.token"))
 
+    def test_nonseekable_terminal_uses_unbuffered_file(self):
+        terminal = io.StringIO()
+        with patch.object(auth.io, "FileIO", return_value=object()) as raw, \
+             patch.object(auth.io, "TextIOWrapper", return_value=terminal), \
+             patch.object(terminal, "readline", return_value="admin\n"), \
+             patch.object(auth.getpass, "getpass", return_value="synthetic-password"), \
+             patch.object(auth, "authenticate", return_value="synthetic.token") as check:
+            self.assertEqual(auth.session_from_login(None, prompt=True), "synthetic.token")
+            raw.assert_called_once_with("/dev/tty", "r+")
+            check.assert_called_once_with("admin", "synthetic-password")
+
+    def test_terminal_eof_does_not_prompt_for_password(self):
+        with patch.object(auth.io, "FileIO", return_value=object()), \
+             patch.object(auth.io, "TextIOWrapper", return_value=io.StringIO()), \
+             patch.object(auth.getpass, "getpass") as password:
+            with self.assertRaises(ValueError):
+                auth.session_from_login(None, prompt=True)
+            password.assert_not_called()
+
     def test_protected_file_mode_has_no_fallback(self):
         with patch.object(auth, "read_login", side_effect=ValueError("invalid file")), \
              patch.object(auth, "authenticate") as authenticate:

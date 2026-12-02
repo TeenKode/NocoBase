@@ -254,7 +254,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
-            run = stack.enter_context(patch.object(updater, "run"))
+            run = stack.enter_context(patch.object(updater, "run", return_value=SimpleNamespace(returncode=1)))
             stack.enter_context(patch.object(updater, "ready"))
             stack.enter_context(patch.object(updater, "wait_for_gateway"))
             restore = stack.enter_context(patch.object(updater, "restore"))
@@ -282,6 +282,40 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((root / "current").resolve(), active)
             restore.assert_not_called()
             self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
+            self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+
+    def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            etc = root / "etc"
+            etc.mkdir()
+            active = root / "releases/0.1.1/app"
+            active.mkdir(parents=True)
+            (root / "current").symlink_to(active)
+            (etc / "VERSION").write_text("0.1.1\n")
+            (etc / "gateway.conf").write_bytes(b"blocked")
+            stack.enter_context(patch.object(updater, "ROOT", root))
+            stack.enter_context(patch.object(updater, "ETC", etc))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p))
+            stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+            store = update_operation.OperationStore(etc)
+            op = store.begin("0.1.0", "0.1.1", b"old", b"normal")
+            phases = ["prepared", "isolated", "backed_up", "migrating", "verified", "committed"]
+            for before, after in zip(phases, phases[1:]):
+                store.advance(op, before, after)
+            plan = {"candidate": b"normal", "blocked_new": b"blocked"}
+            def set_gateway(plan, contents, status):
+                (etc / "gateway.conf").write_bytes(contents)
+            gateway = stack.enter_context(patch.object(updater, "set_gateway", side_effect=set_gateway))
+            def failed_release(*args):
+                store.path.unlink()
+                raise OSError("directory fsync failed")
+            stack.enter_context(patch.object(store, "release", side_effect=failed_release))
+            with self.assertRaisesRegex(OSError, "fsync"):
+                updater.finish_gateway(plan, store, op, "0.1.1", committed=True)
+            self.assertIsNone(store.read())
+            self.assertEqual((etc / "gateway.conf").read_bytes(), b"normal")
+            gateway.assert_called_once_with(plan, b"normal", 200)
 
     def test_backup_under_installation_root_fails_before_service_stop(self):
         self.exercise_reuse("backup")

@@ -27,7 +27,8 @@ DATA = Path("/var/lib/otkrytie")
 UNITS = Path("/etc/systemd/system")
 TLS_UNITS = ("otkrytie-tls.service", "otkrytie-tls.socket")
 STATUS_UNITS = ("otkrytie-update-status.service", "otkrytie-update-status.socket")
-ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS)
+LOG_UNITS = ("otkrytie-update-log.service", "otkrytie-update-log.socket")
+ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS, LOG_UNITS)
 HISTORY = Path("/var/lib/otkrytie-updates")
 SERVICE = "otkrytie.service"
 GATEWAY = "otkrytie-gateway.service"
@@ -39,6 +40,7 @@ BOOTSTRAP_FILES = (
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
     "maintenance_gateway.py", "update_operation.py", "update_auth.py",
+    "update_log_access.py", "update_log_web.py",
 )
 
 
@@ -206,16 +208,15 @@ def gateway_lock():
 def prepare_admin_routes(bundle, staging):
     """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
-    if len(settings) != 7:
-        raise ValueError("Independent log route requires a supported updater migration")
-    old_flags = tuple(settings[5:])
+    # Legacy gateways expose two flags; a missing log route is false.
+    old_flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
     old_certificate = leaf_der(protected(certificate).read_bytes())
-    desired = config(host, *settings[:5], tls_web=True, updates_web=True,
+    desired = config(host, *settings[:5], tls_web=True, updates_web=True, log_web=True,
                      certificate_directory=certificate.parent)
     candidate = staging / "gateway-candidate.conf"
     durable_replace(candidate, desired.encode("ascii"))
     blocked_old = render(host, settings, certificate.parent, old_config).encode("ascii")
-    blocked_new = render(host, (*settings[:5], True, True), certificate.parent, desired).encode("ascii")
+    blocked_new = render(host, (*settings[:5], True, True, True), certificate.parent, desired).encode("ascii")
     for name, contents in (("gateway-blocked-old.conf", blocked_old),
                            ("gateway-blocked-new.conf", blocked_new)):
         path = staging / name
@@ -262,11 +263,13 @@ def quiesce_admin_routes(plan):
 
 
 def probe_admin_routes(plan, flags):
-    for enabled, path, header in zip(flags, ("/_otkrytie/tls", "/_otkrytie/updates"),
-                                     ("X-Otkrytie-TLS", "X-Otkrytie-Updates")):
+    endpoints = (("/_otkrytie/tls", "X-Otkrytie-TLS", 200),
+                 ("/_otkrytie/updates", "X-Otkrytie-Updates", 200),
+                 ("/_otkrytie/updates/log", "X-Otkrytie-Updates", 405))
+    for enabled, (path, header, status) in zip(flags, endpoints):
         if enabled:
             wait_for_gateway(plan["host"], plan["port"], plan["certificate"], None,
-                             path=path, header=(header, "1"))
+                             path=path, header=(header, "1"), expected_status=status)
 
 
 def activate_admin_routes(plan, *, maintenance=False):
@@ -287,7 +290,7 @@ def activate_admin_routes(plan, *, maintenance=False):
             run("systemctl", "start", group[1])
     durable_replace(ETC / "gateway.conf", plan["blocked_new"] if maintenance else plan["candidate"])
     reload_service("otkrytie-gateway.service")
-    probe_admin_routes(plan, (True, True))
+    probe_admin_routes(plan, (True, True, True))
 
 
 def restore_admin_routes(plan, *, maintenance=False):
@@ -345,11 +348,25 @@ def finish_gateway(plan, store, operation, version, *, committed):
                 or digest(normal) != marker[key]):
             raise ValueError("Terminal marker differs from gateway plan")
         set_gateway(plan, normal, 200)
-        store.release(operation, installed, version, protected(ETC / "gateway.conf").read_bytes())
+        actual = protected(ETC / "gateway.conf").read_bytes()
     except BaseException:
-        # Keep the terminal marker for explicit recovery. Best effort to
-        # restore maintenance; never roll back a committed database here.
+        # Keep the terminal marker for explicit recovery. Never restore the
+        # database from the older backup after committing the new release.
         set_gateway(plan, blocked, 503)
+        raise
+    try:
+        store.release(operation, installed, version, actual)
+    except BaseException:
+        # Unlink may have succeeded before directory fsync failed. If the
+        # marker is already absent, the verified normal gateway must remain
+        # open; otherwise a closed gateway would have no recovery marker.
+        # A crash may resurrect only the terminal marker, not migrate data.
+        try:
+            remaining = store.read()
+        except (OSError, ValueError):
+            remaining = marker
+        if remaining is not None:
+            set_gateway(plan, blocked, 503)
         raise
 
 
@@ -561,6 +578,10 @@ def recover_terminal(operation, backup):
     # Do not restart the app, change VERSION/current or restore any data.
     # Check health before reopening, then validate the exact HTTPS endpoint.
     ready(load_local("api-readiness"))
+    # A dead gateway must not prevent recovery. Establish the known closed
+    # configuration before probing admin routes, then reopen normally.
+    if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
+        set_gateway(plan, blocked, 503)
     probe_admin_routes(plan, settings[5:])
     finish_gateway(plan, store, operation, version, committed=committed)
     print("Terminal update recovered; application data unchanged", flush=True)
