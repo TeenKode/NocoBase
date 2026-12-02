@@ -139,6 +139,9 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
                 self.assertEqual(update_operation.OperationStore(etc).read()["phase"], "isolated")
             stack.enter_context(patch.object(updater, "backup", side_effect=backup_check))
+            seal = stack.enter_context(patch.object(updater, "seal_backup"))
+            if failure == "seal":
+                seal.side_effect = ValueError("backup seal failed")
             def activate(plan, *, maintenance=False):
                 self.assertTrue(maintenance)
                 (etc / "gateway.conf").write_bytes(plan["blocked_new"])
@@ -234,7 +237,12 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
-                if failure == "migration":
+                if failure == "seal":
+                    self.assertIsNone(marker)
+                    self.assertEqual((root / "current").resolve(), current)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    restore.assert_not_called()
+                elif failure == "migration":
                     self.assertIsNone(marker)
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
@@ -273,6 +281,56 @@ class UpdateTests(unittest.TestCase):
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
                 self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
+
+    def test_backup_seal_failure_prevents_migration(self):
+        self.exercise_reuse(failure="seal")
+
+    def test_backup_manifest_integrity_and_operation_binding(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p.resolve(strict=True)))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            marker = {"schema":1,"operation":"a"*32,"previous":"0.1.0","target":"0.1.2",
+                      "phase":"isolated","old_config_sha256":"b"*64,"new_config_sha256":"c"*64}
+            (directory / "operation-id").write_text(marker["operation"] + "\n")
+            for name in updater.BACKUP_FILES:
+                path = directory / name
+                path.write_bytes(b"synthetic backup " + name.encode())
+                path.chmod(0o600)
+            updater.seal_backup(directory, marker)
+            manifest = directory / updater.BACKUP_MANIFEST
+            self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(updater.verify_backup(directory, dict(marker, phase="rolling_back")))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                updater.seal_backup(directory, marker)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                updater.verify_backup(directory, dict(marker, target="0.1.3"))
+            path = directory / "database.dump"
+            original = path.read_bytes()
+            path.write_bytes(b"x"*len(original))
+            with self.assertRaisesRegex(ValueError, "integrity"):
+                updater.verify_backup(directory, marker)
+            path.write_bytes(original)
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "Unprotected"):
+                updater.verify_backup(directory, marker)
+            path.chmod(0o600)
+            manifest.write_text('{"schema":1,"schema":1}')
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                updater.verify_backup(directory, marker)
+
+    def test_restore_refuses_bad_backup_before_postgres_or_storage(self):
+        marker = {"phase":"rolling_back"}
+        with patch.object(updater, "protected", side_effect=lambda p:p), \
+             patch.object(updater, "OperationStore") as store, \
+             patch.object(updater, "verify_backup", side_effect=ValueError("integrity mismatch")) as verify, \
+             patch.object(updater, "postgres") as postgres, patch.object(updater, "run") as run:
+            store.return_value.read.return_value = marker
+            with self.assertRaisesRegex(ValueError, "integrity"):
+                updater.restore(Path("/synthetic/backup"))
+            verify.assert_called_once_with(Path("/synthetic/backup"), marker)
+            postgres.assert_not_called()
+            run.assert_not_called()
 
     def test_same_contract_reuses_dependencies_without_package_manager(self):
         self.exercise_reuse()
@@ -337,6 +395,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(result["backup_files"], {"database.dump": "present_unverified", "storage.tar": "absent"})
             self.assertFalse(result["automatic_replay_allowed"])
             self.assertFalse(result["restore_verified"])
+            self.assertEqual(result["backup_integrity"], "absent")
             self.assertEqual(store.path.read_bytes(), marker_before)
             self.assertEqual((etc / "gateway.conf").read_bytes(), blocked)
             (etc / "gateway.conf").write_bytes(b"unknown")
@@ -354,6 +413,74 @@ class UpdateTests(unittest.TestCase):
                 updater.inspect_recovery(ident, backup)
             run.assert_not_called()
             restore.assert_not_called()
+
+    def test_pre_migration_recovery_never_restores_or_switches_data(self):
+        from gateway import config
+        from maintenance_gateway import render
+        import json
+        for scenario in ("success", "foreign_unit", "failed_start", "migration"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                base = Path(tmp)
+                etc, root, backup, units = (base / name for name in ("etc", "app", "backup", "units"))
+                for p in (etc, root, backup, units):
+                    p.mkdir()
+                active = root / "releases/0.1.0/app"
+                active.mkdir(parents=True)
+                (root / "current").symlink_to(active)
+                (etc / "VERSION").write_text("0.1.0\n")
+                (etc / "tls.crt").write_bytes(b"certificate")
+                settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", True, False)
+                old = config("127.0.0.1", *settings).encode("ascii")
+                new = config("127.0.0.1", *(settings[:5] + (True, True, True))).encode("ascii")
+                blocked = render("127.0.0.1", settings, etc, old.decode()).encode("ascii")
+                (etc / "gateway.conf").write_bytes(blocked)
+                (backup / "previous-gateway.conf").write_bytes(old)
+                (backup / "gateway-candidate.conf").write_bytes(new)
+                evidence = {}
+                for name in updater.TLS_UNITS:
+                    (units / name).write_bytes(name.encode())
+                    evidence[name] = updater.digest(name.encode())
+                (backup / "previous-admin-units.json").write_text(json.dumps(evidence))
+                for name, value in (("ETC", etc), ("ROOT", root), ("UNITS", units),
+                                    ("DATA", base / "data"), ("HISTORY", base / "history")):
+                    stack.enter_context(patch.object(updater, name, value))
+                stack.enter_context(patch.object(updater, "protected", side_effect=lambda p:p.resolve(strict=True)))
+                stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+                stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
+                run = stack.enter_context(patch.object(updater, "run"))
+                ready = stack.enter_context(patch.object(updater, "ready"))
+                stack.enter_context(patch.object(updater, "wait_for_gateway"))
+                stack.enter_context(patch.object(updater, "record"))
+                restore = stack.enter_context(patch.object(updater, "restore"))
+                switch = stack.enter_context(patch.object(updater, "switch_active"))
+                store = update_operation.OperationStore(etc)
+                ident = store.begin("0.1.0", "0.1.1", old, new)
+                (backup / "operation-id").write_text(ident + "\n")
+                store.advance(ident, "prepared", "isolated")
+                store.advance(ident, "isolated", "backed_up")
+                if scenario == "migration":
+                    store.advance(ident, "backed_up", "migrating")
+                if scenario == "foreign_unit":
+                    (units / updater.LOG_UNITS[0]).write_text("foreign")
+                if scenario == "failed_start":
+                    ready.side_effect = ValueError("startup failed")
+                if scenario == "success":
+                    updater.recover_before_migration(ident, backup)
+                    self.assertIsNone(store.read())
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), old)
+                else:
+                    with self.assertRaises(ValueError):
+                        updater.recover_before_migration(ident, backup)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), blocked)
+                    if scenario == "failed_start":
+                        self.assertEqual(store.read()["phase"], "rollback_failed")
+                    else:
+                        self.assertFalse(any(c.args[:2] in (("systemctl", "start"), ("systemctl", "stop"))
+                                             for c in run.call_args_list))
+                self.assertEqual((root / "current").resolve(), active)
+                self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
+                restore.assert_not_called()
+                switch.assert_not_called()
 
     def test_terminal_recovery_never_restores_data(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

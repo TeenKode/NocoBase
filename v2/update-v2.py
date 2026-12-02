@@ -21,7 +21,7 @@ from update_log_access import GrantStore
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
 from maintenance_gateway import durable_replace, render
-from update_operation import OperationStore, digest
+from update_operation import OperationStore, digest, validate as validate_operation, unique_object
 
 ROOT = Path("/opt/otkrytie")
 ETC = Path("/etc/otkrytie")
@@ -99,6 +99,87 @@ def postgres(command, *args, **kwargs):
     return run("runuser", "-u", "postgres", "--", command, *args, **kwargs)
 
 
+BACKUP_FILES = ("database.dump", "storage.tar")
+BACKUP_MANIFEST = "backup-manifest.json"
+BACKUP_OWNER = 0
+
+
+def backup_file_info(path):
+    """Hash a fixed root-protected file without following links or devices."""
+    protected(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != BACKUP_OWNER
+                or before.st_nlink != 1 or before.st_mode & 0o077 or before.st_size <= 0):
+            raise ValueError("Unprotected or empty backup component")
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(stream.fileno())
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("Backup component changed during hashing")
+    return {"size": before.st_size, "sha256": checksum}
+
+
+def backup_identity(directory, marker):
+    validate_operation(marker)
+    protected(directory)
+    if not directory.is_dir():
+        raise ValueError("Expected operation backup directory")
+    if read_recovery_file(directory / "operation-id", 64) != (marker["operation"] + "\n").encode("ascii"):
+        raise ValueError("Backup belongs to a different operation")
+    return {key: marker[key] for key in ("operation", "previous", "target",
+                                        "old_config_sha256", "new_config_sha256")}
+
+
+def seal_backup(directory, marker):
+    """Persist inventory before the durable backed_up phase is advanced."""
+    identity = backup_identity(directory, marker)
+    if marker["phase"] != "isolated":
+        raise ValueError("Backup must be sealed before migration")
+    manifest = directory / BACKUP_MANIFEST
+    if manifest.exists() or manifest.is_symlink():
+        raise ValueError("Backup manifest already exists")
+    data = {"schema": 1, **identity,
+            "files": {name: backup_file_info(directory / name) for name in BACKUP_FILES}}
+    durable_replace(manifest, (json.dumps(data, sort_keys=True) + "\n").encode("ascii"))
+
+
+def verify_backup(directory, marker):
+    """Verify byte integrity, not semantic restore readiness. No mutations."""
+    identity = backup_identity(directory, marker)
+    manifest = directory / BACKUP_MANIFEST
+    protected(manifest)
+    fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != BACKUP_OWNER
+                or info.st_nlink != 1 or info.st_mode & 0o077 or not 0 < info.st_size <= 4096):
+            raise ValueError("Unprotected backup manifest")
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("Oversized backup manifest")
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError("Invalid backup manifest") from exc
+    if (not isinstance(data, dict) or set(data) != {"schema", "files", *identity}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or any(data[key] != value for key, value in identity.items())
+            or not isinstance(data["files"], dict) or set(data["files"]) != set(BACKUP_FILES)):
+        raise ValueError("Backup manifest identity or inventory mismatch")
+    for name in BACKUP_FILES:
+        expected = data["files"][name]
+        if (not isinstance(expected, dict) or set(expected) != {"size", "sha256"}
+                or type(expected["size"]) is not int or expected["size"] <= 0
+                or not isinstance(expected["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", expected["sha256"])):
+            raise ValueError("Invalid backup manifest entry")
+        if backup_file_info(directory / name) != expected:
+            raise ValueError("Backup component integrity mismatch")
+    return True
+
+
 def backup(directory):
     with (directory / "database.dump").open("xb") as out:
         postgres("pg_dump", "-Fc", "--no-owner", "--no-privileges", "--dbname=otkrytie", stdout=out)
@@ -113,6 +194,11 @@ def backup(directory):
 
 
 def restore(directory):
+    # Verify the exact backup before any database or storage mutation.
+    marker = OperationStore(protected(ETC)).read()
+    if marker is None or marker["phase"] != "rolling_back":
+        raise ValueError("Backup restoration requires an active rollback marker")
+    verify_backup(directory, marker)
     # Keep the failed database and storage available for diagnosis.
     db = "otkrytie_restore"
     postgres("createdb", "--owner=otkrytie", "--template=template0", "--encoding=UTF8", db)
@@ -243,6 +329,10 @@ def prepare_admin_routes(bundle, staging):
         else:
             new_groups.append(group)
     durable_replace(staging / "previous-gateway.conf", old_config.encode("ascii"))
+    evidence = {name: digest(unit_bytes[name]) for group, enabled in zip(ADMIN_UNITS, old_flags)
+                if enabled for name in group}
+    durable_replace(staging / "previous-admin-units.json",
+                    (json.dumps(evidence, sort_keys=True) + "\n").encode("ascii"))
     return {"old_flags": old_flags, "new_groups": tuple(new_groups),
             "unit_bytes": unit_bytes, "old": old_config.encode("ascii"),
             "candidate": desired.encode("ascii"), "host": host,
@@ -508,6 +598,7 @@ def update(args):
                 record_phase("isolated", previous, args.version, root, operation)
                 run("systemctl", "stop", SERVICE)
                 backup(root)
+                seal_backup(root, store.read())
                 store.advance(operation, "isolated", "backed_up")
                 record_phase("backed_up", previous, args.version, root, operation)
                 admin_touched = True
@@ -636,6 +727,14 @@ def inspect_recovery(operation, backup):
             files[name] = "absent"
         except (OSError, ValueError):
             files[name] = "invalid"
+    try:
+        verify_backup(backup, marker)
+        integrity = "verified"
+    except FileNotFoundError:
+        manifest = backup / BACKUP_MANIFEST
+        integrity = "invalid" if manifest.exists() or manifest.is_symlink() else "absent"
+    except (OSError, ValueError, TypeError, RecursionError):
+        integrity = "invalid"
     phase = marker["phase"]
     previous = marker["previous"]
     expected = marker["target"] if phase == "committed" else previous
@@ -653,8 +752,69 @@ def inspect_recovery(operation, backup):
             "installed": installed if installed in (previous, marker["target"]) else None,
             "active": active_version, "gateway_matches": matches,
             "gateway_known": known_gateway, "backup_files": files,
-            "assessment": assessment, "restore_verified": False,
+            "assessment": assessment, "backup_integrity": integrity, "restore_verified": False,
             "automatic_replay_allowed": False}
+
+
+def recover_before_migration(operation, backup):
+    """Explicitly restore availability of the OLD app, never restore data.
+
+    Only phases durably recorded before candidate startup qualify. A crash
+    during this recovery leaves rolling_back for manual review; never replay
+    an ambiguous rollback. Both locks are held by the CLI.
+    """
+    report = inspect_recovery(operation, backup)
+    if report["assessment"] != "pre_migration_review_candidate":
+        raise ValueError("Operation is not a pre-migration recovery candidate")
+    store = OperationStore(protected(ETC))
+    marker = store.read()
+    phase = marker["phase"]
+    previous = marker["previous"]
+    normal = read_recovery_file(backup / "previous-gateway.conf", 16384)
+    _, host, settings, cert = read_gateway(ETC, rendered=normal.decode("ascii"))
+    blocked = render(host, settings, cert.parent, normal.decode("ascii")).encode("ascii")
+    flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+    # Evidence is produced before the marker by signed updater preflight.
+    # No adoption, deletion or rewriting of units during recovery.
+    evidence = json.loads(read_recovery_file(backup / "previous-admin-units.json", 4096),
+                          object_pairs_hook=unique_object)
+    names = {name for group, enabled in zip(ADMIN_UNITS, flags) if enabled for name in group}
+    if not isinstance(evidence, dict) or set(evidence) != names:
+        raise ValueError("Previous administrative unit inventory mismatch")
+    for group, enabled in zip(ADMIN_UNITS, flags):
+        for name in group:
+            path = UNITS / name
+            if enabled:
+                if digest(read_recovery_file(path, 65536)) != evidence[name]:
+                    raise ValueError("Previous administrative unit changed")
+            elif path.exists() or path.is_symlink():
+                raise ValueError("Unexpected administrative unit before migration")
+        if enabled:
+            run("systemctl", "is-enabled", "--quiet", group[1])
+    plan = {"host": host, "port": settings[0],
+            "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
+            "old": normal, "blocked_old": blocked}
+    # Never start a service until the old config, old version and all
+    # previously installed units have been matched. No restore, rename,
+    # candidate removal or VERSION/current change anywhere in this path.
+    set_gateway(plan, blocked, 503)
+    store.advance(operation, phase, "rolling_back")
+    record_phase("rolling_back", previous, marker["target"], backup, operation)
+    try:
+        for group, enabled in zip(ADMIN_UNITS, flags):
+            if enabled:
+                run("systemctl", "start", group[1])
+        run("systemctl", "start", SERVICE)
+        ready(load_local("api-readiness"))
+        probe_admin_routes(plan, flags)
+    except BaseException:
+        store.advance(operation, "rolling_back", "rollback_failed")
+        record_phase("rollback_failed", previous, marker["target"], backup, operation)
+        raise
+    store.advance(operation, "rolling_back", "rolled_back")
+    record("rolled_back", previous, marker["target"], backup, operation)
+    finish_gateway(plan, store, operation, previous, committed=False)
+    print("Pre-migration recovery complete; database and storage not restored. Candidate retained for review.", flush=True)
 
 
 def recover_terminal(operation, backup):
@@ -712,6 +872,7 @@ def main():
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument("--recover-terminal", metavar="OPERATION_ID")
     recovery.add_argument("--inspect-recovery", metavar="OPERATION_ID", help="Read-only recovery evidence check")
+    recovery.add_argument("--recover-before-migration", metavar="OPERATION_ID", help="Explicit recovery of old release before migration only")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
@@ -719,9 +880,9 @@ def main():
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    recovery_mode = args.recover_terminal or args.inspect_recovery
+    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration
     if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
-        parser.error("Choose a version to update, --recover-terminal or --inspect-recovery")
+        parser.error("Choose a version to update or exactly one recovery command")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
     # An interactive signed launcher also inherits the controlling terminal.
@@ -735,6 +896,8 @@ def main():
             if args.inspect_recovery:
                 print(json.dumps(inspect_recovery(args.inspect_recovery, args.backup_dir),
                                  ensure_ascii=False, indent=2))
+            elif args.recover_before_migration:
+                recover_before_migration(args.recover_before_migration, args.backup_dir)
             elif args.recover_terminal:
                 recover_terminal(args.recover_terminal, args.backup_dir)
             else:
