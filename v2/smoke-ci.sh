@@ -237,6 +237,45 @@ assert not (broker.STAGING / ".job-abcdefgh").exists()
 assert state["job"] == "a"*32
 PYTHON_STATE_CHECK
 echo 'Verified broker startup recovery of orphan staging and interrupted state'
+
+# Use a real native root session, but select the installed version. The
+# broker must refuse it before release metadata, downloads or target writes.
+sudo --preserve-env=INIT_ROOT_USERNAME,INIT_ROOT_PASSWORD,OTKRYTIE_CI_VERSION python3 - "$source_dir" <<'PYTHON_VERIFY_AUTHORIZED'
+import http.client
+import json
+import os
+import socket
+import sys
+sys.path.insert(0, sys.argv[1])
+from update_auth import authenticate
+import update_broker as broker
+
+class LocalHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect("/run/otkrytie-update-verify.sock")
+
+target = os.environ["OTKRYTIE_CI_VERSION"]
+session = authenticate(os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+client = LocalHTTP("localhost", timeout=30)
+try:
+    client.request("POST", "/_otkrytie/updates/verify", headers={
+        "Origin": "https://school.example", "X-Otkrytie-Origin": "https://school.example",
+        "Authorization": "Bearer " + session, "X-Otkrytie-Version": target})
+    response = client.getresponse()
+    assert response.status == 200
+    result = json.loads(response.read(4096))
+    assert result == {"schema":1, "state":"verification_refused", "target":target,
+                      "signature_verified":False, "compatibility":"unknown", "apply_enabled":False}
+finally:
+    client.close()
+state = broker.read_state()
+assert state["job"] != "a"*32 and state["target"] == target
+assert state["state"] == "verification_refused" and state["finished_at"] is not None
+PYTHON_VERIFY_AUTHORIZED
+echo 'Verified live native root ACL across HTTP bridge and broker, installed-version refusal without download'
+
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \
