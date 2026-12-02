@@ -59,7 +59,7 @@ download_metadata() {
     --header 'Accept: application/vnd.github+json' --header 'X-GitHub-Api-Version: 2022-11-28'
     "$url" -o "$stage/$output" )
   if [[ -n "$api_token" ]]; then
-    [[ "$api_token" =~ ^[A-Za-z0-9_]+$ ]] || {
+    [[ "$api_token" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] || {
       echo 'Invalid release API token format' >&2; return 1;
     }
     printf 'Authorization: Bearer %s\n' "$api_token" | curl "${args[@]}" --header @-

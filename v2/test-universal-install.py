@@ -1,6 +1,7 @@
 """Regression tests for the stable bootstrap's embedded release selector."""
 import copy
 import runpy
+import subprocess
 import re
 from pathlib import Path
 import unittest
@@ -61,6 +62,41 @@ class SelectorTests(unittest.TestCase):
         self.assertIn("unset OTKRYTIE_RELEASE_API_TOKEN", script)
         self.assertNotIn("api_token", script.split("download() {", 1)[1].split("\n}", 1)[0])
         self.assertIn("unset api_token", script)
+
+    def test_bearer_token_formats_and_header_injection(self):
+        # Exercise the actual shell function with fake curl and synthetic tokens.
+        function = "download_metadata() {" + script.split(
+            "download_metadata() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        harness = r'''
+set -euo pipefail
+api_token="$1"
+stage=/tmp
+curl() {
+  printf 'ARG:%s\n' "$@"
+  for arg in "$@"; do
+    if [[ "$arg" == @- ]]; then cat; break; fi
+  done
+}
+''' + "\n" + function + "\ndownload_metadata 1 releases.json\n"
+        for token in ("ghs_synthetic_123", "eyJhbGciOiJ.abc-def_xyz.signature",
+                      "example+token/with~padding=="):
+            result = subprocess.run(["bash", "-c", harness, "test", token],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Authorization: Bearer " + token, result.stdout)
+            self.assertNotIn("ARG:" + token, result.stdout)
+            self.assertNotIn("ARG:--location", result.stdout)
+        for token in ("bad token", "bad\r\nX-Injected: yes", "bad\nheader",
+                      "bad\tvalue", "bad:token", "bad=middle"):
+            result = subprocess.run(["bash", "-c", harness, "test", token],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("Invalid release API token format", result.stderr)
+        result = subprocess.run(["bash", "-c", harness, "test", ""],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Authorization:", result.stdout)
 
     def test_verifier_is_independently_pinned(self):
         self.assertIn("verifier_version=0.1.0", script)
