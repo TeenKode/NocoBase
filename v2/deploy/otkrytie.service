@@ -1,0 +1,36 @@
+# Candidate unit; deploy only after native and LXC acceptance.
+[Unit]
+Description=Otkrytie NocoBase V2
+After=network.target postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=otkrytie
+Group=otkrytie
+WorkingDirectory=/opt/otkrytie/current
+Environment=HOME=/var/lib/otkrytie
+Environment=PATH=/opt/otkrytie-node/bin:/usr/bin:/bin
+Environment=APP_ENV_PATH=/etc/otkrytie/runtime.env
+Environment=STORAGE_PATH=/var/lib/otkrytie/storage
+Environment=APP_HOST=127.0.0.1 APP_PORT=13000 APP_ENV=production
+Environment=LANG=C.UTF-8 LC_ALL=C.UTF-8 PGCLIENTENCODING=UTF8
+ExecStart=/opt/otkrytie-node/bin/node /opt/otkrytie/current/node_modules/@nocobase/cli-v1/bin/index.js start --launch-mode node
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/otkrytie
+# CLI rewrites these existing regular files; do not make their parent directories writable.
+ReadWritePaths=/opt/otkrytie/current/tsconfig.paths.json
+ReadWritePaths=/opt/otkrytie/current/node_modules/@nocobase/app/dist/client/index.html
+ReadWritePaths=/opt/otkrytie/current/node_modules/@nocobase/app/dist/client/index.html.tpl
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
