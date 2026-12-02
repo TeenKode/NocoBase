@@ -1,3 +1,17 @@
 # Открытие · NocoBase
 
-Школьная информационная система на основе NocoBase 2 Community. Новый репозиторий без наследия V3. Подготовка первоначального рабочего контура — в отдельном PR. Старый репозиторий TeenKode/NocoBaseOtkrytie сохранён; его установщик не использовать для V2.
+Школьная информационная система на основе NocoBase 2 Community. Отдельный проект, не форк платформы.
+
+Версия проекта: **0.0.1** (исследовательская основа, не релиз). Платформа: **2.2.53**, Node 24.22.3, Yarn 1.22.22, PostgreSQL 17 UTF-8. Развёртывание: Debian 13 amd64 LXC на Proxmox, без Docker; systemd, Nginx HTTPS.
+
+## Структура
+- [v2/](v2/README.md) — нативный bootstrap, закреплённые зависимости, профиль штатных плагинов, тесты, кандидат установщика.
+- [docs/architecture.md](docs/architecture.md) — архитектурные решения.
+- [docs/product-vision.md](docs/product-vision.md) — предметная концепция.
+- [docs/reporting-requirements.md](docs/reporting-requirements.md) — требования к отчётности; нормативные источники требуют сверки.
+- [docs/roadmap.md](docs/roadmap.md) — активный план.
+- [AGENTS.md](AGENTS.md) — регламент разработки.
+
+Исторический проект [TeenKode/NocoBaseOtkrytie](https://github.com/TeenKode/NocoBaseOtkrytie) сохранён. Источник проверенного контура: [c454c92](https://github.com/TeenKode/NocoBaseOtkrytie/commit/c454c92c77129baec86694d6f58123f3345a8155), CI [№11](https://github.com/TeenKode/NocoBaseOtkrytie/actions/runs/46780852804). Новый репозиторий проходит собственные проверки. Миграция данных V3 не нужна. Не использовать старый установщик.
+
+**До подписанного релиза и приёмки LXC не развёртывать на рабочем сервере и не загружать реальные ПДн.** Лицензионная проверка распространяемых компонентов ещё требуется; лицензия upstream не изменяется.

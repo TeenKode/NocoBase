@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+*.pem
+*.key
+*.dump
+*.sql.gz
+__pycache__/
+*.pyc
+storage/
+artifacts/
+*.run
+*.tar.gz
