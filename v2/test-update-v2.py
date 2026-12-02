@@ -753,7 +753,7 @@ class UpdateTests(unittest.TestCase):
             else:
                 verify.assert_called_once_with()
                 start.assert_called_once_with(updater.issue_start_permit)
-                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 3)
 
     def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -803,6 +803,7 @@ class UpdateTests(unittest.TestCase):
         installer.verify_effective_condition.return_value = True
         run = Mock(side_effect=[
             SimpleNamespace(stdout=""),
+            SimpleNamespace(returncode=0),  # daemon-reload
             SimpleNamespace(stdout="{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/launch.py ; flags=privileged ; pid=0 }"),
         ])
         with ExitStack() as stack:
