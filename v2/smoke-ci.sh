@@ -378,6 +378,8 @@ sudo systemctl is-active --quiet otkrytie-update-log.service
 echo 'Verified independent HTTPS log read after NocoBase stop, scoped grant and revocation'
 sudo systemctl stop "$gateway_unit"
 gateway_unit=''
+# Rehearse the stopped synthetic database on the existing runner; no new container.
+sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/rehearse-backup-ci.py"
 # Keep dependency source validation a mandatory gate, but run it after
 # native tests so an unresolved source cannot hide runtime regressions.
 # Only public dependency metadata; never export .env, app storage or logs.
