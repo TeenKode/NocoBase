@@ -155,3 +155,6 @@ UPD-03 follow-up: prepare broker verification bound to exact published preview Z
 
 
 UPD-03 follow-up: CI-only dedicated verification HTTP bridge and socket/service prepared; native ACL before/after, exact version and Origin, bounded broker response, no apply. Separate worker keeps status available during verification. Native unauthorized/socket tests and HTTP regressions prepared; new CI pending. HTTPS/UI and signed deployment integration remain open.
+
+
+UPD-03 follow-up: prepared opt-in exact HTTPS verification route, TLS roundtrip, explicit maintenance 503 and native HTTPS ACL regression. Existing signed delivery remains disabled until admin-unit migration and UI capability gating are integrated. No production apply. CI pending.
