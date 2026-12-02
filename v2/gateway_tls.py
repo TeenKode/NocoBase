@@ -66,7 +66,11 @@ def read_gateway(directory, *, rendered=None):
     tls_web = "        location = /_otkrytie/tls {" in rendered
     updates_web = "        location = /_otkrytie/updates {" in rendered
     settings = int(port), int(upstream), directory, Path(run), bind, tls_web, updates_web
-    if "        location = /_otkrytie/updates/log {" in rendered:
+    log_web = "        location = /_otkrytie/updates/log {" in rendered
+    verify_web = "        location = /_otkrytie/updates/verify {" in rendered
+    if verify_web:
+        settings += (log_web, True)
+    elif log_web:
         settings += (True,)
     if config(host, *settings, certificate_directory=cert_dir) != rendered:
         raise ValueError("Gateway configuration was manually modified")
