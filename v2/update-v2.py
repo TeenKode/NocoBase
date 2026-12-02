@@ -227,6 +227,50 @@ def backup(directory):
     sync_directory(directory)
 
 
+RESTORE_STATE = "restore-state.json"
+RESTORE_PHASES = ("prepared", "database_created", "database_restored",
+                  "storage_staged", "database_switch_pending", "database_switched",
+                  "storage_move_pending", "storage_moved", "storage_install_pending",
+                  "storage_installed", "complete")
+
+
+def restore_state(directory, marker):
+    """Protected evidence, not authorization to replay a database switch."""
+    identity = backup_identity(directory, marker)
+    path = directory / RESTORE_STATE
+    try:
+        raw = read_recovery_file(path, 4096)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError("Invalid restore state")
+        return None
+    info = path.lstat()
+    if info.st_uid != BACKUP_OWNER or info.st_mode & 0o077:
+        raise ValueError("Unprotected restore state")
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    if (not isinstance(data, dict) or set(data) != {"schema", "phase", *identity}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or any(data[key] != value for key, value in identity.items())
+            or not isinstance(data["phase"], str) or data["phase"] not in RESTORE_PHASES):
+        raise ValueError("Invalid restore state")
+    return data
+
+
+def advance_restore(directory, marker, expected, phase):
+    identity = backup_identity(directory, marker)
+    current = restore_state(directory, marker)
+    if expected is None:
+        if current is not None or phase != RESTORE_PHASES[0]:
+            raise ValueError("Existing restore requires manual review")
+    elif (current is None or current["phase"] != expected
+          or expected not in RESTORE_PHASES[:-1]
+          or RESTORE_PHASES[RESTORE_PHASES.index(expected) + 1] != phase):
+        raise ValueError("Unexpected restore transition")
+    durable_replace(directory / RESTORE_STATE,
+                    (json.dumps({"schema": 1, **identity, "phase": phase},
+                                sort_keys=True) + "\n").encode("ascii"))
+
+
 def restore(directory):
     # Verify the exact backup before any database or storage mutation.
     marker = OperationStore(protected(ETC)).read()
@@ -234,27 +278,61 @@ def restore(directory):
         raise ValueError("Backup restoration requires an active rollback marker")
     verify_backup(directory, marker)
     validate_storage_archive(directory / "storage.tar")
-    # Keep the failed database and storage available for diagnosis.
+    if restore_state(directory, marker) is not None:
+        raise ValueError("Existing restore requires manual review")
+    # Use an operation-specific root-owned staging directory outside the
+    # application-writable storage parent; require same filesystem for rename.
+    parent = protected(DATA.parent)
+    staging = parent / (".otkrytie-restore-" + marker["operation"])
+    failed = DATA / "storage.failed"
+    live = DATA / "storage"
+    if (staging.exists() or staging.is_symlink() or failed.exists() or failed.is_symlink()
+            or live.is_symlink() or not live.is_dir()
+            or parent.stat().st_dev != DATA.stat().st_dev
+            or live.stat().st_dev != DATA.stat().st_dev or live.is_mount()):
+        raise ValueError("Storage layout requires manual review before restore")
+    advance_restore(directory, marker, None, "prepared")
+    staging.mkdir(mode=0o700)
+    sync_directory(parent)
     db = "otkrytie_restore"
     postgres("createdb", "--owner=otkrytie", "--template=template0", "--encoding=UTF8", db)
+    advance_restore(directory, marker, "prepared", "database_created")
     with (directory / "database.dump").open("rb") as archive:
         postgres("pg_restore", "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges",
                  "--role=otkrytie", "--dbname=" + db, stdin=archive)
-    staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=DATA))
-    try:
-        run("tar", "-C", str(staging), "-xf", str(directory / "storage.tar"))
-        postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
-                 "-c", "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
-                       "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
-        failed = DATA / "storage.failed"
-        (DATA / "storage").rename(failed)
-        try:
-            (staging / "storage").rename(DATA / "storage")
-        except OSError:
-            failed.rename(DATA / "storage")
-            raise
-    finally:
-        shutil.rmtree(staging)
+    advance_restore(directory, marker, "database_created", "database_restored")
+    run("tar", "-C", str(staging), "-xf", str(directory / "storage.tar"))
+    # Flush the extracted tree before changing either live resource.
+    for root, dirs, files in os.walk(staging, topdown=False, followlinks=False):
+        for name in files:
+            fd = os.open(Path(root) / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("Unexpected extracted storage component")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        sync_directory(Path(root))
+    advance_restore(directory, marker, "database_restored", "storage_staged")
+    advance_restore(directory, marker, "storage_staged", "database_switch_pending")
+    postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+             "-c", "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
+                   "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
+    advance_restore(directory, marker, "database_switch_pending", "database_switched")
+    advance_restore(directory, marker, "database_switched", "storage_move_pending")
+    live.rename(failed)
+    sync_directory(DATA)
+    advance_restore(directory, marker, "storage_move_pending", "storage_moved")
+    advance_restore(directory, marker, "storage_moved", "storage_install_pending")
+    (staging / "storage").rename(live)
+    sync_directory(DATA)
+    sync_directory(staging)
+    advance_restore(directory, marker, "storage_install_pending", "storage_installed")
+    staging.rmdir()
+    sync_directory(parent)
+    advance_restore(directory, marker, "storage_installed", "complete")
+    # On any exception retain stage and failed resources. Never attempt an
+    # implicit compensating rename after the database has switched.
 
 
 def record(event, previous, target, directory, operation=None):
@@ -585,7 +663,7 @@ def update(args):
     backup_root = protected(args.backup_dir)
     if not backup_root.is_dir() or any(base == backup_root or base in backup_root.parents for base in (ROOT, ETC, DATA, HISTORY)):
         raise ValueError("Выберите отдельный каталог резервных копий")
-    if (DATA / "storage.failed").exists():
+    if (DATA / "storage.failed").exists() or (DATA / "storage.failed").is_symlink():
         raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
     readiness = load_local("api-readiness")
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
@@ -770,6 +848,11 @@ def inspect_recovery(operation, backup):
         integrity = "invalid" if manifest.exists() or manifest.is_symlink() else "absent"
     except (OSError, ValueError, TypeError, RecursionError):
         integrity = "invalid"
+    try:
+        progress = restore_state(backup, marker)
+        restore_progress = {"availability": "available", "phase": progress["phase"]} if progress else {"availability": "absent", "phase": None}
+    except (OSError, ValueError, TypeError, RecursionError):
+        restore_progress = {"availability": "invalid", "phase": None}
     phase = marker["phase"]
     previous = marker["previous"]
     expected = marker["target"] if phase == "committed" else previous
@@ -787,7 +870,8 @@ def inspect_recovery(operation, backup):
             "installed": installed if installed in (previous, marker["target"]) else None,
             "active": active_version, "gateway_matches": matches,
             "gateway_known": known_gateway, "backup_files": files,
-            "assessment": assessment, "backup_integrity": integrity, "restore_verified": False,
+            "assessment": assessment, "backup_integrity": integrity, "restore_progress": restore_progress,
+            "restore_verified": False,
             "automatic_replay_allowed": False}
 
 
