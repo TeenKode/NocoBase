@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import update_operation
 from contextlib import ExitStack
@@ -15,6 +16,36 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_log_grant_lifecycle_only_terminal_output(self):
+        grants = Mock()
+        grants.create.return_value = "x"*43
+        tty = io.StringIO()
+        operation = "a"*32
+        with ExitStack() as cleanup, patch("builtins.print") as printed:
+            updater.issue_log_access(grants, tty, cleanup, operation)
+            grants.create.assert_called_once_with(operation)
+            grants.revoke.assert_not_called()
+            self.assertIn(operation, tty.getvalue())
+            self.assertIn("x"*43, tty.getvalue())
+            printed.assert_not_called()
+        grants.revoke.assert_called_once_with(operation)
+
+    def test_log_grant_write_failure_revokes_own_operation(self):
+        grants, tty = Mock(), Mock()
+        grants.create.return_value = "x"*43
+        tty.write.side_effect = OSError("terminal disconnected")
+        with ExitStack() as cleanup, patch("builtins.print") as printed:
+            updater.issue_log_access(grants, tty, cleanup, "a"*32)
+            grants.revoke.assert_called_once_with("a"*32)
+            self.assertNotIn("x"*43, str(printed.call_args_list))
+        self.assertEqual(grants.revoke.call_count, 2)
+
+    def test_log_access_refused_without_installed_reader(self):
+        with ExitStack() as cleanup, patch.object(updater.io, "FileIO") as terminal:
+            with self.assertRaisesRegex(ValueError, "log socket"):
+                updater.prepare_log_access({"old_flags": (True, True, False)}, cleanup)
+            terminal.assert_not_called()
+
     def test_explicit_semver(self):
         self.assertGreater(updater.version_key("0.1.0"), updater.version_key("0.0.99"))
         for value in ("latest", "0.01.0", "../0.0.9", "0.1.0-rc.1"):
@@ -153,7 +184,25 @@ class UpdateTests(unittest.TestCase):
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
             args = SimpleNamespace(version="0.1.1", backup_dir=backup_dir,
-                                   initial_login=etc / "initial-login.txt", bundle=None)
+                                   initial_login=etc / "initial-login.txt", bundle=None,
+                                   log_access=failure in ("log_access", "log_revoked"))
+            if args.log_access:
+                grants, tty = Mock(), io.StringIO()
+                grants.create.return_value = "x"*43
+                prepare = stack.enter_context(patch.object(updater, "prepare_log_access", return_value=(grants, tty)))
+                def validate(session):
+                    self.assertEqual(session, "synthetic.token")
+                    self.assertIsNone(update_operation.OperationStore(etc).read())
+                    if failure == "log_revoked":
+                        raise ValueError("revoked session")
+                stack.enter_context(patch.object(updater, "require_root", side_effect=validate))
+                def create(operation):
+                    marker = update_operation.OperationStore(etc).read()
+                    self.assertEqual(marker["operation"], operation)
+                    self.assertEqual(marker["phase"], "prepared")
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    return "x"*43
+                grants.create.side_effect = create
             if changed:
                 expected = "отдельный каталог" if changed == "backup" else "миграция"
                 with self.assertRaisesRegex(ValueError, expected):
@@ -174,7 +223,14 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((root / "current").resolve(), current)
                 self.assertFalse(candidate.parent.exists())
                 self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
-            elif failure and failure != "progress_log":
+            elif failure == "log_revoked":
+                with self.assertRaisesRegex(ValueError, "revoked session"):
+                    updater.update(args)
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+                grants.create.assert_not_called()
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+            elif failure and failure not in ("progress_log", "log_access"):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
@@ -209,6 +265,11 @@ class UpdateTests(unittest.TestCase):
                                  ["started", "isolated", "backed_up", "migrating", "verified", "committed", "updated"])
                 self.assertEqual(len({c.args[4] for c in records.call_args_list}), 1)
                 restore.assert_not_called()
+                if args.log_access:
+                    prepare.assert_called_once()
+                    grants.create.assert_called_once()
+                    grants.revoke.assert_called_once_with(grants.create.call_args.args[0])
+                    self.assertIn("x"*43, tty.getvalue())
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
                 self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
@@ -218,6 +279,12 @@ class UpdateTests(unittest.TestCase):
 
     def test_progress_append_failure_does_not_rollback(self):
         self.exercise_reuse(failure="progress_log")
+
+    def test_log_access_issued_after_fresh_root_and_marker(self):
+        self.exercise_reuse(failure="log_access")
+
+    def test_revoked_root_cannot_issue_log_access(self):
+        self.exercise_reuse(failure="log_revoked")
 
     def test_stale_login_refused_before_service_stop(self):
         self.exercise_reuse(failure="auth")
@@ -230,6 +297,63 @@ class UpdateTests(unittest.TestCase):
 
     def test_post_commit_reopening_failure_never_restores_old_data(self):
         self.exercise_reuse(failure="open")
+
+    def test_recovery_inspection_classifies_without_service_or_data_changes(self):
+        from gateway import config
+        from maintenance_gateway import render
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            etc, root, backup = (base / name for name in ("etc", "app", "backup"))
+            for p in (etc, root, backup):
+                p.mkdir()
+            active = root / "releases/0.1.0/app"
+            active.mkdir(parents=True)
+            (root / "current").symlink_to(active)
+            (etc / "VERSION").write_text("0.1.0\n")
+            (etc / "tls.crt").write_bytes(b"certificate")
+            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", False, False)
+            new_settings = settings[:5] + (True, True, True)
+            old = config("127.0.0.1", *settings).encode("ascii")
+            new = config("127.0.0.1", *new_settings).encode("ascii")
+            blocked = render("127.0.0.1", settings, etc, old.decode()).encode("ascii")
+            (etc / "gateway.conf").write_bytes(blocked)
+            (backup / "previous-gateway.conf").write_bytes(old)
+            (backup / "gateway-candidate.conf").write_bytes(new)
+            (backup / "database.dump").write_bytes(b"not a validated dump")
+            (backup / "database.dump").chmod(0o600)
+            for name, value in (("ETC", etc), ("ROOT", root), ("DATA", base / "data"), ("HISTORY", base / "history")):
+                stack.enter_context(patch.object(updater, name, value))
+            stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p.resolve(strict=True)))
+            run = stack.enter_context(patch.object(updater, "run"))
+            restore = stack.enter_context(patch.object(updater, "restore"))
+            store = update_operation.OperationStore(etc)
+            ident = store.begin("0.1.0", "0.1.1", old, new)
+            (backup / "operation-id").write_text(ident + "\n")
+            marker_before = store.path.read_bytes()
+            result = updater.inspect_recovery(ident, backup)
+            self.assertEqual(result["assessment"], "pre_migration_review_candidate")
+            self.assertEqual(result["gateway_matches"], ["previous_blocked"])
+            self.assertEqual(result["backup_files"], {"database.dump": "present_unverified", "storage.tar": "absent"})
+            self.assertFalse(result["automatic_replay_allowed"])
+            self.assertFalse(result["restore_verified"])
+            self.assertEqual(store.path.read_bytes(), marker_before)
+            self.assertEqual((etc / "gateway.conf").read_bytes(), blocked)
+            (etc / "gateway.conf").write_bytes(b"unknown")
+            self.assertEqual(updater.inspect_recovery(ident, backup)["assessment"], "manual_review_required")
+            (etc / "gateway.conf").write_bytes(blocked)
+            for before, after in (("prepared", "isolated"), ("isolated", "backed_up"), ("backed_up", "migrating")):
+                store.advance(ident, before, after)
+            self.assertEqual(updater.inspect_recovery(ident, backup)["assessment"], "manual_review_required")
+            (backup / "gateway-candidate.conf").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                updater.inspect_recovery(ident, backup)
+            (backup / "gateway-candidate.conf").write_bytes(new)
+            (backup / "operation-id").write_text("b"*32 + "\n")
+            with self.assertRaisesRegex(ValueError, "different operation"):
+                updater.inspect_recovery(ident, backup)
+            run.assert_not_called()
+            restore.assert_not_called()
 
     def test_terminal_recovery_never_restores_data(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
