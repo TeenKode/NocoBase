@@ -430,7 +430,9 @@ def plan_restore_reconciliation(marker, *, integrity, progress, resources,
             or resources.get("availability") != "available"
             or active != marker["previous"]
             or installed not in (marker["previous"], marker["target"])
-            or "previous_blocked" not in gateway_matches):
+            or not isinstance(gateway_matches, list)
+            or "previous_blocked" not in gateway_matches
+            or any(name not in ("previous_blocked", "candidate_blocked") for name in gateway_matches)):
         return result
     key = (progress.get("phase"), resources.get("database"), resources.get("storage"))
     action = RESTORE_RECONCILIATION.get(key)
