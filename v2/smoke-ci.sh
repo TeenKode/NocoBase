@@ -16,10 +16,11 @@ cleanup() {
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
   if (( status_fixture == 1 )); then
+    sudo systemctl stop otkrytie-update-log.socket otkrytie-update-log.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-status.socket otkrytie-update-status.service 2>/dev/null || true
-    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker}.{socket,service}
-    sudo rm -rf -- /var/cache/otkrytie-update-preflight
+    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker,log}.{socket,service}
+    sudo rm -rf -- /var/cache/otkrytie-update-preflight /run/otkrytie-update-log /var/lib/otkrytie-updates
     sudo systemctl daemon-reload
     # These fixed paths were checked absent on this disposable runner.
     sudo rm -rf -- /opt/otkrytie /etc/otkrytie /var/lib/otkrytie
@@ -140,21 +141,25 @@ echo 'Restricted non-root systemd startup and persisted API checks passed'
 for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
   /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
-  /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket; do
+  /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket \
+  /run/otkrytie-update-log /run/otkrytie-update-log.sock \
+  /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
 done
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
 sudo chmod 0644 /etc/otkrytie/VERSION
-sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker}.{service,socket} /etc/systemd/system/
+sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log}.{service,socket} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start otkrytie-update-status.socket
 sudo systemctl start otkrytie-update-broker.socket
+sudo systemctl start otkrytie-update-log.socket
+[[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-log.sock)" == '660 root www-data' ]]
 sudo test -S /run/otkrytie-update-status.sock
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-status.sock)" == '660 root www-data' ]]
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-broker.sock)" == '600 root root' ]]
@@ -217,7 +222,7 @@ echo 'Verified broker startup recovery of orphan staging and interrupted state'
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \
-  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1 --updates-web
+  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1 --updates-web --log-web
 sudo nginx -e stderr -t -c "$work/gateway/gateway.conf"
 gateway_unit=otkrytie-v2-gateway-smoke.service
 sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
@@ -315,10 +320,64 @@ sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
 curl --noproxy '*' --cacert "$work/replacement.crt" --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 -fsS "$base/" -o /dev/null
 NOCOBASE_TEST_HTTPS_CA="$work/replacement.crt" python3 "$source_dir/test-native-api.py" --verify-restart
 echo 'Verified maintenance gate: external POST and WebSocket handshake blocked, administrative page and loopback retained, normal route restored'
-sudo systemctl stop "$gateway_unit"
-gateway_unit=''
+# The grant fixture is created only AFTER ordinary native ACL/history tests.
+# Stop the real NocoBase process, leave the HTTPS gateway and independent log
+# socket running, and verify read scope, revocation and redaction.
 sudo systemctl stop "$unit"
 unit=''
+[[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+sudo install -d -m 0700 /run/otkrytie-update-log /var/lib/otkrytie-updates
+sudo python3 - "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap" "$work/replacement.crt" <<'PYTHON_LOG'
+import json
+import os
+from pathlib import Path
+import ssl
+import sys
+import urllib.error
+import urllib.request
+sys.path.insert(0, sys.argv[1])
+import update_log_access as access
+operation = "a" * 32
+row = {"operation": operation, "time": "2026-12-02T12:00:00+00:00",
+       "event": "started", "previous": "0.1.0", "target": "0.1.2",
+       "backup": "/private/synthetic", "secret": "synthetic-only"}
+path = Path("/var/lib/otkrytie-updates/history.jsonl")
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+    out.write(json.dumps(row) + "\n")
+    out.write(json.dumps(dict(row, operation="b" * 32)) + "\n")
+store = access.GrantStore()
+token = store.create(operation)
+origin = "https://127.0.0.1:18443"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=sys.argv[2])))
+def read(op, expected, authorization=None):
+    headers = {"Origin": origin, "Authorization": authorization or ("UpdateLog " + token),
+               "X-Otkrytie-Operation": op}
+    request = urllib.request.Request(origin + "/_otkrytie/updates/log",
+                                     headers=headers, data=b"", method="POST")
+    try:
+        with opener.open(request, timeout=10) as response:
+            code, raw = response.status, response.read(65537)
+            assert response.headers.get("Cache-Control") == "no-store"
+    except urllib.error.HTTPError as error:
+        with error:
+            code, raw = error.code, error.read(65537)
+    assert code == expected
+    assert len(raw) <= 65536
+    assert b"/private/synthetic" not in raw and b"synthetic-only" not in raw
+    return json.loads(raw)
+data = read(operation, 200)
+assert len(data["entries"]) == 1 and data["entries"][0]["event"] == "started"
+assert data["apply_enabled"] is False
+read("b"*32, 403)
+read(operation, 403, "Bearer " + token)
+assert store.revoke(operation)
+read(operation, 403)
+PYTHON_LOG
+sudo systemctl is-active --quiet otkrytie-update-log.service
+echo 'Verified independent HTTPS log read after NocoBase stop, scoped grant and revocation'
+sudo systemctl stop "$gateway_unit"
+gateway_unit=''
 # Keep dependency source validation a mandatory gate, but run it after
 # native tests so an unresolved source cannot hide runtime regressions.
 # Only public dependency metadata; never export .env, app storage or logs.

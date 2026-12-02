@@ -84,6 +84,23 @@ class GatewayTlsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manually modified"):
             tls.read_gateway(self.directory)
 
+    def test_log_route_preserved_during_tls_rotation(self):
+        rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
+                                  Path("/run/test"), "127.0.0.1", True, True, True)
+        self.configuration.write_text(rendered)
+        command = tls.command
+        with patch.object(tls, "command", side_effect=lambda *args, **kw: (
+            b"" if args[0] == "nginx" else command(*args, **kw)
+        )), patch.object(tls, "wait_for_gateway"):
+            self.replace(Mock(), "school.example.test")
+        actual, host, settings, cert = tls.read_gateway(self.directory)
+        self.assertEqual(settings[5:], (True, True, True))
+        self.assertIn("proxy_pass http://unix:/run/otkrytie-update-log.sock:;", actual)
+        self.assertEqual(gateway.config(host, *settings, certificate_directory=cert.parent), actual)
+        self.configuration.write_text(actual.replace("proxy_read_timeout 10s;", "proxy_read_timeout 90s;", 1))
+        with self.assertRaisesRegex(ValueError, "manually modified"):
+            tls.read_gateway(self.directory)
+
     def test_tls_replacement_retains_update_routes(self):
         rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
                                   Path("/run/test"), "127.0.0.1", True, True)

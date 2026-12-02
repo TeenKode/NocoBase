@@ -25,6 +25,14 @@ class MaintenanceTests(unittest.TestCase):
                          self.normal.split("        location / {")[0])
         self.assertEqual(blocked.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), 5)
 
+    def test_log_route_remains_in_maintenance(self):
+        settings = self.settings + (True,)
+        normal = gateway.config(self.host, *settings, certificate_directory=self.cert)
+        blocked = maintenance.render(self.host, settings, self.cert, normal)
+        self.assertIn("location = /_otkrytie/updates/log {", blocked)
+        self.assertIn("proxy_pass http://unix:/run/otkrytie-update-log.sock:;", blocked)
+        self.assertNotIn("proxy_pass http://127.0.0.1:", blocked)
+
     def test_old_gateway(self):
         settings = self.settings[:5] + (False, False)
         normal = gateway.config(self.host, *settings, certificate_directory=self.cert)

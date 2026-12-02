@@ -186,6 +186,8 @@ def gateway_lock():
 def prepare_admin_routes(bundle, staging):
     """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
+    if len(settings) != 7:
+        raise ValueError("Independent log route requires a supported updater migration")
     old_flags = tuple(settings[5:])
     old_certificate = leaf_der(protected(certificate).read_bytes())
     desired = config(host, *settings[:5], tls_web=True, updates_web=True,

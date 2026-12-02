@@ -24,6 +24,15 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mod.config("localhost", 8443, 13002, Path("/etc/bad;path"), Path("/run/test"), "127.0.0.1")
 
+    def test_independent_log_route_is_opt_in(self):
+        args = ("127.0.0.1", 8443, 13000, Path("/etc/test"), Path("/run/test"), "127.0.0.1")
+        self.assertNotIn("location = /_otkrytie/updates/log {", mod.config(*args, updates_web=True))
+        rendered = mod.config(*args, updates_web=True, log_web=True)
+        self.assertEqual(rendered.count("location = /_otkrytie/updates/log {"), 1)
+        self.assertEqual(rendered.count("proxy_pass http://unix:/run/otkrytie-update-log.sock:;"), 1)
+        with self.assertRaises(ValueError):
+            mod.config(*args, log_web=True)
+
     def test_exact_update_routes_opt_in(self):
         args = ("school.example.test", 8443, 13000, Path("/etc/test"),
                 Path("/run/test"), "127.0.0.1")

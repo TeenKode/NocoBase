@@ -26,7 +26,7 @@ BLOCK = (
 
 
 def render(host, settings, certificate_directory, normal):
-    if len(settings) != 7:
+    if len(settings) not in (7, 8):
         raise ValueError("Unexpected gateway settings")
     expected = config(host, *settings, certificate_directory=certificate_directory)
     if normal != expected:
