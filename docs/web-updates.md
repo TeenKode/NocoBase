@@ -168,3 +168,8 @@ CI №80 SUCCESS, #25 merged. Подготовлен отказ выдачи per
 ## UPD-04: stable root-only guard bootstrap preparation
 
 CI №82 SUCCESS, #26 merged. Добавлен staging фиксированного набора guard-модулей в отдельный root-only каталог, независимый от current; изолированный launcher, проверка inventory/permissions/content, атомарная установка и отказ менять неизвестную существующую копию. Native synthetic smoke теперь использует staging helper и проверяет реальный launcher в idle. Пять unit regressions, CI нового head требуется. Подписанный комплект и fresh/upgrade activation намеренно ещё не меняются: guard должен быть подключён одновременно с проверенной выдачей permit и проверкой effective unit до marker. VERSION/RELEASE без изменений, публикация отключена.
+
+
+## UPD-04: integration of signed startup guard
+
+CI №84 SUCCESS, #27 merged. Candidate bundle includes the guard modules; fresh install stages root-only guard and fixed systemd drop-in before first start. Signed updater verifies effective privileged ExecConditionEx and persisted drop-in before the marker. Candidate start, rollback and explicit recovery use one-shot permits; unused permits are revoked and skipped starts refused. Terminal recovery of an inactive verified release keeps gateway closed until health succeeds. Native synthetic drop-in smoke and regression tests added; CI new head and actual Proxmox upgrade/rollback acceptance pending. Stable guard changes require explicit compatible upgrade path; no automatic replay of interrupted restore. No publication, no containers. VERSION unchanged (infrastructure candidate 0.1.2).
