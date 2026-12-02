@@ -35,7 +35,16 @@ wait_for_systemd() {
 }
 wait_for_systemd
 inside awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}' /proc/self/uid_map
-inside bash -c 'for i in {1..60}; do if ip -4 route show default | grep -q .; then exit 0; fi; sleep 1; done; exit 1'
+inside bash -ec '
+  for i in {1..30}; do
+    if ip -4 route show default | grep -q . && timeout 3 bash -c ":</dev/tcp/deb.debian.org/80" 2>/dev/null; then
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "The Debian LXC cannot reach the configured package repository" >&2
+  exit 1
+'
 sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" -q --uid=0 --gid=0 --mode=0600
 inside install -d -m 0700 /root/acceptance
 tar -C "$source_dir" -cf - VERSION scripts/native-install-helpers.sh \
