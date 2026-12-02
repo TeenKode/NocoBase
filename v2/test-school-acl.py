@@ -81,6 +81,10 @@ def check():
             assert data["runtime_consistent"] is True
             assert data["apply_enabled"] is False and data["stable_enabled"] is False
             assert data["history"]["state"] == "absent"
+            assert data["operation"] == {"availability": "absent", "record": None}
+            assert data["verification"]["availability"] == "available"
+            assert data["verification"]["record"]["state"] == "interrupted"
+            assert set(data["verification"]["record"]) == {"target", "state", "started_at", "finished_at"}
     status_request(root)
     status_request(reader, expected=403)
     status_request(expected=403)

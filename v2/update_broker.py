@@ -26,6 +26,7 @@ from release_metadata import inventory, select_preview
 from update_auth import require_root
 from update_operation import version, unique_object
 from maintenance_gateway import durable_replace
+from update_status import validate_verification_state as validate_state
 
 SOCKET_PATH = "/run/otkrytie-update-broker.sock"
 REQUEST_LIMIT = 12288
@@ -35,8 +36,6 @@ JOB_TIMEOUT = 720
 OWNER = 0
 STATE_FILE = 'verification-state.json'
 JOB_NAME = re.compile(r'\.job-[a-z0-9_]{8}')
-STATES = frozenset({'running', 'interrupted', 'timeout', 'denied', 'busy', 'invalid_request',
-                    'verification_refused', 'insufficient_staging_space', 'verified_compatible'})
 WORKER_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
 # Conservative staging-only lower bound; not a guarantee of backup capacity.
 STAGING_MIN_BYTES = 8 * 1024**3
@@ -114,25 +113,6 @@ def check_cache():
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER
             or info.st_mode & 0o077 or STAGING.resolve(strict=True) != STAGING):
         raise ValueError("Unprotected broker cache")
-
-
-def validate_state(data):
-    if (not isinstance(data, dict) or set(data) != {"schema", "job", "target", "state", "started_at", "finished_at"}
-            or type(data["schema"]) is not int or data["schema"] != 1
-            or not isinstance(data["job"], str) or not re.fullmatch(r"[a-f0-9]{32}", data["job"])
-            or not isinstance(data["state"], str) or data["state"] not in STATES):
-        raise ValueError("Invalid verification state")
-    version(data["target"])
-    for name in ("started_at", "finished_at"):
-        value = data[name]
-        if name == "finished_at" and data["state"] == "running":
-            if value is not None:
-                raise ValueError("Invalid running state")
-            continue
-        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00", value):
-            raise ValueError("Invalid verification timestamp")
-        datetime.fromisoformat(value)
-    return data
 
 
 def read_state():

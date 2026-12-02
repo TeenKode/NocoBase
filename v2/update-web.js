@@ -5,11 +5,14 @@ const message = byId("message");
 const dashboard = byId("dashboard");
 let token = null;
 let busy = false;
+let pollTimer = null;
+let sessionEpoch = 0;
 const services = {"otkrytie.service":"NocoBase","otkrytie-gateway.service":"HTTPS-шлюз","postgresql.service":"PostgreSQL"};
 const states = {active:"Работает",inactive:"Остановлена",failed:"Ошибка",activating:"Запускается",deactivating:"Останавливается",reloading:"Перезапускается",maintenance:"Обслуживание",refreshing:"Обновляется"};
 const events = {started:"Начато",updated:"Обновлено",rolled_back:"Выполнен откат",rollback_failed:"Ошибка отката"};
 function setText(id, value) { byId(id).textContent = value; }
 function formatTime(value) {
+  if (typeof value !== "string" || !value) return "—";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("ru-RU");
 }
@@ -24,13 +27,41 @@ function pair(parent, label, value) {
   }
 }
 function clear() {
+  sessionEpoch += 1;
+  if (pollTimer !== null) clearTimeout(pollTimer);
+  pollTimer = null;
+  setText("poll-state","");
   dashboard.hidden = true;
   byId("login-panel").hidden = false;
   token = null;
   for (const id of ["version","consistency","checked","history-message"]) setText(id,"—");
-  for (const id of ["services","disk","history"]) byId(id).replaceChildren();
+  for (const id of ["services","disk","history","operation-state","verification-state"]) byId(id).replaceChildren();
   clearRelease();
   form.reset();
+}
+const phases = {prepared:"Подготовка",isolated:"Доступ закрыт",backed_up:"Резервная копия создана",migrating:"Миграция",verified:"Проверено",committed:"Изменения зафиксированы",rolling_back:"Откат",rolled_back:"Откат завершён",rollback_failed:"Ошибка отката"};
+const verificationLabels = {running:"Проверяется",interrupted:"Прервана",timeout:"Превышен таймаут",denied:"Нет полномочий",busy:"Другая операция",invalid_request:"Недопустимый запрос",verification_refused:"Проверка отклонена",insufficient_staging_space:"Недостаточно места для проверки",verified_compatible:"Подпись и совместимость проверены"};
+function renderOperations(data) {
+  const operation = byId("operation-state");
+  const verification = byId("verification-state");
+  operation.replaceChildren();
+  verification.replaceChildren();
+  const op = data.operation?.record;
+  if (data.operation?.availability === "available" && op) {
+    pair(operation,"Обновление",op.previous+" → "+op.target);
+    pair(operation,"Фаза",phases[op.phase] ?? "Неизвестная фаза");
+  } else {
+    pair(operation,"Обновление",data.operation?.availability === "absent" ? "Нет сохранённой незавершённой операции" : "Состояние недоступно");
+  }
+  const check = data.verification?.record;
+  if (data.verification?.availability === "available" && check) {
+    pair(verification,"Проверка выпуска",check.target);
+    pair(verification,"Результат",verificationLabels[check.state] ?? "Неизвестное состояние");
+    pair(verification,"Начало",formatTime(check.started_at));
+    pair(verification,"Завершение",formatTime(check.finished_at));
+  } else {
+    pair(verification,"Проверка выпуска",data.verification?.availability === "absent" ? "Сохранённых проверок нет" : "Состояние недоступно");
+  }
 }
 function render(data) {
   setText("version", data.installed_version ?? "Не определена");
@@ -58,6 +89,7 @@ function render(data) {
     }
     rows.append(row);
   }
+  renderOperations(data);
   byId("login-panel").hidden = true;
   dashboard.hidden = false;
 }
@@ -89,16 +121,39 @@ async function checkRelease() {
     throw error;
   }
 }
-async function refresh() {
+async function refresh({quiet=false}={}) {
+  const epoch = sessionEpoch;
   const response = await fetch("/_otkrytie/updates/status", {
     method:"POST",headers:{Authorization:"Bearer "+token},credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(25000)
   });
+  if (epoch !== sessionEpoch) return;
   if (response.status === 403) { clear(); throw new Error("Требуется действующая роль root. Войдите снова."); }
   if (!response.ok) throw new Error("Диагностика временно недоступна.");
   const data = await response.json();
   if (data.schema !== 1) throw new Error("Неизвестный формат диагностики.");
+  if (epoch !== sessionEpoch) return;
   render(data);
-  message.textContent = "Сведения обновлены.";
+  setText("poll-state","");
+  if (!quiet) message.textContent = "Сведения обновлены.";
+}
+function schedulePoll() {
+  if (pollTimer !== null) clearTimeout(pollTimer);
+  pollTimer = null;
+  if (!token || !byId("auto-refresh").checked || document.hidden) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (!token || busy || document.hidden || !byId("auto-refresh").checked) {
+      schedulePoll();
+      return;
+    }
+    busy = true;
+    try { await refresh({quiet:true}); }
+    catch (error) {
+      if (token) setText("poll-state","Автообновление недоступно; показаны предыдущие сведения.");
+      else message.textContent = error.message || "Войдите снова.";
+    }
+    finally {busy = false; schedulePoll();}
+  },15000);
 }
 async function run(task) {
   if (busy) return;
@@ -110,6 +165,7 @@ async function run(task) {
     busy = false;
     form.elements.password.value = "";
     for (const button of document.querySelectorAll("button")) button.disabled = false;
+    schedulePoll();
   }
 }
 form.addEventListener("submit", event => {
@@ -130,5 +186,7 @@ form.addEventListener("submit", event => {
   });
 });
 byId("refresh").addEventListener("click", () => run(refresh));
+byId("auto-refresh").addEventListener("change", schedulePoll);
+document.addEventListener("visibilitychange", schedulePoll);
 byId("check-release").addEventListener("click", () => run(checkRelease));
 byId("logout").addEventListener("click", () => {clear();message.textContent="Локальная сессия панели очищена.";});
