@@ -1168,6 +1168,7 @@ def prepare_restore_reconciliation(operation, backup):
     verify_backup(backup, marker)
     current = ROOT / "current"
     previous = ROOT / "releases" / marker["previous"] / "app"
+    protected(previous)
     if (not current.is_symlink() or current.resolve(strict=True) != previous
             or not previous.is_dir()):
         raise ValueError("Previous release is not active")
