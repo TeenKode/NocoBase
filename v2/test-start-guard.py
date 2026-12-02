@@ -83,6 +83,18 @@ class StartGuardTests(unittest.TestCase):
         verify.assert_called_once_with(self.store.read())
         self.assertTrue(guard.admit())
 
+    def test_revoke_removes_only_exact_unused_permit(self):
+        self.migrating()
+        permit = guard.issue()
+        with self.assertRaisesRegex(ValueError, "Unexpected outstanding"):
+            guard.revoke(dict(permit, version="0.1.9"))
+        self.assertTrue((self.run / guard.PERMIT).exists())
+        self.assertTrue(guard.revoke(permit))
+        self.assertFalse(guard.revoke(permit))
+        second = guard.issue()
+        self.assertTrue(guard.admit())
+        self.assertFalse(guard.revoke(second))
+
     def test_expired_permit_cannot_start(self):
         self.migrating()
         with patch.object(guard.time, "monotonic_ns", return_value=100):
