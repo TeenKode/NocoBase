@@ -22,6 +22,9 @@ jobs:
           bash -n v2/install.sh
           sha256sum v2/install.sh
           bash v2/install.sh --verify-only
+          bash -n install.sh
+          sha256sum install.sh
+          bash install.sh --verify-only
   native-v2:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
