@@ -17,6 +17,48 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_rollback_start_readiness_requires_complete_matching_restore(self):
+        import start_guard
+        marker = {"phase": "rolling_back"}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            stack.enter_context(patch.object(updater, "backup_identity"))
+            progress = stack.enter_context(patch.object(updater, "restore_state"))
+            resources = stack.enter_context(patch.object(updater, "inspect_restore_resources"))
+            issue = stack.enter_context(patch.object(start_guard, "issue", side_effect=lambda **kw: kw["rollback_check"](marker)))
+            for phase in (None, *updater.RESTORE_PHASES[:-1]):
+                progress.return_value = None if phase is None else {"phase": phase}
+                with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "incomplete"):
+                    updater.issue_rollback_start_permit(directory, migration_started=True)
+            resources.assert_not_called()
+            progress.return_value = {"phase": "complete"}
+            for availability, database, storage in (("invalid", "unknown", "unknown"), ("available", "before_switch", "after_install"), ("available", "after_switch", "between_moves")):
+                resources.return_value = dict(availability=availability, database=database, storage=storage)
+                with self.subTest(database=database, storage=storage), self.assertRaisesRegex(ValueError, "do not match"):
+                    updater.issue_rollback_start_permit(directory, migration_started=True)
+            resources.return_value = dict(availability="available", database="after_switch", storage="after_install")
+            updater.issue_rollback_start_permit(directory, migration_started=True)
+            issue.assert_called()
+
+    def test_pre_migration_start_refuses_any_restore_evidence(self):
+        marker = {"phase": "rolling_back"}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            identity = stack.enter_context(patch.object(updater, "backup_identity"))
+            progress = stack.enter_context(patch.object(updater, "restore_state"))
+            progress.return_value = None
+            updater.check_rollback_start_readiness(directory, marker, migration_started=False)
+            identity.assert_called_once_with(directory, marker)
+            progress.return_value = {"phase": "prepared"}
+            with self.assertRaisesRegex(ValueError, "contradicts"):
+                updater.check_rollback_start_readiness(directory, marker, migration_started=False)
+            progress.return_value = None
+            (directory / updater.RESTORE_IDENTITY).symlink_to(directory / "missing")
+            with self.assertRaisesRegex(ValueError, "contradicts"):
+                updater.check_rollback_start_readiness(directory, marker, migration_started=False)
+            with self.assertRaisesRegex(ValueError, "context"):
+                updater.check_rollback_start_readiness(directory, marker, migration_started=None)
+
     def test_log_grant_lifecycle_only_terminal_output(self):
         grants = Mock()
         grants.create.return_value = "x"*43

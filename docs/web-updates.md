@@ -158,3 +158,8 @@ CI №77 preliminary SUCCESS; native ещё выполнялся. Обнаруж
 ## UPD-04: native systemd startup guard verification
 
 CI №76/77 SUCCESS; #24 merged (6260d9e). Перенесён CI-only startup guard, добавлен 30-second monotonic expiry одноразового permit, regression. Реальный systemd ExecCondition=+ в непривилегированном synthetic oneshot unit использует отдельный root-only каталог и Python isolated launcher, не текущий release. Native test: idle, durable marker denies, grant permits one start, consume, повторный отказ, снятие synthetic marker восстанавливает idle. Не запускает NocoBase повторно и не меняет PostgreSQL. Production unit migration, выдача permit строго под updater locks, защита rollback admission при незавершённом restore, deployment и acceptance ещё открыты; CI нового head требуется. VERSION/RELEASE неизменны.
+
+
+## UPD-04: rollback startup readiness (preparation)
+
+CI №80 SUCCESS, #25 merged. Подготовлен отказ выдачи permit в `rolling_back` без trusted rollback verifier. Проверка связывает каталог backup с operation marker; при потенциальном начале миграции требует durable restore phase `complete`, сверку PostgreSQL OID (`after_switch`) и storage identity (`after_install`). При доказанном pre-migration rollback требует отсутствия restore state и identity. Это не самостоятельное доказательство содержимого данных и не разрешение автоматического replay. Добавлены отрицательные регрессии неполных фаз, несовпадения ресурсов и противоречивого pre-migration evidence. Новый CI ещё требуется. Production вызовы, стабильный bootstrap/drop-in и Proxmox acceptance не подключены; выпуск и web apply не включать.

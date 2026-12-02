@@ -69,7 +69,18 @@ class StartGuardTests(unittest.TestCase):
         (self.root / "current").symlink_to(self.old)
         self.assertFalse(guard.admit())
         (self.run / guard.PERMIT).unlink()
-        guard.issue()
+        with self.assertRaisesRegex(ValueError, "restore readiness"):
+            guard.issue()
+        self.assertFalse((self.run / guard.PERMIT).exists())
+        def deny(marker):
+            raise ValueError("Incomplete restore")
+        with self.assertRaisesRegex(ValueError, "Incomplete restore"):
+            guard.issue(rollback_check=deny)
+        self.assertFalse((self.run / guard.PERMIT).exists())
+        from unittest.mock import Mock
+        verify = Mock()
+        guard.issue(rollback_check=verify)
+        verify.assert_called_once_with(self.store.read())
         self.assertTrue(guard.admit())
 
     def test_expired_permit_cannot_start(self):

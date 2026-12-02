@@ -67,11 +67,23 @@ def expected_permit(marker, version):
             "version": version}
 
 
-def issue():
-    """Trusted updater only, under both locks, immediately before start."""
+def issue(*, rollback_check=None):
+    """Trusted updater only, under both locks, immediately before start.
+
+    Rollback admission additionally needs an operation-bound verifier from
+    the updater; phase/current alone cannot prove that restore completed.
+    """
     marker, version = marker_and_active()
     if marker is None:
         raise ValueError("No update operation")
+    if marker["phase"] == "rolling_back":
+        if rollback_check is None:
+            raise ValueError("Rollback startup requires restore readiness verification")
+        rollback_check(marker)
+        if marker_and_active() != (marker, version):
+            raise ValueError("Operation changed during rollback verification")
+    elif rollback_check is not None:
+        raise ValueError("Rollback verification requires rolling_back phase")
     protected_directory(RUN)
     path = RUN / PERMIT
     if path.exists() or path.is_symlink():
