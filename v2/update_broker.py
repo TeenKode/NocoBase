@@ -10,6 +10,9 @@ import os
 from pathlib import Path
 import socket
 import socketserver
+import signal
+import stat
+import sys
 import struct
 import subprocess
 import tempfile
@@ -22,7 +25,9 @@ from update_operation import version, unique_object
 SOCKET_PATH = "/run/otkrytie-update-broker.sock"
 REQUEST_LIMIT = 12288
 READ_TIMEOUT = 5
-STAGING = Path("/root")
+STAGING = Path("/var/cache/otkrytie-update-preflight")
+JOB_TIMEOUT = 720
+WORKER_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
 # Conservative staging-only lower bound; not a guarantee of backup capacity.
 STAGING_MIN_BYTES = 8 * 1024**3
 
@@ -94,6 +99,63 @@ def dispatch(raw, uid):
         return result("verification_refused", data["version"])
 
 
+def run_bounded(raw):
+    """Run one verification in a separate process group with a wall deadline.
+
+    Parent owns the private staging directory, so timeout cleanup does not
+    depend on the worker's finally blocks. Never pass credentials in argv.
+    """
+    try:
+        request = decode_request(raw)
+    except (ValueError, TypeError, RecursionError):
+        return result("invalid_request")
+    target = request["version"]
+    try:
+        info = STAGING.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError("Unprotected broker cache")
+        with tempfile.TemporaryDirectory(prefix=".job-", dir=STAGING) as directory:
+            command = [sys.executable, "-B", str(Path(__file__).resolve()), "--worker", directory]
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=WORKER_ENV,
+                                  start_new_session=True) as worker:
+                try:
+                    output, _ = worker.communicate(raw, timeout=JOB_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    worker.communicate()
+                    return result("timeout", target)
+                if worker.returncode != 0 or len(output) > 4096:
+                    return result("verification_refused", target)
+                payload = json.loads(output, object_pairs_hook=unique_object)
+                if (not isinstance(payload, dict) or payload.get("state") not in
+                        ("denied", "busy", "invalid_request", "verification_refused",
+                         "insufficient_staging_space", "verified_compatible")):
+                    raise ValueError("Invalid worker result")
+                # Reconstruct the fixed schema instead of forwarding worker text.
+                state = payload["state"]
+                return result(state, target if state not in ("denied", "invalid_request") else None)
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        return result("verification_refused", target)
+
+
+def worker_main(directory):
+    global STAGING
+    stage = Path(directory)
+    if (os.geteuid() != 0 or stage.parent != STAGING or not stage.name.startswith(".job-")
+            or stage.resolve(strict=True) != stage):
+        raise ValueError("Unexpected worker staging")
+    info = stage.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("Unprotected worker staging")
+    STAGING = stage
+    raw = sys.stdin.buffer.read(REQUEST_LIMIT + 1)
+    print(json.dumps(dispatch(raw, 0), separators=(",", ":")), flush=True)
+
+
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         try:
@@ -115,7 +177,7 @@ class Handler(socketserver.BaseRequestHandler):
                 raw.extend(chunk)
                 if b"\n" in raw:
                     break
-            payload = dispatch(bytes(raw), uid)
+            payload = run_bounded(bytes(raw))
             self.request.settimeout(READ_TIMEOUT)
             self.request.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("ascii"))
         except (OSError, ValueError):
@@ -144,4 +206,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+        worker_main(sys.argv[2])
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit("Unsupported broker invocation")

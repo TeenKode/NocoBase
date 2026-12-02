@@ -16,8 +16,10 @@ cleanup() {
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
   if (( status_fixture == 1 )); then
+    sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-status.socket otkrytie-update-status.service 2>/dev/null || true
-    sudo rm -f -- /etc/systemd/system/otkrytie-update-status.{socket,service}
+    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker}.{socket,service}
+    sudo rm -rf -- /var/cache/otkrytie-update-preflight
     sudo systemctl daemon-reload
     # These fixed paths were checked absent on this disposable runner.
     sudo rm -rf -- /opt/otkrytie /etc/otkrytie /var/lib/otkrytie
@@ -137,22 +139,54 @@ echo 'Restricted non-root systemd startup and persisted API checks passed'
 # production service/socket are real. No second application or container.
 for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
-  /run/otkrytie-update-status.sock; do
+  /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
+  /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
 done
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
 sudo chmod 0644 /etc/otkrytie/VERSION
-sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-status.{service,socket} /etc/systemd/system/
+sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker}.{service,socket} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start otkrytie-update-status.socket
+sudo systemctl start otkrytie-update-broker.socket
 sudo test -S /run/otkrytie-update-status.sock
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-status.sock)" == '660 root www-data' ]]
+[[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-broker.sock)" == '600 root root' ]]
+# Real broker activation: no release download, no privileged action.
+sudo python3 - <<'PYTHON_BROKER'
+import json
+import socket
+def request(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(20)
+        client.connect("/run/otkrytie-update-broker.sock")
+        client.sendall(json.dumps(payload).encode() + b"\n")
+        with client.makefile("rb") as stream:
+            return json.loads(stream.readline(4096))
+assert request({"action": "apply", "version": "0.1.2", "session": "invalid"})["state"] == "invalid_request"
+denied = request({"action": "verify", "version": "0.1.2", "session": "invalid"})
+assert denied["state"] == "denied" and denied["apply_enabled"] is False
+PYTHON_BROKER
+sudo -u www-data python3 - <<'PYTHON_BROKER_DENY'
+import socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    try:
+        client.connect("/run/otkrytie-update-broker.sock")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("Non-root connected to update broker")
+PYTHON_BROKER_DENY
+sudo systemctl is-active --quiet otkrytie-update-broker.service
+[[ "$(sudo stat -c '%a %U %G' /var/cache/otkrytie-update-preflight)" == '700 root root' ]]
+[[ -z "$(sudo find /var/cache/otkrytie-update-preflight -mindepth 1 -maxdepth 1 -print -quit)" ]]
+echo 'Verified actual root-only broker socket, invalid ACL refusal and no apply action'
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \

@@ -1,0 +1,20 @@
+[Unit]
+Description=Otkrytie signed preview verification broker
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/otkrytie/current/../bootstrap/update_broker.py
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CacheDirectory=otkrytie-update-preflight
+CacheDirectoryMode=0700
+ReadWritePaths=/run/lock
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+KillMode=control-group
+TimeoutStopSec=10

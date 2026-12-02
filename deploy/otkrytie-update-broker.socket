@@ -1,0 +1,13 @@
+[Unit]
+Description=Otkrytie signed preview verification socket
+
+[Socket]
+ListenStream=/run/otkrytie-update-broker.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+Backlog=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

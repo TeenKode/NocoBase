@@ -1,6 +1,9 @@
 """Synthetic admission and signed preflight tests; no network or host writes."""
 from contextlib import nullcontext
 import json
+import subprocess
+import os
+import signal
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -43,6 +46,36 @@ class BrokerTests(unittest.TestCase):
                 self.assertEqual(data["state"], state)
                 self.assertFalse(data["apply_enabled"])
                 self.assertNotIn("private", json.dumps(data))
+
+    def test_worker_timeout_kills_group_and_removes_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            worker = Mock()
+            worker.__enter__ = Mock(return_value=worker)
+            worker.__exit__ = Mock(return_value=False)
+            worker.pid = 12345
+            worker.communicate.side_effect = [subprocess.TimeoutExpired("worker", 1), (b"", None)]
+            real_lstat = Path.lstat
+            def lstat(path, *args, **kwargs):
+                if path == root:
+                    return SimpleNamespace(st_mode=0o40700, st_uid=0)
+                return real_lstat(path, *args, **kwargs)
+            with patch.object(broker, "STAGING", root), patch.object(Path, "lstat", lstat), \
+                 patch.object(broker.subprocess, "Popen", return_value=worker) as popen, \
+                 patch.object(broker.os, "killpg") as kill:
+                data = broker.run_bounded(request())
+            self.assertEqual(data["state"], "timeout")
+            self.assertFalse(data["apply_enabled"])
+            kill.assert_called_once_with(12345, signal.SIGKILL)
+            self.assertEqual(worker.communicate.call_args_list[0].kwargs["timeout"], broker.JOB_TIMEOUT)
+            self.assertNotIn("synthetic.token", " ".join(popen.call_args.args[0]))
+            self.assertEqual(popen.call_args.kwargs["env"], broker.WORKER_ENV)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_bad_protocol_does_not_start_worker(self):
+        with patch.object(broker.subprocess, "Popen") as popen:
+            self.assertEqual(broker.run_bounded(request(action="apply"))["state"], "invalid_request")
+            popen.assert_not_called()
 
     def exercise(self, *, enough=True, published=True, compatible=True):
         with tempfile.TemporaryDirectory() as temp:
