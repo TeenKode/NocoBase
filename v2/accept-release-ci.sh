@@ -24,9 +24,16 @@ mkdir "$work/signed"
 mv "$work"/{release.pub,SHA256SUMS,SHA256SUMS.sig,"otkrytie-$version-preview.tar.gz"} "$work/signed/"
 python3 "$source_dir/v2/pack-delivery.py" --signed "$work/signed" --launcher "$launcher" --output "$work/delivery" --version "$version"
 rm -- "$work/key/private.pem"
-sudo incus launch images:debian/13 "$instance" -c security.privileged=false -c security.nesting=true
+sudo incus launch images:debian/13 "$instance" -q -c security.privileged=false -c security.nesting=true
 inside() { sudo incus exec "$instance" -- "$@"; }
-inside timeout 60 systemctl is-system-running --wait || inside systemctl --failed
+wait_for_systemd() {
+  inside timeout 90 bash -ec '
+    until systemctl show -p SystemState --value >/dev/null 2>&1; do sleep 1; done
+    state="$(systemctl is-system-running --wait || true)"
+    [[ "$state" == running || "$state" == degraded ]]
+  '
+}
+wait_for_systemd
 inside awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}' /proc/self/uid_map
 inside bash -c 'for i in {1..60}; do if ip -4 route show default | grep -q .; then exit 0; fi; sleep 1; done; exit 1'
 sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" --uid=0 --gid=0 --mode=0600
@@ -46,6 +53,7 @@ inside bash -ec '
   python3 /root/acceptance/v2/test-native-api.py "$@"
 ' create
 sudo incus restart "$instance"
+wait_for_systemd
 inside bash /root/acceptance/v2/accept-installed-lxc.sh --disposable-lxc
 inside bash -ec '
   export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
