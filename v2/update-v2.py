@@ -15,6 +15,7 @@ import subprocess
 import sys
 import stat
 import tempfile
+import tarfile
 
 from update_auth import session_from_login, require_root
 from update_log_access import GrantStore
@@ -180,6 +181,38 @@ def verify_backup(directory, marker):
     return True
 
 
+def validate_storage_archive(path):
+    """Only a single storage tree of regular files and directories.
+
+    Reject links, special nodes, path aliases, duplicates and non-directory
+    ancestors before extracting any bytes. Never silently omit attachments.
+    """
+    protected(path)
+    entries = {}
+    try:
+        with tarfile.open(path, mode="r:") as archive:
+            for member in archive:
+                name = member.name
+                parts = name.split("/")
+                if (len(entries) >= 1000000 or not parts or parts[0] != "storage"
+                        or any(part in ("", ".", "..") for part in parts)
+                        or not (member.isfile() or member.isdir())
+                        or member.mode & 0o7000 or name in entries):
+                    raise ValueError("Unsafe storage archive member")
+                entries[name] = member.isdir()
+    except tarfile.TarError as exc:
+        raise ValueError("Invalid storage archive") from exc
+    if entries.get("storage") is not True:
+        raise ValueError("Storage archive root must be a directory")
+    for name in entries:
+        parent = Path(name).parent
+        while str(parent) != ".":
+            if entries.get(str(parent)) is not True:
+                raise ValueError("Storage archive has missing or non-directory ancestor")
+            parent = parent.parent
+    return len(entries)
+
+
 def backup(directory):
     with (directory / "database.dump").open("xb") as out:
         postgres("pg_dump", "-Fc", "--no-owner", "--no-privileges", "--dbname=otkrytie", stdout=out)
@@ -187,6 +220,7 @@ def backup(directory):
         postgres("pg_restore", "--list", stdin=archive, stdout=subprocess.DEVNULL)
     run("tar", "-C", str(DATA), "-cf", str(directory / "storage.tar"), "storage")
     run("tar", "-tf", str(directory / "storage.tar"), stdout=subprocess.DEVNULL)
+    validate_storage_archive(directory / "storage.tar")
     for name in ("database.dump", "storage.tar"):
         with (directory / name).open("rb") as stream:
             os.fsync(stream.fileno())
@@ -199,6 +233,7 @@ def restore(directory):
     if marker is None or marker["phase"] != "rolling_back":
         raise ValueError("Backup restoration requires an active rollback marker")
     verify_backup(directory, marker)
+    validate_storage_archive(directory / "storage.tar")
     # Keep the failed database and storage available for diagnosis.
     db = "otkrytie_restore"
     postgres("createdb", "--owner=otkrytie", "--template=template0", "--encoding=UTF8", db)
