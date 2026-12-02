@@ -1,0 +1,66 @@
+import hashlib
+import importlib.util
+import io
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+spec = importlib.util.spec_from_file_location("signed", Path(__file__).with_name("install-signed-preview.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class SignedTests(unittest.TestCase):
+    def test_signature_and_tamper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(d / "key")], check=True)
+            subprocess.run(["openssl", "pkey", "-in", str(d / "key"), "-pubout", "-out", str(d / "release.pub")], check=True)
+            der = mod.run("openssl", "pkey", "-pubin", "-in", str(d / "release.pub"), "-outform", "DER")
+            fp = hashlib.sha256(der).hexdigest()
+            archive = d / "otkrytie-0.0.3-preview.tar.gz"
+            archive.write_bytes(b"test archive")
+            (d / "SHA256SUMS").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n")
+            mod.run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(d / "key"), "-in", str(d / "SHA256SUMS"), "-out", str(d / "SHA256SUMS.sig"))
+            self.assertEqual(mod.verify(d, "0.0.3", fp), archive)
+            with self.assertRaises(ValueError):
+                mod.verify(d, "0.0.3", "0"*64)
+            with self.assertRaises(ValueError):
+                mod.verify(d, "0.0.2", fp)
+            archive.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                mod.verify(d, "0.0.3", fp)
+            (d / "SHA256SUMS").write_text("tampered")
+            with self.assertRaises(subprocess.CalledProcessError):
+                mod.verify(d, "0.0.3", fp)
+
+    def test_unsafe_members(self):
+        for name, kind, link in [("../escape", tarfile.REGTYPE, ""),
+                                 ("/escape", tarfile.REGTYPE, ""),
+                                 ("v2/link", tarfile.SYMTYPE, "../VERSION"),
+                                 ("runtime/link", tarfile.SYMTYPE, "../../escape"),
+                                 ("runtime/link", tarfile.LNKTYPE, "VERSION")]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with tarfile.open(root / "bad.tar.gz", "w:gz") as tar:
+                    item = tarfile.TarInfo(name)
+                    item.type = kind
+                    item.linkname = link
+                    tar.addfile(item, io.BytesIO(b"") if kind == tarfile.REGTYPE else None)
+                out = root / "out"
+                out.mkdir()
+                with self.assertRaises(ValueError):
+                    mod.unpack(root / "bad.tar.gz", out, "0.0.3")
+                self.assertFalse(list(out.iterdir()))
+
+    def test_snapshot_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "real").write_text("data")
+            (root / "link").symlink_to(root / "real")
+            with self.assertRaises(OSError):
+                mod.snapshot(root / "link", root / "copy", 100)
+
+if __name__ == "__main__":
+    unittest.main()

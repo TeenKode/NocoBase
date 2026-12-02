@@ -31,6 +31,7 @@ jobs:
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
           python3 v2/test-runtime.py
+          python3 v2/test-signed-preview.py
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
@@ -80,6 +81,20 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/v2-preview-bundle"
           bash v2/build-preview-bundle.sh "$RUNNER_TEMP/v2-preview-bundle"
+      - name: Verify actual bundle with disposable Ed25519 test key
+        run: |
+          set -euo pipefail
+          umask 077
+          keydir="$(mktemp -d)"
+          trap 'rm -rf -- "$keydir"' EXIT
+          openssl genpkey -algorithm Ed25519 -out "$keydir/private.pem"
+          openssl pkey -in "$keydir/private.pem" -pubout -out "$keydir/public.pem"
+          fp="$(openssl pkey -pubin -in "$keydir/public.pem" -outform DER | sha256sum | cut -d' ' -f1)"
+          bundle="$RUNNER_TEMP/v2-preview-bundle"
+          cp "$bundle/SHA256SUMS" "$keydir/SHA256SUMS"
+          openssl pkeyutl -sign -rawin -inkey "$keydir/private.pem" -in "$keydir/SHA256SUMS" -out "$keydir/SHA256SUMS.sig"
+          cp "$bundle/"*.tar.gz "$keydir/"
+          python3 v2/install-signed-preview.py --directory "$keydir" --public-key "$keydir/public.pem" --fingerprint "$fp" --version "$(cat VERSION)"
       - name: Save acceptance candidate (not a signed release)
         uses: actions/upload-artifact@v4
         with:

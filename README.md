@@ -2,7 +2,7 @@
 
 Школьная информационная система на основе NocoBase 2 Community. Отдельный проект, не форк платформы.
 
-Версия проекта: **0.0.2** (исследовательская основа, не релиз). Платформа: **2.2.53**, Node 24.22.3, Yarn 1.22.22, PostgreSQL 17 UTF-8. Развёртывание: Debian 13 amd64 LXC на Proxmox, без Docker; systemd, Nginx HTTPS.
+Версия проекта: **0.0.3** (исследовательская основа, не релиз). Платформа: **2.2.53**, Node 24.22.3, Yarn 1.22.22, PostgreSQL 17 UTF-8. Развёртывание: Debian 13 amd64 LXC на Proxmox, без Docker; systemd, Nginx HTTPS.
 
 ## Структура
 - [v2/](v2/README.md) — нативный bootstrap, закреплённые зависимости, профиль штатных плагинов, тесты, кандидат установщика.
@@ -12,6 +12,6 @@
 - [docs/roadmap.md](docs/roadmap.md) — активный план.
 - [AGENTS.md](AGENTS.md) — регламент разработки.
 
-Исторический проект [TeenKode/NocoBaseOtkrytie](https://github.com/TeenKode/NocoBaseOtkrytie) сохранён. Источник проверенного контура: [c454c92](https://github.com/TeenKode/NocoBaseOtkrytie/commit/c454c92c77129baec86694d6f58123f3345a8155), CI [№11](https://github.com/TeenKode/NocoBaseOtkrytie/actions/runs/46780852804). Первый CI нового репозитория прошёл успешно; PR №1 слит. Новая сборка 0.0.2 проверяется отдельно. Миграция данных V3 не нужна. Не использовать старый установщик.
+Исторический проект [TeenKode/NocoBaseOtkrytie](https://github.com/TeenKode/NocoBaseOtkrytie) сохранён. Источник проверенного контура: [c454c92](https://github.com/TeenKode/NocoBaseOtkrytie/commit/c454c92c77129baec86694d6f58123f3345a8155), CI [№11](https://github.com/TeenKode/NocoBaseOtkrytie/actions/runs/46780852804). Первый CI нового репозитория прошёл успешно; PR №1 слит. PR №2 (0.0.2) слит после CI №3; проверка подписанного комплекта 0.0.3 выполняется отдельно. Миграция данных V3 не нужна. Не использовать старый установщик.
 
 **До подписанного релиза и приёмки LXC не развёртывать на рабочем сервере и не загружать реальные ПДн.** Лицензионная проверка распространяемых компонентов ещё требуется; лицензия upstream не изменяется.
