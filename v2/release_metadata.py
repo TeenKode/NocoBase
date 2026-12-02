@@ -45,7 +45,7 @@ def inventory():
     raise ValueError("Release inventory exceeds supported page limit")
 
 
-def select_preview(items):
+def select_preview(items, *, include_digest=False):
     """Highest published preview >= 0.1.0, never fall back on broken metadata."""
     candidates = {}
     for item in items:
@@ -89,8 +89,11 @@ def select_preview(items):
     # Plain text only. The UI must use textContent, not Markdown or HTML.
     notes = "".join(char for char in notes[:12000]
                     if char in "\n\t" or (char.isprintable() and char != "\x7f"))[:4000]
-    return {"version": version, "archive_bytes": size, "notes": notes,
-            "signature_verified": False, "compatibility": "unknown"}
+    result = {"version": version, "archive_bytes": size, "notes": notes,
+              "signature_verified": False, "compatibility": "unknown"}
+    if include_digest:
+        result["archive_sha256"] = digest.removeprefix("sha256:")
+    return result
 
 
 def check_preview():

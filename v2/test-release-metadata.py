@@ -48,6 +48,13 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertNotIn("\x00", result["notes"])
         self.assertEqual(set(result), {"version", "archive_bytes", "notes", "signature_verified", "compatibility"})
 
+    def test_internal_asset_digest_not_exposed_to_status(self):
+        candidate = meta.select_preview([release()], include_digest=True)
+        self.assertEqual(candidate["archive_sha256"], "a" * 64)
+        with patch.object(meta, "installed_version", return_value="0.1.0"), \
+             patch.object(meta, "inventory", return_value=[release()]):
+            self.assertNotIn("archive_sha256", meta.check_preview()["release"])
+
     def test_fetch_fixed_url_and_no_credentials(self):
         with patch.object(meta.subprocess, "run", return_value=SimpleNamespace(stdout=b"[]")) as run:
             self.assertEqual(meta.fetch_page(1), [])
