@@ -83,7 +83,12 @@ def check():
             assert data["history"]["state"] == "absent"
             assert data["operation"] == {"availability": "absent", "record": None}
             assert data["verification"]["availability"] == "available"
-            assert data["verification"]["record"]["state"] == "interrupted"
+            # The restart fixture was verified earlier; the authorized
+            # HTTP bridge test has since replaced it with a completed refusal.
+            record = data["verification"]["record"]
+            assert record["state"] == "verification_refused"
+            assert record["target"] == os.environ["OTKRYTIE_CI_VERSION"]
+            assert record["finished_at"] is not None
             assert set(data["verification"]["record"]) == {"target", "state", "started_at", "finished_at"}
     status_request(root)
     status_request(reader, expected=403)
