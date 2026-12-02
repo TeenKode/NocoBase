@@ -118,11 +118,13 @@ for attempt in $(seq 1 120); do
   sleep 2
 done
 [[ "$ready" == 1 ]]
+python3 "$here/v2/api-readiness.py" --port 13000
 [[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == 127.0.0.1:13000 ]]
 python3 "$here/v2/gateway.py" --host "$public_ip"
 gateway_started=1
 systemctl enable --now otkrytie-gateway.service
 curl --noproxy '*' --cacert /etc/otkrytie/tls.crt --retry 5 --retry-connrefused --retry-delay 1 --max-time 10 -fsS "https://$public_ip/" >/dev/null
+python3 "$here/v2/api-readiness.py" --host "$public_ip" --port 443 --ca /etc/otkrytie/tls.crt --initial-login /etc/otkrytie/initial-login.txt
 printf '%s\n' "$version" > /etc/otkrytie/VERSION
 chmod 0644 /etc/otkrytie/VERSION
 success=1

@@ -47,6 +47,7 @@ start_server() {
       local listeners
       listeners="$(ss -H -ltn 'sport = :13002' | awk '{print $4}')"
       [[ "$listeners" == '127.0.0.1:13002' ]] || { echo 'Unexpected V2 listener' >&2; return 1; }
+      python3 "$source_dir/api-readiness.py" --port 13002
       return 0
     fi
     kill -0 "$pid" || { echo 'Server exited before readiness' >&2; return 1; }
@@ -119,6 +120,7 @@ for attempt in $(seq 1 120); do
 done
 [[ "$ready" == 1 ]] || { echo 'Restricted systemd service readiness timeout' >&2; exit 1; }
 [[ "$(ss -H -ltn 'sport = :13002' | awk '{print $4}')" == '127.0.0.1:13002' ]]
+python3 "$source_dir/api-readiness.py" --port 13002
 python3 "$source_dir/test-native-api.py" --verify-restart
 echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
@@ -136,6 +138,7 @@ sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
 sudo install -m 0644 "$work/gateway/tls.crt" "$work/trusted.crt"
 curl --noproxy '*' --cacert "$work/trusted.crt" --retry 5 --retry-connrefused \
   --retry-delay 1 --max-time 10 -fsS https://127.0.0.1:18443/ -o "$work/index.html"
+python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt"
 NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/test-native-api.py" --verify-restart
 [[ "$(curl --noproxy '*' --cacert "$work/trusted.crt" -s -o /dev/null -w '%{http_code}' \
   -H 'Host: unexpected.example.test' https://127.0.0.1:18443/)" == 421 ]]
