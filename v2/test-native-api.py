@@ -1,0 +1,85 @@
+"""Synthetic, disposable V2 smoke only; no external endpoints or real records."""
+import json
+import os
+import sys
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+
+assert os.environ.get("GITHUB_ACTIONS") == "true"
+assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+CA = os.environ.get("NOCOBASE_TEST_HTTPS_CA")
+BASE = "https://127.0.0.1:18443/api/" if CA else "http://127.0.0.1:13002/api/"
+# Prevent proxying credentials, following redirects, or printing response bodies.
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                    urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA)))
+
+def call(action, *, token=None, values=None, query=None, expected=(200,), post=False):
+    url = BASE + action
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    headers = {"Accept": "application/json", "X-Authenticator": "basic"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if values is not None or post:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(values if values is not None else {}).encode()
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with opener.open(req, timeout=20) as res:
+            status, body = res.status, res.read()
+    except urllib.error.HTTPError as error:
+        status, body = error.code, error.read()
+    if status not in expected:
+        raise AssertionError(f"{action}: status {status}, expected {expected}")
+    if status >= 400:
+        return None
+    return json.loads(body)["data"]
+
+def key(record):
+    value = record["id"]
+    assert isinstance(value, (str, int)) and not isinstance(value, bool)
+    return str(value)
+
+def main():
+    root_password = os.environ["INIT_ROOT_PASSWORD"]
+    call("auth:signIn", values={"account": "nocobase", "password": "invalid-ci-password"}, expected=(401,))
+    session = call("auth:signIn", values={"account": "nocobase", "password": root_password})
+    token = session["token"]
+    assert isinstance(token, str) and token
+    print("Native password authentication passed")
+    if sys.argv[1:] == ["--verify-restart"]:
+        rows = call("departments:list", token=token, query={"filter": json.dumps({"title": "Переименованный корпус"})})
+        assert isinstance(rows, list) and len(rows) == 1
+        assert rows[0]["title"] == "Переименованный корпус" and rows[0]["parentId"]
+        parent = call("departments:get", token=token, query={"filterByTk": str(rows[0]["parentId"])})
+        assert parent["title"] == "Синтетическая организация"
+        return
+    assert not sys.argv[1:]
+    call("departments:list", expected=(401, 403))
+    call("departments:create", values={"title": "Forbidden guest"}, expected=(401, 403))
+    root = call("departments:create", token=token, values={"title": "Синтетическая организация"}, expected=(200, 201))
+    root_id = key(root)
+    child = call("departments:create", token=token, values={"title": "Синтетический корпус", "parentId": root_id}, expected=(200, 201))
+    child_id = key(child)
+    assert child_id != root_id
+    found = call("departments:get", token=token, query={"filterByTk": child_id})
+    assert key(found) == child_id and str(found["parentId"]) == root_id
+    assert found["title"] == "Синтетический корпус"
+    call("departments:update", token=token, query={"filterByTk": child_id}, values={"title": "Переименованный корпус"})
+    updated = call("departments:get", token=token, query={"filterByTk": child_id})
+    assert updated["title"] == "Переименованный корпус" and str(updated["parentId"]) == root_id
+    call("departments:update", query={"filterByTk": child_id}, values={"title": "Forbidden"}, expected=(401, 403))
+    call("departments:destroy", token=token, query={"filterByTk": root_id}, post=True, expected=(400,))
+    preserved = call("departments:get", token=token, query={"filterByTk": child_id})
+    assert key(preserved) == child_id and str(preserved["parentId"]) == root_id and preserved["title"] == updated["title"]
+    print("Native department hierarchy, rename, guest ACL and protected parent deletion passed")
+
+if __name__ == "__main__":
+    main()
