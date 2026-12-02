@@ -27,7 +27,7 @@ v2_check_clean_host() {
     /etc/systemd/system/otkrytie.service /etc/systemd/system/otkrytie-monitor.service \
     /etc/systemd/system/otkrytie-updater.socket /etc/systemd/system/otkrytie-updater@.service \
     /etc/systemd/system/otkrytie-gateway.service /etc/systemd/system/otkrytie-tls.socket \
-    /etc/systemd/system/otkrytie-tls@.service || return 1
+    /etc/systemd/system/otkrytie-tls.service /etc/systemd/system/otkrytie-tls@.service || return 1
   local name db result
   for name in otkrytie otkrytie-monitor; do
     for db in passwd group; do

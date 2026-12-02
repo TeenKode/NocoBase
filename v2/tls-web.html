@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сертификат HTTPS · Открытие</title>
+<script defer src="/_otkrytie/tls/client.js"></script>
+</head>
+<body>
+<main>
+  <h1>Сертификат HTTPS</h1>
+  <p>Для замены войдите с учётной записью администратора системы.</p>
+  <form id="tls">
+    <p><label>Логин <input name="account" autocomplete="username" required></label></p>
+    <p><label>Пароль <input name="password" type="password" autocomplete="current-password" required></label></p>
+    <p><label>Сертификат и промежуточные ЦС, PEM <input name="certificate" type="file" required></label></p>
+    <p><label>Закрытый ключ, PEM <input name="key" type="file" required></label></p>
+    <p><label>Корневой сертификат частного ЦС, PEM <input name="ca" type="file"></label></p>
+    <p><label>Новое имя узла, если меняется <input name="host" maxlength="253"></label></p>
+    <button>Заменить сертификат</button>
+  </form>
+  <p role="status" id="result"></p>
+  <p><a href="/">Вернуться в NocoBase</a></p>
+</main>
+</body>
+</html>

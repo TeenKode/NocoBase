@@ -48,6 +48,9 @@ jobs:
           python3 v2/test-runtime.py
           python3 v2/test-signed-preview.py
           python3 v2/test-api-readiness.py
+          python3 v2/test-gateway-tls-web.py
+          python3 v2/test-school-model.py
+          python3 v2/test-update-v2.py
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
