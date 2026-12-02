@@ -346,9 +346,9 @@ def staged_bundle(stage, version, source):
     return bundle
 
 
-def update(args):
+def preflight_target(version):
     previous = protected(ETC / "VERSION").read_text().strip()
-    if version_key(args.version) <= version_key(previous):
+    if version_key(version) <= version_key(previous):
         raise ValueError("Целевая версия должна быть новее установленной")
     store = OperationStore(protected(ETC))
     store.require_idle()
@@ -358,9 +358,23 @@ def update(args):
     active_bootstrap = current.parent / "bootstrap"
     if not active_bootstrap.exists():
         active_bootstrap = ROOT / "bootstrap"
-    target = ROOT / "releases" / args.version
+    target = ROOT / "releases" / version
     if target.exists() or target.is_symlink():
         raise ValueError("Каталог целевого выпуска уже существует")
+    return previous, store, current, active_bootstrap, target
+
+
+def check_compatibility(bundle, active_bootstrap):
+    for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
+        if (bundle / "v2" / relative).read_bytes() != (active_bootstrap / relative).read_bytes():
+            raise ValueError("Требуется отдельная миграция версии NocoBase, зависимостей или профиля плагинов")
+    current_node = run("/opt/otkrytie-node/bin/node", "--version", capture_output=True, text=True).stdout.strip()
+    if current_node != "v" + (bundle / ".node-version").read_text().strip():
+        raise ValueError("Требуется отдельная миграция версии Node.js")
+
+
+def update(args):
+    previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
     if not backup_root.is_dir() or any(base == backup_root or base in backup_root.parents for base in (ROOT, ETC, DATA, HISTORY)):
         raise ValueError("Выберите отдельный каталог резервных копий")
@@ -369,12 +383,7 @@ def update(args):
     readiness = load_local("api-readiness")
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
-        for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
-            if (bundle / "v2" / relative).read_bytes() != (active_bootstrap / relative).read_bytes():
-                raise ValueError("Требуется отдельная миграция версии NocoBase, зависимостей или профиля плагинов")
-        current_node = run("/opt/otkrytie-node/bin/node", "--version", capture_output=True, text=True).stdout.strip()
-        if current_node != "v" + (bundle / ".node-version").read_text().strip():
-            raise ValueError("Требуется отдельная миграция версии Node.js")
+        check_compatibility(bundle, active_bootstrap)
         target.mkdir()
         target.chmod(0o755)
         try:
