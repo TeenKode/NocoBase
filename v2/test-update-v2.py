@@ -391,6 +391,152 @@ class UpdateTests(unittest.TestCase):
         result = updater.plan_restore_reconciliation(marker, **dict(valid, installed="0.1.2"))
         self.assertEqual(result["next_step"], "acknowledge_storage_install")
 
+    def test_restore_reconcile_journal_steps_are_sequential_and_data_free(self):
+        backup = Path("/synthetic/backup")
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        cases = (
+            ("record_database_switch_intent", "storage_staged", "before_switch", "before_move",
+             "storage_staged", "database_switch_pending"),
+            ("acknowledge_database_switch", "database_switch_pending", "after_switch", "before_move",
+             "database_switch_pending", "database_switched"),
+            ("record_storage_move_intent", "database_switched", "after_switch", "before_move",
+             "database_switched", "storage_move_pending"),
+            ("acknowledge_storage_move", "storage_move_pending", "after_switch", "between_moves",
+             "storage_move_pending", "storage_moved"),
+            ("record_storage_install_intent", "storage_moved", "after_switch", "between_moves",
+             "storage_moved", "storage_install_pending"),
+            ("acknowledge_storage_install", "storage_install_pending", "after_switch", "after_install",
+             "storage_install_pending", "storage_installed"),
+        )
+        for action, phase, database, storage, expected, next_phase in cases:
+            with self.subTest(action=action), patch.object(updater, "advance_restore") as advance:
+                result = updater.apply_restore_reconciliation_step(
+                    backup, marker, {"phase": phase},
+                    {"database": database, "storage": storage}, action)
+                advance.assert_called_once_with(backup, marker, expected, next_phase)
+                self.assertFalse(result["data_mutated"])
+
+    def test_restore_reconcile_database_switch_is_identity_checked_and_atomic(self):
+        backup = Path("/synthetic/backup")
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        resources = {"database": "before_switch", "storage": "before_move"}
+        with ExitStack() as stack:
+            require = stack.enter_context(patch.object(updater, "require_restore_resources"))
+            observe = stack.enter_context(patch.object(updater, "inspect_restore_resources",
+                return_value={"availability": "available", "database": "after_switch", "storage": "before_move"}))
+            postgres = stack.enter_context(patch.object(updater, "postgres", side_effect=[
+                SimpleNamespace(stdout="0"), SimpleNamespace(stdout="")]))
+            result = updater.apply_restore_reconciliation_step(
+                backup, marker, {"phase": "database_switch_pending"}, resources, "switch_database")
+        require.assert_called_once_with(backup, marker, "before_switch", "before_move")
+        self.assertIn("pg_stat_activity", postgres.call_args_list[0].args[-1])
+        self.assertIn("BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed", postgres.call_args_list[1].args[-1])
+        self.assertEqual(result["next_step"], "acknowledge_database_switch")
+        self.assertTrue(result["data_mutated"])
+        observe.assert_called_once_with(backup, marker)
+
+    def test_restore_reconcile_database_switch_refuses_live_sessions(self):
+        with patch.object(updater, "require_restore_resources"), \
+             patch.object(updater, "postgres", return_value=SimpleNamespace(stdout="1")) as postgres:
+            with self.assertRaisesRegex(ValueError, "sessions remain"):
+                updater.apply_restore_reconciliation_step(
+                    Path("/backup"), {"operation": "a"*32},
+                    {"phase": "database_switch_pending"},
+                    {"database": "before_switch", "storage": "before_move"}, "switch_database")
+            postgres.assert_called_once()
+
+    def test_restore_reconcile_storage_moves_use_operation_paths(self):
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data = base / "data"
+            data.mkdir()
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "require_restore_resources"))
+            stack.enter_context(patch.object(updater, "inspect_restore_resources",
+                return_value={"availability": "available", "database": "after_switch", "storage": "between_moves"}))
+            (data / "storage").mkdir()
+            result = updater.apply_restore_reconciliation_step(
+                base / "backup", marker, {"phase": "storage_move_pending"},
+                {"database": "after_switch", "storage": "before_move"}, "move_old_storage")
+            self.assertFalse((data / "storage").exists())
+            self.assertTrue((data / "storage.failed").is_dir())
+            self.assertEqual(result["next_step"], "acknowledge_storage_move")
+
+    def test_restore_reconcile_installs_only_captured_staging_tree(self):
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data = base / "data"
+            data.mkdir()
+            stage = base / (".otkrytie-restore-" + marker["operation"])
+            stage.mkdir(mode=0o700)
+            (stage / "storage").mkdir()
+            (data / "storage.failed").mkdir()
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "require_restore_resources"))
+            stack.enter_context(patch.object(updater, "inspect_restore_resources",
+                return_value={"availability": "available", "database": "after_switch", "storage": "after_install"}))
+            result = updater.apply_restore_reconciliation_step(
+                base / "backup", marker, {"phase": "storage_install_pending"},
+                {"database": "after_switch", "storage": "between_moves"}, "install_restored_storage")
+            self.assertTrue((data / "storage").is_dir())
+            self.assertFalse((stage / "storage").exists())
+            self.assertTrue((data / "storage.failed").is_dir())
+            self.assertEqual(result["next_step"], "acknowledge_storage_install")
+
+    def test_restore_reconcile_finalizes_only_empty_operation_staging(self):
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data = base / "data"
+            data.mkdir()
+            stage = base / (".otkrytie-restore-" + marker["operation"])
+            stage.mkdir(mode=0o700)
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p.resolve(strict=True)))
+            advance = stack.enter_context(patch.object(updater, "advance_restore"))
+            stack.enter_context(patch.object(updater, "require_restore_resources"))
+            result = updater.apply_restore_reconciliation_step(
+                base / "backup", marker, {"phase": "storage_installed"},
+                {"database": "after_switch", "storage": "after_install"}, "finalize_staging")
+            self.assertFalse(stage.exists())
+            advance.assert_called_once_with(base / "backup", marker, "storage_installed", "complete")
+            self.assertEqual(result["restore_phase"], "complete")
+
+    def test_restore_reconcile_refuses_nonempty_staging(self):
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            data = base / "data"
+            data.mkdir()
+            stage = base / (".otkrytie-restore-" + marker["operation"])
+            stage.mkdir(mode=0o700)
+            (stage / "unexpected").write_text("keep")
+            stack.enter_context(patch.object(updater, "DATA", data))
+            stack.enter_context(patch.object(updater, "BACKUP_OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p.resolve(strict=True)))
+            advance = stack.enter_context(patch.object(updater, "advance_restore"))
+            stack.enter_context(patch.object(updater, "require_restore_resources"))
+            with self.assertRaisesRegex(ValueError, "empty protected directory"):
+                updater.apply_restore_reconciliation_step(
+                    base / "backup", marker, {"phase": "storage_installed"},
+                    {"database": "after_switch", "storage": "after_install"}, "finalize_staging")
+            advance.assert_not_called()
+
+    def test_restore_reconcile_final_readiness_does_not_start_application(self):
+        marker = {"phase": "rollback_failed", "operation": "a"*32}
+        with patch.object(updater, "check_rollback_start_readiness") as check, \
+             patch.object(updater, "run") as run:
+            result = updater.apply_restore_reconciliation_step(
+                Path("/backup"), marker, {"phase": "complete"},
+                {"database": "after_switch", "storage": "after_install"},
+                "verify_rollback_start_readiness")
+        check.assert_called_once_with(Path("/backup"), marker, migration_started=True)
+        run.assert_not_called()
+        self.assertTrue(result["rollback_start_ready"])
+
     def test_restore_resource_classification_requires_matching_identities(self):
         identity = {"old_database": 101, "restored_database": 102,
                     "old_storage": [1,10], "restored_storage": [1,11]}
