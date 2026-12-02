@@ -615,6 +615,7 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue(result["restore_complete"])
         self.assertFalse(result["application_started"])
         self.assertEqual(result["next_step"], "complete_rollback")
+        self.assertFalse(result["next_invocation_required"])
 
     def test_restore_resource_classification_requires_matching_identities(self):
         identity = {"old_database": 101, "restored_database": 102,
