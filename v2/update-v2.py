@@ -1,9 +1,10 @@
 """Install an explicitly selected signed V2 release, with backup and rollback."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
@@ -15,7 +16,8 @@ import sys
 import stat
 import tempfile
 
-from update_auth import session_from_login
+from update_auth import session_from_login, require_root
+from update_log_access import GrantStore
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
 from maintenance_gateway import durable_replace, render
@@ -412,6 +414,47 @@ def check_compatibility(bundle, active_bootstrap):
         raise ValueError("Требуется отдельная миграция версии Node.js")
 
 
+def prepare_log_access(admin, cleanup):
+    """Opt-in, local operator only; no secret in stdout, argv or files."""
+    if not admin["old_flags"][2]:
+        raise ValueError("Независимый журнал требует уже установленного log socket")
+    tty = cleanup.enter_context(io.TextIOWrapper(io.FileIO("/dev/tty", "r+"),
+                                                 encoding="utf-8", line_buffering=True))
+    if not tty.isatty():
+        raise ValueError("Ключ журнала можно показать только в локальном терминале")
+    grants = GrantStore()
+    grants.directory.mkdir(mode=0o700, exist_ok=True)
+    previous = grants.read()
+    if previous is not None and int(datetime.now(timezone.utc).timestamp()) < previous["expires"]:
+        raise ValueError("Другое разрешение журнала ещё действует")
+    return grants, tty
+
+
+def revoke_log_access(grants, operation):
+    try:
+        grants.revoke(operation)
+    except (OSError, ValueError):
+        # Never change database outcome due to an auxiliary log grant.
+        print("Log grant revocation failed; expires automatically within one hour",
+              file=sys.stderr, flush=True)
+
+
+def issue_log_access(grants, tty, cleanup, operation):
+    # Register before atomic create: replace might have succeeded before fsync
+    # raised. Revoke only our operation, never a pre-existing foreign grant.
+    cleanup.callback(revoke_log_access, grants, operation)
+    try:
+        key = grants.create(operation)
+        tty.write("Идентификатор операции журнала: " + operation + "\n")
+        tty.write("Временный ключ чтения журнала (до 1 часа): " + key + "\n")
+        tty.write("Откройте панель обновлений и подключите журнал. Не передавайте ключ другим лицам.\n")
+        tty.flush()
+    except (OSError, ValueError):
+        revoke_log_access(grants, operation)
+        print("Независимый журнал недоступен; обновление продолжится без него.",
+              file=sys.stderr, flush=True)
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -420,7 +463,7 @@ def update(args):
     if (DATA / "storage.failed").exists():
         raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
     readiness = load_local("api-readiness")
-    with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary:
+    with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
         check_compatibility(bundle, active_bootstrap)
         target.mkdir()
@@ -443,12 +486,20 @@ def update(args):
             # Confirm the current password and native root ACL while the old
             # app is still healthy. Keep the token in process memory only.
             session = session_from_login(args.initial_login, prompt=getattr(args, "prompt_login", False))
+            log_access = None
+            if getattr(args, "log_access", False):
+                log_access = prepare_log_access(admin, cleanup)
+                # Revalidate the live role after local preflight, before any
+                # operation marker is written or read capability issued.
+                require_root(session)
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
             durable_replace(root / "operation-id", (operation + "\n").encode("ascii"))
             sync_directory(backup_root)
             record("started", previous, args.version, root, operation)
+            if log_access is not None:
+                issue_log_access(*log_access, cleanup, operation)
             admin_touched = False
             migration_started = False
             try:
@@ -538,6 +589,74 @@ def read_recovery_file(path, limit):
     return data
 
 
+def inspect_recovery(operation, backup):
+    """Read-only evidence check under both updater locks. No recovery action.
+
+    Presence of backup files does not prove integrity or restore readiness.
+    Never infer safe replay after migration or rollback has begun.
+    """
+    store = OperationStore(protected(ETC))
+    marker = store.read()
+    if marker is None or marker["operation"] != operation:
+        raise ValueError("Unknown recovery operation")
+    backup = protected(backup)
+    if not backup.is_dir() or any(base == backup or base in backup.parents for base in (ROOT, ETC, DATA, HISTORY)):
+        raise ValueError("Expected separate operation backup directory")
+    if read_recovery_file(backup / "operation-id", 64) != (operation + "\n").encode("ascii"):
+        raise ValueError("Backup belongs to a different operation")
+    configurations = {}
+    for label, filename, key in (
+            ("previous", "previous-gateway.conf", "old_config_sha256"),
+            ("candidate", "gateway-candidate.conf", "new_config_sha256")):
+        normal = read_recovery_file(backup / filename, 16384)
+        if digest(normal) != marker[key]:
+            raise ValueError("Saved gateway digest differs from operation")
+        text = normal.decode("ascii")
+        _, host, settings, cert = read_gateway(ETC, rendered=text)
+        configurations[label + "_normal"] = normal
+        configurations[label + "_blocked"] = render(host, settings, cert.parent, text).encode("ascii")
+    actual = read_recovery_file(ETC / "gateway.conf", 16384)
+    matches = [name for name, value in configurations.items() if value == actual]
+    installed = read_recovery_file(ETC / "VERSION", 64).decode("ascii").strip()
+    current = ROOT / "current"
+    active = current.resolve(strict=True)
+    active_version = None
+    for version in (marker["previous"], marker["target"]):
+        if current.is_symlink() and active == ROOT / "releases" / version / "app" and active.is_dir():
+            active_version = version
+    files = {}
+    for name in ("database.dump", "storage.tar"):
+        try:
+            path = protected(backup / name)
+            info = path.lstat()
+            files[name] = "present_unverified" if (
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and not info.st_mode & 0o077 and info.st_size > 0) else "invalid"
+        except FileNotFoundError:
+            files[name] = "absent"
+        except (OSError, ValueError):
+            files[name] = "invalid"
+    phase = marker["phase"]
+    previous = marker["previous"]
+    expected = marker["target"] if phase == "committed" else previous
+    known_gateway = bool(matches)
+    assessment = "manual_review_required"
+    if phase in ("committed", "rolled_back"):
+        prefix = "candidate_" if phase == "committed" else "previous_"
+        if installed == active_version == expected and any(name.startswith(prefix) for name in matches):
+            assessment = "terminal_recovery_candidate"
+    elif phase in ("prepared", "isolated", "backed_up"):
+        if installed == active_version == previous and any(name.startswith("previous_") for name in matches):
+            assessment = "pre_migration_review_candidate"
+    return {"schema": 1, "operation": operation, "phase": phase,
+            "previous": previous, "target": marker["target"],
+            "installed": installed if installed in (previous, marker["target"]) else None,
+            "active": active_version, "gateway_matches": matches,
+            "gateway_known": known_gateway, "backup_files": files,
+            "assessment": assessment, "restore_verified": False,
+            "automatic_replay_allowed": False}
+
+
 def recover_terminal(operation, backup):
     """Explicitly reopen a verified terminal release, without touching data.
 
@@ -590,15 +709,19 @@ def recover_terminal(operation, backup):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", nargs="?")
-    parser.add_argument("--recover-terminal", metavar="OPERATION_ID")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--recover-terminal", metavar="OPERATION_ID")
+    recovery.add_argument("--inspect-recovery", metavar="OPERATION_ID", help="Read-only recovery evidence check")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
+    parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and (args.bundle or args.initial_login or args.prompt_login)):
-        parser.error("Choose a version to update or --recover-terminal OPERATION_ID, not both")
+    recovery_mode = args.recover_terminal or args.inspect_recovery
+    if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
+        parser.error("Choose a version to update, --recover-terminal or --inspect-recovery")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
     # An interactive signed launcher also inherits the controlling terminal.
@@ -609,7 +732,10 @@ def main():
     os.umask(0o077)
     try:
         with install_lock(), gateway_lock():
-            if args.recover_terminal:
+            if args.inspect_recovery:
+                print(json.dumps(inspect_recovery(args.inspect_recovery, args.backup_dir),
+                                 ensure_ascii=False, indent=2))
+            elif args.recover_terminal:
                 recover_terminal(args.recover_terminal, args.backup_dir)
             else:
                 update(args)
