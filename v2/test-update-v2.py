@@ -1,5 +1,6 @@
 import importlib.util
 import io
+import tarfile
 import os
 import update_operation
 from contextlib import ExitStack
@@ -284,6 +285,50 @@ class UpdateTests(unittest.TestCase):
 
     def test_backup_seal_failure_prevents_migration(self):
         self.exercise_reuse(failure="seal")
+
+    def test_storage_archive_rejects_unsafe_members_before_extract(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(updater, "protected", side_effect=lambda p:p):
+            archive = Path(tmp) / "storage.tar"
+            def write(members):
+                with tarfile.open(archive, "w") as out:
+                    for name, kind, mode in members:
+                        info = tarfile.TarInfo(name)
+                        info.type = kind
+                        info.mode = mode
+                        if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                            info.linkname = "../outside"
+                        out.addfile(info)
+            root = ("storage", tarfile.DIRTYPE, 0o750)
+            good = [root, ("storage/папка", tarfile.DIRTYPE, 0o750),
+                    ("storage/папка/file", tarfile.REGTYPE, 0o640)]
+            write(good)
+            self.assertEqual(updater.validate_storage_archive(archive), 3)
+            for bad in ([root, ("storage/../outside", tarfile.REGTYPE, 0o640)],
+                        [root, ("/storage/file", tarfile.REGTYPE, 0o640)],
+                        [root, ("storage/link", tarfile.SYMTYPE, 0o777)],
+                        [root, ("storage/link", tarfile.LNKTYPE, 0o640)],
+                        [root, ("storage/fifo", tarfile.FIFOTYPE, 0o640)],
+                        [root, ("storage/suid", tarfile.REGTYPE, 0o4640)],
+                        [root, ("storage/file", tarfile.REGTYPE, 0o640),
+                         ("storage/file/child", tarfile.REGTYPE, 0o640)],
+                        [root, ("storage/missing/child", tarfile.REGTYPE, 0o640)],
+                        [root, root]):
+                write(bad)
+                with self.subTest(members=bad), self.assertRaises(ValueError):
+                    updater.validate_storage_archive(archive)
+
+    def test_restore_rejects_unsafe_storage_before_database_creation(self):
+        marker = {"phase":"rolling_back"}
+        with patch.object(updater, "protected", side_effect=lambda p:p), \
+             patch.object(updater, "OperationStore") as store, \
+             patch.object(updater, "verify_backup"), \
+             patch.object(updater, "validate_storage_archive", side_effect=ValueError("unsafe archive")), \
+             patch.object(updater, "postgres") as postgres, patch.object(updater, "run") as run:
+            store.return_value.read.return_value = marker
+            with self.assertRaisesRegex(ValueError, "unsafe archive"):
+                updater.restore(Path("/synthetic/backup"))
+            postgres.assert_not_called()
+            run.assert_not_called()
 
     def test_backup_manifest_integrity_and_operation_binding(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
