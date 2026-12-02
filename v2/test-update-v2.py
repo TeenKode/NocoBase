@@ -407,7 +407,7 @@ class UpdateTests(unittest.TestCase):
             store.read.return_value = marker
             report = {"restore_reconciliation": {"assessment": "explicit_reconciliation_candidate",
                                                   "next_step": "record_database_switch_intent"}}
-            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", False, False)
+            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", True, False)
             normal, blocked = b"previous-normal", b"previous-blocked"
             cert = etc / "tls.crt"
             for name, value in (("ETC", etc), ("ROOT", root)):
@@ -432,7 +432,10 @@ class UpdateTests(unittest.TestCase):
                 return_value=(None, "127.0.0.1", settings, cert)))
             stack.enter_context(patch.object(updater, "render", return_value=blocked.decode("ascii")))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
-            stack.enter_context(patch.object(updater, "verify_previous_admin_inventory"))
+            stack.enter_context(patch.object(updater, "verify_previous_admin_inventory", return_value=(True, False, False)))
+            stopped_groups = []
+            stack.enter_context(patch.object(updater, "stop_admin_group",
+                side_effect=lambda group: stopped_groups.append(group)))
             stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
             gateway_probe = stack.enter_context(patch.object(updater, "wait_for_gateway"))
             stack.enter_context(patch.object(updater, "restore_state",
@@ -446,12 +449,14 @@ class UpdateTests(unittest.TestCase):
                 elif unit == updater.GATEWAY:
                     code = 0 if active_gateway else 3
                 else:
-                    code = 0 if active_admin else 3
+                    group = next((item for item in updater.ADMIN_UNITS if unit in item), None)
+                    code = 0 if active_admin and group and group not in stopped_groups else 3
                 return SimpleNamespace(returncode=code)
             stack.enter_context(patch.object(updater, "run", side_effect=systemctl))
             result = updater.prepare_restore_reconciliation(marker["operation"], backup)
             gateway_probe.assert_called_once()
             self.assertEqual(result[-1], "record_database_switch_intent")
+            self.assertEqual(stopped_groups, [updater.ADMIN_UNITS[0]])
 
     def test_restore_reconcile_preflight_requires_quiesced_services_and_blocked_gateway(self):
         self.exercise_restore_reconcile_preflight()
@@ -464,9 +469,8 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Blocked gateway must be active"):
             self.exercise_restore_reconcile_preflight(active_gateway=False)
 
-    def test_restore_reconcile_preflight_refuses_active_admin_unit(self):
-        with self.assertRaisesRegex(ValueError, "Administrative units must be stopped"):
-            self.exercise_restore_reconcile_preflight(active_admin=True)
+    def test_restore_reconcile_preflight_stops_verified_active_admin_units(self):
+        self.exercise_restore_reconcile_preflight(active_admin=True)
 
     def test_restore_reconcile_journal_steps_are_sequential_and_data_free(self):
         backup = Path("/synthetic/backup")
