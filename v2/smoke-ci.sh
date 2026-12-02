@@ -392,6 +392,9 @@ for path in /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-st
 done
 start_guard_fixture=1
 sudo install -d -m 0700 /etc/otkrytie/start-guard
+# Use a dedicated protected release tree: hosted runners may own /opt.
+sudo install -d -m 0700 "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app"
+sudo ln -s "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app" /etc/otkrytie/start-guard/current
 sudo install -m 0600 "$source_dir/"{start_guard.py,update_operation.py,maintenance_gateway.py,gateway.py} /etc/otkrytie/start-guard/
 sudo tee /etc/systemd/system/otkrytie-ci-start-guard.service >/dev/null <<'UNIT'
 [Unit]
@@ -414,8 +417,10 @@ UNIT
 sudo tee /etc/otkrytie/start-guard/launch.py >/dev/null <<'PYTHON_GUARD'
 import sys
 sys.path.insert(0, "/etc/otkrytie/start-guard")
-from start_guard import main
-raise SystemExit(main())
+from pathlib import Path
+import start_guard
+start_guard.ROOT = Path("/etc/otkrytie/start-guard")
+raise SystemExit(start_guard.main())
 PYTHON_GUARD
 sudo chmod 0600 /etc/otkrytie/start-guard/launch.py
 sudo sed -i 's|start-guard/start_guard.py|start-guard/launch.py|' /etc/systemd/system/otkrytie-ci-start-guard.service
@@ -438,8 +443,10 @@ sudo systemctl start otkrytie-ci-start-guard.service
 sudo python3 - <<'PYTHON_PERMIT'
 import sys
 sys.path.insert(0, "/etc/otkrytie/start-guard")
-from start_guard import issue
-issue()
+from pathlib import Path
+import start_guard
+start_guard.ROOT = Path("/etc/otkrytie/start-guard")
+start_guard.issue()
 PYTHON_PERMIT
 sudo systemctl start otkrytie-ci-start-guard.service
 sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
