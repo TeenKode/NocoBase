@@ -430,7 +430,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "read_recovery_file", side_effect=read))
             stack.enter_context(patch.object(updater, "read_gateway",
                 return_value=(None, "127.0.0.1", settings, cert)))
-            stack.enter_context(patch.object(updater, "render", return_value=blocked))
+            stack.enter_context(patch.object(updater, "render", return_value=blocked.decode("ascii")))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
             stack.enter_context(patch.object(updater, "verify_previous_admin_inventory"))
             stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
