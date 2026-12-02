@@ -139,13 +139,33 @@ def record(event, previous, target, directory, operation=None):
             "previous": previous, "target": target, "backup": str(directory)}
     if operation is not None:
         data["operation"] = operation
-    with (HISTORY / "history.jsonl").open("a", encoding="utf-8") as output:
+    # Never follow a link or write to an unexpected file, even on a root host.
+    fd = os.open(HISTORY / "history.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                 os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as output:
+        info = os.fstat(output.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("Update history is not protected")
         output.write(json.dumps(data, ensure_ascii=False) + "\n")
         output.flush()
         os.fsync(output.fileno())
     sync_directory(HISTORY)
     sync_directory(HISTORY.parent)
     print(f"{event}: {previous} → {target}. Резервная копия: {directory}", flush=True)
+
+
+def record_phase(event, previous, target, directory, operation):
+    """Supplementary progress only; the durable marker is authoritative.
+
+    A failed progress append must not convert an already completed phase into
+    an application failure or prevent rollback. Existing outcome recording
+    and terminal marker release retain their stricter policy.
+    """
+    try:
+        record(event, previous, target, directory, operation)
+    except (OSError, ValueError):
+        print("Update progress journal unavailable; consult durable marker", file=sys.stderr, flush=True)
 
 
 @contextmanager
@@ -417,12 +437,15 @@ def update(args):
             try:
                 set_gateway(admin, admin["blocked_old"], 503)
                 store.advance(operation, "prepared", "isolated")
+                record_phase("isolated", previous, args.version, root, operation)
                 run("systemctl", "stop", SERVICE)
                 backup(root)
                 store.advance(operation, "isolated", "backed_up")
+                record_phase("backed_up", previous, args.version, root, operation)
                 admin_touched = True
                 quiesce_admin_routes(admin)
                 store.advance(operation, "backed_up", "migrating")
+                record_phase("migrating", previous, args.version, root, operation)
                 # The new application itself can migrate data during startup,
                 # even if school-model.py has not yet run.
                 migration_started = True
@@ -439,11 +462,13 @@ def update(args):
                 ready(readiness)
                 write_file(ETC / "VERSION", (args.version + "\n").encode(), mode=0o644)
                 store.advance(operation, "migrating", "verified")
+                record_phase("verified", previous, args.version, root, operation)
             except BaseException:
                 # Only pre-commit failures enter here; close the public route
                 # before touching data even if the first isolation failed.
                 phase = store.read()["phase"]
                 store.advance(operation, phase, "rolling_back")
+                record_phase("rolling_back", previous, args.version, root, operation)
                 try:
                     set_gateway(admin, admin["blocked_old"], 503)
                     run("systemctl", "stop", SERVICE)
@@ -472,6 +497,7 @@ def update(args):
             # Commit outside the rollback handler. An ambiguous persistence or
             # reopening failure leaves the marker, not an unsafe auto-rollback.
             store.advance(operation, "verified", "committed")
+            record_phase("committed", previous, args.version, root, operation)
             record("updated", previous, args.version, root, operation)
             finish_gateway(admin, store, operation, args.version, committed=True)
         except BaseException:

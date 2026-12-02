@@ -90,8 +90,13 @@ class UpdateTests(unittest.TestCase):
             (root / "current").symlink_to(current)
             for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", history)):
                 stack.enter_context(patch.object(updater, name, value))
-            for name in ("record", "quiesce_admin_routes"):
-                stack.enter_context(patch.object(updater, name))
+            records = stack.enter_context(patch.object(updater, "record"))
+            stack.enter_context(patch.object(updater, "quiesce_admin_routes"))
+            if failure == "progress_log":
+                def fail_progress(event, *args):
+                    if event == "migrating":
+                        raise OSError("synthetic progress append failure")
+                records.side_effect = fail_progress
             auth = stack.enter_context(patch.object(updater, "session_from_login", return_value="synthetic.token"))
             if failure == "auth":
                 auth.side_effect = ValueError("stale login")
@@ -169,7 +174,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((root / "current").resolve(), current)
                 self.assertFalse(candidate.parent.exists())
                 self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
-            elif failure:
+            elif failure and failure != "progress_log":
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
@@ -178,6 +183,8 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     restore.assert_called_once()
+                    self.assertEqual([c.args[0] for c in records.call_args_list],
+                                     ["started", "isolated", "backed_up", "migrating", "rolling_back", "rolled_back"])
                 elif failure == "restore":
                     self.assertEqual(marker["phase"], "rollback_failed")
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
@@ -198,12 +205,19 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(copied.read_text(), sentinel.read_text())
                 copied.write_text("candidate change")
                 self.assertEqual(sentinel.read_text(), "installed dependency")
+                self.assertEqual([c.args[0] for c in records.call_args_list],
+                                 ["started", "isolated", "backed_up", "migrating", "verified", "committed", "updated"])
+                self.assertEqual(len({c.args[4] for c in records.call_args_list}), 1)
+                restore.assert_not_called()
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
                 self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
 
     def test_same_contract_reuses_dependencies_without_package_manager(self):
         self.exercise_reuse()
+
+    def test_progress_append_failure_does_not_rollback(self):
+        self.exercise_reuse(failure="progress_log")
 
     def test_stale_login_refused_before_service_stop(self):
         self.exercise_reuse(failure="auth")
