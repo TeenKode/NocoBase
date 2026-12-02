@@ -158,8 +158,8 @@ def install_dropin(unit="otkrytie.service", *, systemd_dir=SYSTEMD,
     return path
 
 
-def verify_effective_condition(output):
+def verify_effective_condition(output, launcher=LAUNCHER_PATH):
     """Check systemd's effective ExecCondition representation."""
-    if not isinstance(output, str) or output.count(LAUNCHER_PATH) != 1:
+    if not isinstance(output, str) or output.count(launcher) != 1:
         raise ValueError("Effective systemd unit does not contain exactly one start guard")
     return True
