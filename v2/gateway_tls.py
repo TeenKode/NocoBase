@@ -42,8 +42,11 @@ def read_input(path, limit):
         return data
 
 
-def read_gateway(directory):
-    rendered = read_input(directory / "gateway.conf", 16384).decode("ascii")
+def read_gateway(directory, *, rendered=None):
+    if rendered is None:
+        rendered = read_input(directory / "gateway.conf", 16384).decode("ascii")
+    if not isinstance(rendered, str) or len(rendered) > 16384:
+        raise ValueError("Unsupported gateway configuration size")
     try:
         bind, port, host = re.search(
             r"^        listen (\S+):(\d+) ssl;\n        server_name (\S+);$", rendered, re.M
@@ -121,7 +124,7 @@ def stage_certificate(stage, certificate, private_key, ca, host, port):
     return leaf_der(chain[0]), context
 
 
-def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", header=None):
+def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", header=None, expected_status=200):
     if context is None:
         # The previous certificate may have expired. Pin its exact bytes for rollback.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -139,12 +142,12 @@ def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", 
                         response = http.client.HTTPResponse(tls)
                         with response:
                             response.begin()
-                            if response.status == 200 and (header is None or response.getheader(header[0]) == header[1]):
+                            if response.status == expected_status and (header is None or response.getheader(header[0]) == header[1]):
                                 return
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(0.2)
-    raise ValueError("Gateway did not serve the expected certificate and HTTP 200 over HTTPS")
+    raise ValueError(f"Gateway did not serve the expected certificate and HTTP {expected_status} over HTTPS")
 
 
 def replace_tls(directory, certificate, key, ca, host, reload_gateway):
@@ -154,6 +157,11 @@ def replace_tls(directory, certificate, key, ca, host, reload_gateway):
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError("Protected gateway configuration directory required")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Do not rotate the certificate while an update (including a
+        # committed but not released operation) awaits explicit recovery.
+        marker = directory / "update-operation.json"
+        if marker.exists() or marker.is_symlink():
+            raise ValueError("Unfinished update operation; certificate replacement refused")
         old_config, old_host, settings, old_certificate = read_gateway(directory)
         port = settings[0]
         host = host.lower() if host else old_host

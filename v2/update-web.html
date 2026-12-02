@@ -32,6 +32,12 @@
       <article><h3>Дисковое пространство</h3><dl id="disk"></dl><p>Разделы приложения и данных могут находиться на одном диске.</p></article>
     </div>
     <article class="release"><div class="toolbar"><h3>Доступный выпуск Preview</h3><button id="check-release">Проверить релизы</button></div><p id="release-state">Проверка не выполнялась.</p><p id="release-version" class="metric"></p><p id="release-checked"></p><pre id="release-notes"></pre><p>Данные GitHub справочные. Подпись и совместимость не проверены. Установка из панели отключена.</p></article>
+    <article class="release">
+      <div class="toolbar"><h3>Состояние операций</h3><label><span>Автообновление каждые 15 секунд</span><input id="auto-refresh" type="checkbox" checked></label></div>
+      <dl id="operation-state"></dl><dl id="verification-state"></dl>
+      <p id="poll-state" role="status"></p>
+      <p>Последний результат проверки — справочный, не разрешение на установку. При недоступной авторизации диагностика закрывается.</p>
+    </article>
     <article><h3>История обновлений</h3><p id="history-message"></p><div class="table-wrap"><table><thead><tr><th>Время</th><th>Событие</th><th>Версии</th></tr></thead><tbody id="history"></tbody></table></div><p>До 30 последних записей. Пути резервных копий и сырой журнал не отображаются.</p></article>
   </section>
 </main>

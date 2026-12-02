@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import update_operation
 from contextlib import ExitStack
 import shutil
 from pathlib import Path
@@ -58,7 +60,7 @@ class UpdateTests(unittest.TestCase):
                     run.assert_not_called()
 
 
-    def exercise_reuse(self, changed=None):
+    def exercise_reuse(self, changed=None, failure=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             sandbox = Path(tmp)
             # Model the production layout: the backup destination must be
@@ -78,6 +80,8 @@ class UpdateTests(unittest.TestCase):
             sentinel = current / "node_modules/example/index.js"
             sentinel.write_text("installed dependency")
             (etc / "VERSION").write_text("0.1.0\n")
+            (etc / "gateway.conf").write_bytes(b"old normal")
+            stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
             for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
                 (boot / relative).write_text("pinned " + relative)
                 (bundle / "v2" / relative).write_text(
@@ -86,8 +90,49 @@ class UpdateTests(unittest.TestCase):
             (root / "current").symlink_to(current)
             for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", history)):
                 stack.enter_context(patch.object(updater, name, value))
-            for name in ("read_login", "backup", "ready", "record"):
+            for name in ("record", "quiesce_admin_routes"):
                 stack.enter_context(patch.object(updater, name))
+            auth = stack.enter_context(patch.object(updater, "session_from_login", return_value="synthetic.token"))
+            if failure == "auth":
+                auth.side_effect = ValueError("stale login")
+            plan = {"old": b"old normal", "candidate": b"new normal",
+                    "blocked_old": b"old blocked", "blocked_new": b"new blocked",
+                    "host": "127.0.0.1", "port": 443, "certificate": b"synthetic"}
+            stack.enter_context(patch.object(updater, "prepare_admin_routes", return_value=plan))
+            def backup_check(directory):
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
+                self.assertEqual(update_operation.OperationStore(etc).read()["phase"], "isolated")
+            stack.enter_context(patch.object(updater, "backup", side_effect=backup_check))
+            def activate(plan, *, maintenance=False):
+                self.assertTrue(maintenance)
+                (etc / "gateway.conf").write_bytes(plan["blocked_new"])
+            def restore_routes(plan, *, maintenance=False):
+                self.assertTrue(maintenance)
+                (etc / "gateway.conf").write_bytes(plan["blocked_old"])
+            stack.enter_context(patch.object(updater, "activate_admin_routes", side_effect=activate))
+            stack.enter_context(patch.object(updater, "restore_admin_routes", side_effect=restore_routes))
+            def restore_data(directory):
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
+                if failure == "restore":
+                    raise OSError("restore failed")
+            restore = stack.enter_context(patch.object(updater, "restore", side_effect=restore_data))
+            readiness_calls = 0
+            def ready_check(readiness):
+                nonlocal readiness_calls
+                readiness_calls += 1
+                self.assertIn((etc / "gateway.conf").read_bytes(), (b"old blocked", b"new blocked"))
+                if readiness_calls == 1 and failure in ("migration", "restore"):
+                    raise ValueError("startup failed")
+            stack.enter_context(patch.object(updater, "ready", side_effect=ready_check))
+            def probe(*args, expected_status=200, **kwargs):
+                marker = update_operation.OperationStore(etc).read()
+                if expected_status == 200:
+                    self.assertIn(marker["phase"], ("committed", "rolled_back"))
+                    if failure == "open":
+                        raise ValueError("gateway reopening failed")
+                else:
+                    self.assertIn((etc / "gateway.conf").read_bytes(), (b"old blocked", b"new blocked"))
+            stack.enter_context(patch.object(updater, "wait_for_gateway", side_effect=probe))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "staged_bundle", return_value=bundle))
             original = tempfile.TemporaryDirectory
@@ -116,8 +161,37 @@ class UpdateTests(unittest.TestCase):
                                                 capture_output=True, text=True)
                 else:
                     run.assert_not_called()
+            elif failure == "auth":
+                with self.assertRaisesRegex(ValueError, "stale login"):
+                    updater.update(args)
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                self.assertEqual((root / "current").resolve(), current)
+                self.assertFalse(candidate.parent.exists())
+                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+            elif failure:
+                with self.assertRaises((ValueError, OSError)):
+                    updater.update(args)
+                marker = update_operation.OperationStore(etc).read()
+                if failure == "migration":
+                    self.assertIsNone(marker)
+                    self.assertEqual((root / "current").resolve(), current)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    restore.assert_called_once()
+                elif failure == "restore":
+                    self.assertEqual(marker["phase"], "rollback_failed")
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
+                    self.assertTrue(candidate.parent.exists())
+                else:
+                    self.assertEqual(marker["phase"], "committed")
+                    self.assertEqual((root / "current").resolve(), candidate)
+                    self.assertEqual((etc / "VERSION").read_text(), "0.1.1\n")
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"new blocked")
+                    restore.assert_not_called()
             else:
                 updater.update(args)
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"new normal")
                 self.assertEqual((root / "current").resolve(), candidate)
                 self.assertEqual((etc / "VERSION").read_text(), "0.1.1\n")
                 copied = candidate / "node_modules/example/index.js"
@@ -125,10 +199,75 @@ class UpdateTests(unittest.TestCase):
                 copied.write_text("candidate change")
                 self.assertEqual(sentinel.read_text(), "installed dependency")
                 commands = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(commands, ["/opt/otkrytie-node/bin/node", "cp", "systemctl", "systemctl"])
+                self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
+                self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
 
     def test_same_contract_reuses_dependencies_without_package_manager(self):
         self.exercise_reuse()
+
+    def test_stale_login_refused_before_service_stop(self):
+        self.exercise_reuse(failure="auth")
+
+    def test_startup_failure_restores_data_before_reopening(self):
+        self.exercise_reuse(failure="migration")
+
+    def test_rollback_failure_keeps_closed_gateway_and_marker(self):
+        self.exercise_reuse(failure="restore")
+
+    def test_post_commit_reopening_failure_never_restores_old_data(self):
+        self.exercise_reuse(failure="open")
+
+    def test_terminal_recovery_never_restores_data(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            from gateway import config
+            from maintenance_gateway import render
+            base = Path(tmp)
+            etc, root, backup = (base / name for name in ("etc", "app", "backup"))
+            for p in (etc, root, backup):
+                p.mkdir()
+            active = root / "releases/0.1.1/app"
+            active.mkdir(parents=True)
+            (root / "current").symlink_to(active)
+            (etc / "VERSION").write_text("0.1.1\n")
+            (etc / "tls.crt").write_bytes(b"certificate")
+            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", True, True)
+            normal = config("127.0.0.1", *settings).encode("ascii")
+            blocked = render("127.0.0.1", settings, etc, normal.decode()).encode("ascii")
+            (etc / "gateway.conf").write_bytes(blocked)
+            (backup / "gateway-candidate.conf").write_bytes(normal)
+            for name, value in (("ETC", etc), ("ROOT", root), ("DATA", base / "data"), ("HISTORY", base / "history")):
+                stack.enter_context(patch.object(updater, name, value))
+            stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
+            stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
+            run = stack.enter_context(patch.object(updater, "run"))
+            stack.enter_context(patch.object(updater, "ready"))
+            stack.enter_context(patch.object(updater, "wait_for_gateway"))
+            restore = stack.enter_context(patch.object(updater, "restore"))
+            store = update_operation.OperationStore(etc)
+            ident = store.begin("0.1.0", "0.1.1", b"old", normal)
+            (backup / "operation-id").write_text(ident + "\n")
+            with self.assertRaisesRegex(ValueError, "Nonterminal"):
+                updater.recover_terminal(ident, backup)
+            run.assert_not_called()
+            phases = ["prepared", "isolated", "backed_up", "migrating", "verified", "committed"]
+            for before, after in zip(phases, phases[1:]):
+                store.advance(ident, before, after)
+            (backup / "gateway-candidate.conf").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                updater.recover_terminal(ident, backup)
+            (backup / "gateway-candidate.conf").write_bytes(normal)
+            (etc / "VERSION").write_text("0.1.0\n")
+            with self.assertRaisesRegex(ValueError, "Installed"):
+                updater.recover_terminal(ident, backup)
+            run.assert_not_called()
+            (etc / "VERSION").write_text("0.1.1\n")
+            updater.recover_terminal(ident, backup)
+            self.assertIsNone(store.read())
+            self.assertEqual((etc / "gateway.conf").read_bytes(), normal)
+            self.assertEqual((root / "current").resolve(), active)
+            restore.assert_not_called()
+            self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
 
     def test_backup_under_installation_root_fails_before_service_stop(self):
         self.exercise_reuse("backup")

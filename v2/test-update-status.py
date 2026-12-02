@@ -110,6 +110,36 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(status.clean_history(malicious + encode([row()])),
                          status.clean_history(encode([row()])))
 
+    def test_operation_projection_excludes_internal_fields(self):
+        data = {"schema": 1, "operation": "a"*32, "previous": "0.1.0", "target": "0.1.2",
+                "phase": "migrating", "old_config_sha256": "b"*64, "new_config_sha256": "c"*64}
+        with patch.object(status, "read_protected", return_value=json.dumps(data).encode()) as read:
+            result = status.operation_status()
+        self.assertEqual(result, {"availability": "available", "record":
+                                 {"previous": "0.1.0", "target": "0.1.2", "phase": "migrating"}})
+        read.assert_called_once_with(status.ETC / "update-operation.json", 4096, private=True)
+
+    def test_verification_projection_and_invalid_records(self):
+        data = {"schema": 1, "job": "a"*32, "target": "0.1.2", "state": "running",
+                "started_at": "2026-12-02T12:00:00+00:00", "finished_at": None}
+        with patch.object(status, "read_protected", return_value=json.dumps(data).encode()):
+            result = status.verification_status()
+        self.assertEqual(result["availability"], "available")
+        self.assertNotIn("job", result["record"])
+        for invalid in (dict(data, secret="private"), dict(data, state="verified_compatible"),
+                        dict(data, target="0.0.9"), dict(data, started_at="invalid")):
+            with patch.object(status, "read_protected", return_value=json.dumps(invalid).encode()):
+                self.assertEqual(status.verification_status(), {"availability": "unavailable", "record": None})
+        for raw in (b'{"schema":1,"schema":1}', b"["*2000+b"]"*2000):
+            with patch.object(status, "read_protected", return_value=raw):
+                self.assertEqual(status.verification_status()["availability"], "unavailable")
+
+    def test_missing_and_unreadable_state_distinguished(self):
+        for error, expected in ((FileNotFoundError(), "absent"), (PermissionError("private"), "unavailable")):
+            with patch.object(status, "read_protected", side_effect=error):
+                self.assertEqual(status.operation_status()["availability"], expected)
+                self.assertEqual(status.verification_status()["availability"], expected)
+
     def test_history_unavailable(self):
         with patch.object(status, "read_protected", side_effect=PermissionError("private path")):
             self.assertEqual(status.history_status(), {"state": "unavailable", "entries": []})
