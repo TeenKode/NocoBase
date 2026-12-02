@@ -1,5 +1,7 @@
 """Regression tests for the stable bootstrap's embedded release selector."""
 import copy
+import runpy
+import re
 from pathlib import Path
 import unittest
 
@@ -44,6 +46,20 @@ class SelectorTests(unittest.TestCase):
                       [release("0.1.0"), release("0.1.0")]):
             with self.assertRaises(ValueError):
                 select_release(items)
+
+    def test_download_bound_matches_verifier(self):
+        verifier = runpy.run_path(str(Path(__file__).with_name('install-signed-preview.py')))
+        limit = int(re.search(r'^archive_max_bytes=(\d+)
+        self.assertIn("verifier_version=0.1.0", script)
+        self.assertIn("verifier_sha256=5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73", script)
+        self.assertIn('bash "$stage/launcher.sh" "$mode" "$stage/artifact.zip" "$version" "$fingerprint"', script)
+
+
+if __name__ == "__main__":
+    unittest.main()
+, script, re.MULTILINE).group(1))
+        self.assertEqual(limit, verifier['MAX_ARCHIVE'] + 1024**2)
+        self.assertIn('artifact.zip "$archive_max_bytes"', script)
 
     def test_verifier_is_independently_pinned(self):
         self.assertIn("verifier_version=0.1.0", script)

@@ -14,6 +14,8 @@ base=https://github.com/TeenKode/NocoBase/releases/download
 # Trusted verifier anchor. Future compatible ZIPs are verified with this launcher.
 verifier_version=0.1.0
 verifier_sha256=5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73
+# Match the independently pinned verifier's MAX_ARCHIVE + ZIP overhead.
+archive_max_bytes=1074790400
 if [[ "$mode" == --install ]]; then
   [[ $EUID == 0 ]] || { echo 'Run as root on a clean Debian 13 LXC'; exit 1; }
   source /etc/os-release
@@ -113,7 +115,7 @@ read -r version archive_sha256 <<< "$selection"
 [[ "$version" =~ ^0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ && "$archive_sha256" =~ ^[0-9a-f]{64}$ ]]
 echo "Installing or verifying published signed release $version..."
 download "$base/v$verifier_version/otkrytie-$verifier_version-install.sh" launcher.sh 1048576
-download "$base/v$version/otkrytie-$version-signed.zip" artifact.zip 104857600
+download "$base/v$version/otkrytie-$version-signed.zip" artifact.zip "$archive_max_bytes"
 (
   cd "$stage"
   printf '%s  %s\n' "$verifier_sha256" launcher.sh "$archive_sha256" artifact.zip | sha256sum --strict -c -
