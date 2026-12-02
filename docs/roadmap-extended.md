@@ -146,3 +146,6 @@ UPD-04 follow-up: CI №101 SUCCESS, #30 merged; candidate adds explicit `--comp
 
 
 UPD-04 follow-up: native interruption rehearsal prepared using the real PostgreSQL catalog/renames, real directory identities and restore state machine. Eight injected exceptions around durable journal boundaries, comparison of recovered and retained failed synthetic data, original NocoBase fixture unchanged. Requires clean hosted runner and CI confirmation; this does not emulate power loss, actual reboot or full production CLI startup. No containers, no publication.
+
+
+UPD-04 follow-up: CI №105 SUCCESS, PR #32 merged, all eight injected interruption scenarios verified in native PostgreSQL. Bounded guard compatibility prepared: exact or pinned entire legacy snapshot only, with unchanged admission/marker/durability/launcher and no writes to existing guard. Unknown snapshot/protocol migration remains separate; no full reboot/power-loss claim. New CI pending, web apply disabled.
