@@ -98,6 +98,11 @@ def unpack(archive, target, version):
                 if parent in members and not members[parent].isdir():
                     raise ValueError("Archive member has non-directory ancestor")
         tar.extractall(target, members=members.values(), filter="data")
+    # data_filter intentionally ignores directory modes. Restore traversability
+    # for the isolated non-root runtime; the outer staging directory stays 0700.
+    for path, item in members.items():
+        if item.isdir():
+            (target / path).chmod(0o755)
     if (target / "VERSION").read_text().strip() != version:
         raise ValueError("Extracted version mismatch")
     required = ["v2/install-native-preview.sh", "v2/validate-runtime.py", ".node-version", "SHA256SUMS"]
@@ -108,7 +113,7 @@ def unpack(archive, target, version):
     # Validate the complete internal checksums before executing any bundle code.
     expected = {}
     for line in (target / "SHA256SUMS").read_text().splitlines():
-        m = re.fullmatch(r"([0-9a-f]{64})  \./([A-Za-z0-9_./@+~!$%&=,;() -]+)", line)
+        m = re.fullmatch(r"([0-9a-f]{64})  \./([^\r\n\\]+)", line)
         if not m:
             raise ValueError("Invalid inner checksum entry")
         path = PurePosixPath(m[2])

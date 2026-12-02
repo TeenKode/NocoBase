@@ -54,6 +54,33 @@ class SignedTests(unittest.TestCase):
                     mod.unpack(root / "bad.tar.gz", out, "0.0.3")
                 self.assertFalse(list(out.iterdir()))
 
+    def test_extracted_runtime_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {"VERSION": b"0.0.3\n", ".node-version": b"24.22.3\n",
+                     "v2/install-native-preview.sh": b"test\n", "v2/validate-runtime.py": b"test\n",
+                     "runtime/bin/node": b"test executable\n"}
+            sums = "".join(hashlib.sha256(data).hexdigest() + "  ./" + name + "\n"
+                           for name, data in files.items())
+            files["SHA256SUMS"] = sums.encode()
+            archive = root / "test.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                for directory in ("v2", "runtime", "runtime/bin"):
+                    item = tarfile.TarInfo(directory)
+                    item.type = tarfile.DIRTYPE
+                    item.mode = 0o755
+                    tar.addfile(item)
+                for name, data in files.items():
+                    item = tarfile.TarInfo(name)
+                    item.mode = 0o755 if name == "runtime/bin/node" else 0o644
+                    item.size = len(data)
+                    tar.addfile(item, io.BytesIO(data))
+            out = root / "out"
+            out.mkdir(mode=0o700)
+            mod.unpack(archive, out, "0.0.3")
+            self.assertEqual((out / "runtime/bin").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+
     def test_snapshot_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
