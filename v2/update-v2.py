@@ -227,6 +227,172 @@ def backup(directory):
     sync_directory(directory)
 
 
+RESTORE_STATE = "restore-state.json"
+RESTORE_PHASES = ("prepared", "database_created", "database_restored",
+                  "storage_staged", "database_switch_pending", "database_switched",
+                  "storage_move_pending", "storage_moved", "storage_install_pending",
+                  "storage_installed", "complete")
+
+
+def restore_state(directory, marker):
+    """Protected evidence, not authorization to replay a database switch."""
+    identity = backup_identity(directory, marker)
+    path = directory / RESTORE_STATE
+    try:
+        raw = read_recovery_file(path, 4096)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError("Invalid restore state")
+        return None
+    info = path.lstat()
+    if info.st_uid != BACKUP_OWNER or info.st_mode & 0o077:
+        raise ValueError("Unprotected restore state")
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    if (not isinstance(data, dict) or set(data) != {"schema", "phase", *identity}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or any(data[key] != value for key, value in identity.items())
+            or not isinstance(data["phase"], str) or data["phase"] not in RESTORE_PHASES):
+        raise ValueError("Invalid restore state")
+    return data
+
+
+def advance_restore(directory, marker, expected, phase):
+    identity = backup_identity(directory, marker)
+    current = restore_state(directory, marker)
+    if expected is None:
+        if current is not None or phase != RESTORE_PHASES[0]:
+            raise ValueError("Existing restore requires manual review")
+    elif (current is None or current["phase"] != expected
+          or expected not in RESTORE_PHASES[:-1]
+          or RESTORE_PHASES[RESTORE_PHASES.index(expected) + 1] != phase):
+        raise ValueError("Unexpected restore transition")
+    durable_replace(directory / RESTORE_STATE,
+                    (json.dumps({"schema": 1, **identity, "phase": phase},
+                                sort_keys=True) + "\n").encode("ascii"))
+
+
+RESTORE_IDENTITY = "restore-identity.json"
+RESTORE_DATABASES = ("otkrytie", "otkrytie_restore", "otkrytie_failed")
+
+
+def observe_restore_resources(operation):
+    """Read-only catalog and directory observation; never infer by name alone."""
+    if not re.fullmatch(r"[a-f0-9]{32}", operation):
+        raise ValueError("Invalid restore operation")
+    result = postgres("psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1",
+                      "-d", "postgres", "-c",
+                      "SELECT datname, oid FROM pg_database WHERE datname IN "
+                      "('otkrytie','otkrytie_restore','otkrytie_failed') ORDER BY datname",
+                      capture_output=True, text=True)
+    databases = dict.fromkeys(RESTORE_DATABASES)
+    for row in result.stdout.splitlines():
+        name, separator, value = row.partition("|")
+        if (not separator or name not in databases or databases[name] is not None
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", value)
+                or int(value) > 4294967295):
+            raise ValueError("Unexpected database catalog response")
+        databases[name] = int(value)
+    if len(set(v for v in databases.values() if v is not None)) != sum(v is not None for v in databases.values()):
+        raise ValueError("Duplicate database identity")
+    stage = DATA.parent / (".otkrytie-restore-" + operation)
+    if stage.exists() or stage.is_symlink():
+        protected(stage)
+        if not stage.is_dir() or stage.stat().st_mode & 0o077:
+            raise ValueError("Unprotected restore staging")
+    storage = {}
+    for name, path in (("live", DATA / "storage"), ("failed", DATA / "storage.failed"),
+                       ("staged", stage / "storage")):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            storage[name] = None
+            continue
+        if not stat.S_ISDIR(info.st_mode) or path.is_mount():
+            raise ValueError("Unexpected restore storage resource")
+        storage[name] = [info.st_dev, info.st_ino]
+    return {"databases": databases, "storage": storage}
+
+
+def valid_resource_id(value, *, database=False):
+    if database:
+        return type(value) is int and 0 < value <= 4294967295
+    return (isinstance(value, list) and len(value) == 2
+            and all(type(v) is int and v >= 0 for v in value) and value[1] > 0)
+
+
+def capture_restore_identity(directory, marker):
+    identity = backup_identity(directory, marker)
+    path = directory / RESTORE_IDENTITY
+    if path.exists() or path.is_symlink():
+        raise ValueError("Restore identity already exists")
+    observed = observe_restore_resources(marker["operation"])
+    db, storage = observed["databases"], observed["storage"]
+    if (not valid_resource_id(db["otkrytie"], database=True)
+            or not valid_resource_id(db["otkrytie_restore"], database=True)
+            or db["otkrytie"] == db["otkrytie_restore"] or db["otkrytie_failed"] is not None
+            or not valid_resource_id(storage["live"]) or not valid_resource_id(storage["staged"])
+            or storage["live"] == storage["staged"] or storage["failed"] is not None
+            or storage["live"][0] != storage["staged"][0]):
+        raise ValueError("Unexpected resource identities before restore switch")
+    data = {"schema": 1, **identity, "old_database": db["otkrytie"],
+            "restored_database": db["otkrytie_restore"],
+            "old_storage": storage["live"], "restored_storage": storage["staged"]}
+    durable_replace(path, (json.dumps(data, sort_keys=True) + "\n").encode("ascii"))
+
+
+def read_restore_identity(directory, marker):
+    identity = backup_identity(directory, marker)
+    path = directory / RESTORE_IDENTITY
+    raw = read_recovery_file(path, 4096)
+    info = path.lstat()
+    if info.st_uid != BACKUP_OWNER or info.st_mode & 0o077:
+        raise ValueError("Unprotected restore identity")
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    fields = {"schema", "old_database", "restored_database", "old_storage", "restored_storage", *identity}
+    if (not isinstance(data, dict) or set(data) != fields
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or any(data[key] != value for key, value in identity.items())
+            or not all(valid_resource_id(data[k], database=True) for k in ("old_database", "restored_database"))
+            or not all(valid_resource_id(data[k]) for k in ("old_storage", "restored_storage"))
+            or data["old_database"] == data["restored_database"]
+            or data["old_storage"] == data["restored_storage"]
+            or data["old_storage"][0] != data["restored_storage"][0]):
+        raise ValueError("Invalid restore resource identity")
+    return data
+
+
+def classify_restore_resources(identity, observed):
+    old, restored = identity["old_database"], identity["restored_database"]
+    db, storage = observed["databases"], observed["storage"]
+    database = "unknown"
+    if db == dict(zip(RESTORE_DATABASES, (old, restored, None))):
+        database = "before_switch"
+    elif db == dict(zip(RESTORE_DATABASES, (restored, None, old))):
+        database = "after_switch"
+    old, restored = identity["old_storage"], identity["restored_storage"]
+    files = "unknown"
+    if storage == {"live": old, "failed": None, "staged": restored}:
+        files = "before_move"
+    elif storage == {"live": None, "failed": old, "staged": restored}:
+        files = "between_moves"
+    elif storage == {"live": restored, "failed": old, "staged": None}:
+        files = "after_install"
+    return {"availability": "available", "database": database, "storage": files,
+            "automatic_replay_allowed": False}
+
+
+def inspect_restore_resources(directory, marker):
+    try:
+        identity = read_restore_identity(directory, marker)
+        return classify_restore_resources(identity, observe_restore_resources(marker["operation"]))
+    except FileNotFoundError:
+        availability = "unavailable"
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        availability = "invalid"
+    return {"availability": availability, "database": "unknown", "storage": "unknown",
+            "automatic_replay_allowed": False}
+
+
 def restore(directory):
     # Verify the exact backup before any database or storage mutation.
     marker = OperationStore(protected(ETC)).read()
@@ -234,27 +400,62 @@ def restore(directory):
         raise ValueError("Backup restoration requires an active rollback marker")
     verify_backup(directory, marker)
     validate_storage_archive(directory / "storage.tar")
-    # Keep the failed database and storage available for diagnosis.
+    if restore_state(directory, marker) is not None:
+        raise ValueError("Existing restore requires manual review")
+    # Use an operation-specific root-owned staging directory outside the
+    # application-writable storage parent; require same filesystem for rename.
+    parent = protected(DATA.parent)
+    staging = parent / (".otkrytie-restore-" + marker["operation"])
+    failed = DATA / "storage.failed"
+    live = DATA / "storage"
+    if (staging.exists() or staging.is_symlink() or failed.exists() or failed.is_symlink()
+            or live.is_symlink() or not live.is_dir()
+            or parent.stat().st_dev != DATA.stat().st_dev
+            or live.stat().st_dev != DATA.stat().st_dev or live.is_mount()):
+        raise ValueError("Storage layout requires manual review before restore")
+    advance_restore(directory, marker, None, "prepared")
+    staging.mkdir(mode=0o700)
+    sync_directory(parent)
     db = "otkrytie_restore"
     postgres("createdb", "--owner=otkrytie", "--template=template0", "--encoding=UTF8", db)
+    advance_restore(directory, marker, "prepared", "database_created")
     with (directory / "database.dump").open("rb") as archive:
         postgres("pg_restore", "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges",
                  "--role=otkrytie", "--dbname=" + db, stdin=archive)
-    staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=DATA))
-    try:
-        run("tar", "-C", str(staging), "-xf", str(directory / "storage.tar"))
-        postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
-                 "-c", "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
-                       "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
-        failed = DATA / "storage.failed"
-        (DATA / "storage").rename(failed)
-        try:
-            (staging / "storage").rename(DATA / "storage")
-        except OSError:
-            failed.rename(DATA / "storage")
-            raise
-    finally:
-        shutil.rmtree(staging)
+    advance_restore(directory, marker, "database_created", "database_restored")
+    run("tar", "-C", str(staging), "-xf", str(directory / "storage.tar"))
+    # Flush the extracted tree before changing either live resource.
+    for root, dirs, files in os.walk(staging, topdown=False, followlinks=False):
+        for name in files:
+            fd = os.open(Path(root) / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("Unexpected extracted storage component")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        sync_directory(Path(root))
+    advance_restore(directory, marker, "database_restored", "storage_staged")
+    capture_restore_identity(directory, marker)
+    advance_restore(directory, marker, "storage_staged", "database_switch_pending")
+    postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+             "-c", "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
+                   "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
+    advance_restore(directory, marker, "database_switch_pending", "database_switched")
+    advance_restore(directory, marker, "database_switched", "storage_move_pending")
+    live.rename(failed)
+    sync_directory(DATA)
+    advance_restore(directory, marker, "storage_move_pending", "storage_moved")
+    advance_restore(directory, marker, "storage_moved", "storage_install_pending")
+    (staging / "storage").rename(live)
+    sync_directory(DATA)
+    sync_directory(staging)
+    advance_restore(directory, marker, "storage_install_pending", "storage_installed")
+    staging.rmdir()
+    sync_directory(parent)
+    advance_restore(directory, marker, "storage_installed", "complete")
+    # On any exception retain stage and failed resources. Never attempt an
+    # implicit compensating rename after the database has switched.
 
 
 def record(event, previous, target, directory, operation=None):
@@ -585,7 +786,7 @@ def update(args):
     backup_root = protected(args.backup_dir)
     if not backup_root.is_dir() or any(base == backup_root or base in backup_root.parents for base in (ROOT, ETC, DATA, HISTORY)):
         raise ValueError("Выберите отдельный каталог резервных копий")
-    if (DATA / "storage.failed").exists():
+    if (DATA / "storage.failed").exists() or (DATA / "storage.failed").is_symlink():
         raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
     readiness = load_local("api-readiness")
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
@@ -770,6 +971,14 @@ def inspect_recovery(operation, backup):
         integrity = "invalid" if manifest.exists() or manifest.is_symlink() else "absent"
     except (OSError, ValueError, TypeError, RecursionError):
         integrity = "invalid"
+    try:
+        progress = restore_state(backup, marker)
+        restore_progress = {"availability": "available", "phase": progress["phase"]} if progress else {"availability": "absent", "phase": None}
+    except (OSError, ValueError, TypeError, RecursionError):
+        restore_progress = {"availability": "invalid", "phase": None}
+    resources = (inspect_restore_resources(backup, marker) if restore_progress["availability"] == "available"
+                 else {"availability": "unavailable", "database": "unknown", "storage": "unknown",
+                       "automatic_replay_allowed": False})
     phase = marker["phase"]
     previous = marker["previous"]
     expected = marker["target"] if phase == "committed" else previous
@@ -787,7 +996,8 @@ def inspect_recovery(operation, backup):
             "installed": installed if installed in (previous, marker["target"]) else None,
             "active": active_version, "gateway_matches": matches,
             "gateway_known": known_gateway, "backup_files": files,
-            "assessment": assessment, "backup_integrity": integrity, "restore_verified": False,
+            "assessment": assessment, "backup_integrity": integrity, "restore_progress": restore_progress, "restore_resources": resources,
+            "restore_verified": False,
             "automatic_replay_allowed": False}
 
 
