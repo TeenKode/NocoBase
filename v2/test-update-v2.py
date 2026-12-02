@@ -60,14 +60,18 @@ class UpdateTests(unittest.TestCase):
 
     def exercise_reuse(self, changed=None):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            root = Path(tmp)
-            etc = root / "etc"
-            data = root / "data"
+            sandbox = Path(tmp)
+            # Model the production layout: the backup destination must be
+            # outside all managed application/configuration/storage roots.
+            root = sandbox / "opt" / "otkrytie"
+            etc = sandbox / "etc" / "otkrytie"
+            data = sandbox / "var" / "lib" / "otkrytie"
+            history = sandbox / "var" / "lib" / "otkrytie-updates"
             current = root / "releases/0.1.0/app"
             boot = current.parent / "bootstrap"
-            bundle = root / "bundle"
+            bundle = sandbox / "bundle"
             candidate = root / "releases/0.1.1/app"
-            backup_dir = root / "backups"
+            backup_dir = (root if changed == "backup" else sandbox) / "backups"
             for path in (etc, data, current / "node_modules/example",
                          boot / "dependencies", bundle / "v2/dependencies", backup_dir):
                 path.mkdir(parents=True)
@@ -80,7 +84,7 @@ class UpdateTests(unittest.TestCase):
                     "changed" if changed == relative else "pinned " + relative)
             (bundle / ".node-version").write_text("24.22.3\n")
             (root / "current").symlink_to(current)
-            for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", root / "history")):
+            for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", history)):
                 stack.enter_context(patch.object(updater, name, value))
             for name in ("read_login", "backup", "ready", "record"):
                 stack.enter_context(patch.object(updater, name))
@@ -101,7 +105,8 @@ class UpdateTests(unittest.TestCase):
             args = SimpleNamespace(version="0.1.1", backup_dir=backup_dir,
                                    initial_login=etc / "initial-login.txt", bundle=None)
             if changed:
-                with self.assertRaisesRegex(ValueError, "миграция"):
+                expected = "отдельный каталог" if changed == "backup" else "миграция"
+                with self.assertRaisesRegex(ValueError, expected):
                     updater.update(args)
                 self.assertFalse(candidate.parent.exists())
                 self.assertEqual((root / "current").resolve(), current)
@@ -124,6 +129,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_same_contract_reuses_dependencies_without_package_manager(self):
         self.exercise_reuse()
+
+    def test_backup_under_installation_root_fails_before_service_stop(self):
+        self.exercise_reuse("backup")
 
     def test_changed_dependency_contract_fails_before_service_stop(self):
         for changed in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS", "node"):
