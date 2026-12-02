@@ -1158,16 +1158,18 @@ def verify_previous_admin_inventory(backup, settings):
 def require_stopped_unit(unit, *, allow_absent=False):
     """Do not interpret a failed or transitional systemctl query as stopped."""
     result = run("systemctl", "show", "--property=LoadState,ActiveState",
-                 unit, capture_output=True, text=True)
+                 unit, capture_output=True, text=True, check=False)
     fields = {}
     for line in result.stdout.splitlines():
         key, sep, value = line.partition("=")
         if not sep or key not in ("LoadState", "ActiveState") or key in fields:
             raise ValueError("Invalid systemd state evidence")
         fields[key] = value
-    if fields == {"LoadState": "not-found", "ActiveState": "inactive"} and allow_absent:
+    if (allow_absent and result.returncode in (0, 1, 4)
+            and fields == {"LoadState": "not-found", "ActiveState": "inactive"}):
         return
-    if fields.get("LoadState") != "loaded" or fields.get("ActiveState") not in ("inactive", "failed"):
+    if (allow_absent or result.returncode != 0 or fields.get("LoadState") != "loaded"
+            or fields.get("ActiveState") not in ("inactive", "failed")):
         raise ValueError("Unit is not confirmed stopped: " + unit)
 
 
@@ -1376,6 +1378,70 @@ def reconcile_restore(operation, backup):
     return result
 
 
+def complete_reconciled_rollback(operation, backup):
+    """Start the old release only after explicit, fully reconciled restore.
+
+    Caller holds both locks. No database or storage mutation is performed.
+    Failed rollback markers can be re-entered only here, after the exact
+    completed restore and stopped services have been revalidated; the
+    stable guard's transition graph and immutable files remain unchanged.
+    """
+    marker, backup, _, _, action = prepare_restore_reconciliation(
+        operation, backup, required_action="verify_rollback_start_readiness")
+    if action != "verify_rollback_start_readiness":
+        raise ValueError("Restore reconciliation is not complete")
+    check_rollback_start_readiness(backup, marker, migration_started=True)
+    store = OperationStore(protected(ETC))
+    if store.read() != marker:
+        raise ValueError("Rollback marker changed during completion preflight")
+    previous, target = marker["previous"], marker["target"]
+    normal = read_recovery_file(backup / "previous-gateway.conf", 16384)
+    if digest(normal) != marker["old_config_sha256"]:
+        raise ValueError("Previous gateway digest differs from operation")
+    _, host, settings, cert = read_gateway(ETC, rendered=normal.decode("ascii"))
+    blocked = render(host, settings, cert.parent, normal.decode("ascii")).encode("ascii")
+    if read_recovery_file(ETC / "gateway.conf", 16384) != blocked:
+        raise ValueError("Previous gateway is not blocked")
+    flags = verify_previous_admin_inventory(backup, settings)
+    plan = {"host": host, "port": settings[0],
+            "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
+            "old": normal, "blocked_old": blocked}
+    require_no_start_permit()
+    # No generic retry transition or force-clear exists. Re-enter only the
+    # exact failed rollback whose restore completion was proved above.
+    if marker["phase"] == "rollback_failed":
+        store.write(dict(marker, phase="rolling_back"))
+        record_phase("rollback_reentered", previous, target, backup, operation)
+    try:
+        write_file(ETC / "VERSION", (previous + "\n").encode("ascii"), mode=0o644)
+        start_with_permit(lambda: issue_rollback_start_permit(backup, migration_started=True))
+        ready(load_local("api-readiness"))
+        for group, enabled in zip(ADMIN_UNITS, flags):
+            if enabled:
+                run("systemctl", "start", group[1])
+        probe_admin_routes(plan, flags)
+        wait_for_gateway(host, settings[0], plan["certificate"], None, expected_status=503)
+        ready(load_local("api-readiness"))
+    except BaseException:
+        # Keep gateway closed. Stop the app and verified admin routes on
+        # failure; even failed cleanup must retain the rollback marker.
+        try:
+            run("systemctl", "stop", SERVICE)
+            for group, enabled in zip(ADMIN_UNITS, flags):
+                if enabled:
+                    stop_admin_group(group)
+        finally:
+            store.advance(operation, "rolling_back", "rollback_failed")
+            record_phase("rollback_failed", previous, target, backup, operation)
+        raise
+    # A failure persisting terminal state is ambiguous. Never re-enter
+    # restoration or roll back data again after this boundary.
+    store.advance(operation, "rolling_back", "rolled_back")
+    record("rolled_back", previous, target, backup, operation)
+    finish_gateway(plan, store, operation, previous, committed=False)
+    print("Reconciled rollback completed; previous release verified and reopened", flush=True)
+
+
 def recover_before_migration(operation, backup):
     """Explicitly restore availability of the OLD app, never restore data.
 
@@ -1503,6 +1569,7 @@ def main():
     recovery.add_argument("--inspect-recovery", metavar="OPERATION_ID", help="Read-only recovery evidence check")
     recovery.add_argument("--recover-before-migration", metavar="OPERATION_ID", help="Explicit recovery of old release before migration only")
     recovery.add_argument("--reconcile-restore", metavar="OPERATION_ID", help="Perform exactly one evidence-checked restore reconciliation step")
+    recovery.add_argument("--complete-rollback", metavar="OPERATION_ID", help="Start the previous release after completed restore reconciliation")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
@@ -1510,7 +1577,7 @@ def main():
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore
+    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore or args.complete_rollback
     if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
         parser.error("Choose a version to update or exactly one recovery command")
     if os.geteuid() != 0:
@@ -1531,6 +1598,8 @@ def main():
             elif args.reconcile_restore:
                 print(json.dumps(reconcile_restore(args.reconcile_restore, args.backup_dir),
                                  ensure_ascii=False, indent=2))
+            elif args.complete_rollback:
+                complete_reconciled_rollback(args.complete_rollback, args.backup_dir)
             elif args.recover_terminal:
                 recover_terminal(args.recover_terminal, args.backup_dir)
             else:
