@@ -121,7 +121,7 @@ def stage_certificate(stage, certificate, private_key, ca, host, port):
     return leaf_der(chain[0]), context
 
 
-def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", header=None):
+def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", header=None, expected_status=200):
     if context is None:
         # The previous certificate may have expired. Pin its exact bytes for rollback.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -139,12 +139,12 @@ def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", 
                         response = http.client.HTTPResponse(tls)
                         with response:
                             response.begin()
-                            if response.status == 200 and (header is None or response.getheader(header[0]) == header[1]):
+                            if response.status == expected_status and (header is None or response.getheader(header[0]) == header[1]):
                                 return
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(0.2)
-    raise ValueError("Gateway did not serve the expected certificate and HTTP 200 over HTTPS")
+    raise ValueError(f"Gateway did not serve the expected certificate and HTTP {expected_status} over HTTPS")
 
 
 def replace_tls(directory, certificate, key, ca, host, reload_gateway):

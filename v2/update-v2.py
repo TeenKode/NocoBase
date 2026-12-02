@@ -17,6 +17,8 @@ import tempfile
 from initial_login import read_login
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
+from maintenance_gateway import durable_replace, render
+from update_operation import OperationStore
 
 ROOT = Path("/opt/otkrytie")
 ETC = Path("/etc/otkrytie")
@@ -27,6 +29,7 @@ STATUS_UNITS = ("otkrytie-update-status.service", "otkrytie-update-status.socket
 ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS)
 HISTORY = Path("/var/lib/otkrytie-updates")
 SERVICE = "otkrytie.service"
+GATEWAY = "otkrytie-gateway.service"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
 BOOTSTRAP_FILES = (
     "PLATFORM_VERSION", "plugin-profile.json", "gateway.py", "gateway_tls.py", "initial_login.py",
@@ -34,6 +37,7 @@ BOOTSTRAP_FILES = (
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
+    "maintenance_gateway.py", "update_operation.py",
 )
 
 
@@ -54,6 +58,14 @@ def run(*args, check=True, **kwargs):
     return subprocess.run(args, timeout=300, env=ENV, check=check, **kwargs)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_file(path, contents, mode=0o600):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
         os.fchmod(temporary.fileno(), mode)
@@ -63,6 +75,7 @@ def write_file(path, contents, mode=0o600):
         staged = Path(temporary.name)
     try:
         os.replace(staged, path)
+        sync_directory(path.parent)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -88,6 +101,10 @@ def backup(directory):
         postgres("pg_restore", "--list", stdin=archive, stdout=subprocess.DEVNULL)
     run("tar", "-C", str(DATA), "-cf", str(directory / "storage.tar"), "storage")
     run("tar", "-tf", str(directory / "storage.tar"), stdout=subprocess.DEVNULL)
+    for name in ("database.dump", "storage.tar"):
+        with (directory / name).open("rb") as stream:
+            os.fsync(stream.fileno())
+    sync_directory(directory)
 
 
 def restore(directory):
@@ -114,15 +131,19 @@ def restore(directory):
         shutil.rmtree(staging)
 
 
-def record(event, previous, target, directory):
+def record(event, previous, target, directory, operation=None):
     HISTORY.mkdir(mode=0o700, exist_ok=True)
     protected(HISTORY)
     data = {"time": datetime.now(timezone.utc).isoformat(), "event": event,
             "previous": previous, "target": target, "backup": str(directory)}
+    if operation is not None:
+        data["operation"] = operation
     with (HISTORY / "history.jsonl").open("a", encoding="utf-8") as output:
         output.write(json.dumps(data, ensure_ascii=False) + "\n")
         output.flush()
         os.fsync(output.fileno())
+    sync_directory(HISTORY)
+    sync_directory(HISTORY.parent)
     print(f"{event}: {previous} → {target}. Резервная копия: {directory}", flush=True)
 
 
@@ -138,6 +159,7 @@ def switch_active(app):
         link = Path(temp) / "current"
         link.symlink_to(app)
         os.replace(link, ROOT / "current")
+        sync_directory(ROOT)
 
 
 def ready(readiness):
@@ -168,7 +190,14 @@ def prepare_admin_routes(bundle, staging):
     desired = config(host, *settings[:5], tls_web=True, updates_web=True,
                      certificate_directory=certificate.parent)
     candidate = staging / "gateway-candidate.conf"
-    candidate.write_text(desired)
+    durable_replace(candidate, desired.encode("ascii"))
+    blocked_old = render(host, settings, certificate.parent, old_config).encode("ascii")
+    blocked_new = render(host, (*settings[:5], True, True), certificate.parent, desired).encode("ascii")
+    for name, contents in (("gateway-blocked-old.conf", blocked_old),
+                           ("gateway-blocked-new.conf", blocked_new)):
+        path = staging / name
+        durable_replace(path, contents)
+        run("nginx", "-t", "-e", "stderr", "-c", str(path))
     run("nginx", "-t", "-e", "stderr", "-c", str(candidate))
     unit_bytes = {}
     new_groups = []
@@ -187,10 +216,11 @@ def prepare_admin_routes(bundle, staging):
             run("systemctl", "is-active", "--quiet", group[1])
         else:
             new_groups.append(group)
-    (staging / "previous-gateway.conf").write_text(old_config)
+    durable_replace(staging / "previous-gateway.conf", old_config.encode("ascii"))
     return {"old_flags": old_flags, "new_groups": tuple(new_groups),
             "unit_bytes": unit_bytes, "old": old_config.encode("ascii"),
             "candidate": desired.encode("ascii"), "host": host,
+            "blocked_old": blocked_old, "blocked_new": blocked_new,
             "port": settings[0], "certificate": old_certificate,
             "created_units": set(), "started_groups": set()}
 
@@ -216,7 +246,7 @@ def probe_admin_routes(plan, flags):
                              path=path, header=(header, "1"))
 
 
-def activate_admin_routes(plan):
+def activate_admin_routes(plan, *, maintenance=False):
     for group in plan["new_groups"]:
         for name in group:
             # Only previously absent, curated units may be created.
@@ -232,12 +262,12 @@ def activate_admin_routes(plan):
             run("systemctl", "enable", "--now", group[1])
         else:
             run("systemctl", "start", group[1])
-    write_file(ETC / "gateway.conf", plan["candidate"])
+    durable_replace(ETC / "gateway.conf", plan["blocked_new"] if maintenance else plan["candidate"])
     reload_service("otkrytie-gateway.service")
     probe_admin_routes(plan, (True, True))
 
 
-def restore_admin_routes(plan):
+def restore_admin_routes(plan, *, maintenance=False):
     # Rollback after current points at the previous release. Stop any
     # candidate processes before reactivating old sockets. Never remove
     # units which existed before the update.
@@ -247,7 +277,7 @@ def restore_admin_routes(plan):
         elif group in plan["started_groups"]:
             run("systemctl", "disable", "--now", group[1])
             run("systemctl", "stop", group[0])
-    write_file(ETC / "gateway.conf", plan["old"])
+    durable_replace(ETC / "gateway.conf", plan["blocked_old"] if maintenance else plan["old"])
     for group in plan["new_groups"]:
         for name in group:
             path = UNITS / name
@@ -261,6 +291,36 @@ def restore_admin_routes(plan):
             run("systemctl", "start", group[1])
     reload_service("otkrytie-gateway.service")
     probe_admin_routes(plan, plan["old_flags"])
+
+
+def set_gateway(plan, contents, status):
+    # Persist the closed config BEFORE stopping workers. On an unexpected
+    # restart the service therefore cannot reopen a migrating application.
+    durable_replace(ETC / "gateway.conf", contents)
+    run("systemctl", "stop", GATEWAY)
+    run("systemctl", "start", GATEWAY)
+    run("systemctl", "is-active", "--quiet", GATEWAY)
+    wait_for_gateway(plan["host"], plan["port"], plan["certificate"], None,
+                     expected_status=status)
+
+
+def finish_gateway(plan, store, operation, version, *, committed):
+    # Terminal state must be durable before exposing user writes. A failure
+    # after this point MUST NOT restore the database from the older backup.
+    normal = plan["candidate"] if committed else plan["old"]
+    blocked = plan["blocked_new"] if committed else plan["blocked_old"]
+    try:
+        set_gateway(plan, normal, 200)
+        installed = protected(ETC / "VERSION").read_text().strip()
+        active = (ROOT / "current").resolve(strict=True)
+        if active != ROOT / "releases" / version / "app":
+            raise ValueError("Active release differs from terminal operation")
+        store.release(operation, installed, version, protected(ETC / "gateway.conf").read_bytes())
+    except BaseException:
+        # Keep the terminal marker for explicit recovery. Best effort to
+        # restore maintenance; never roll back a committed database here.
+        set_gateway(plan, blocked, 503)
+        raise
 
 
 def staged_bundle(stage, version, source):
@@ -282,6 +342,8 @@ def update(args):
     previous = protected(ETC / "VERSION").read_text().strip()
     if version_key(args.version) <= version_key(previous):
         raise ValueError("Целевая версия должна быть новее установленной")
+    store = OperationStore(protected(ETC))
+    store.require_idle()
     current = ROOT / "releases" / previous / "app"
     if (ROOT / "current").resolve(strict=True) != current:
         raise ValueError("Текущий каталог выпуска не совпадает с установленной версией")
@@ -322,50 +384,75 @@ def update(args):
             deps.chmod(0o755)
             shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
             root = Path(tempfile.mkdtemp(prefix=f"before-{previous}-", dir=backup_root))
-            admin = prepare_admin_routes(bundle, root) if (boot / "update_status_web.py").exists() else None
-            record("started", previous, args.version, root)
+            admin = prepare_admin_routes(bundle, root)
+            operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
+            # Link the protected backup directory to the operation before
+            # changing any gateway or application state.
+            durable_replace(root / "operation-id", (operation + "\n").encode("ascii"))
+            sync_directory(backup_root)
+            record("started", previous, args.version, root, operation)
             admin_touched = False
             switched = False
             migration_started = False
             try:
+                set_gateway(admin, admin["blocked_old"], 503)
+                store.advance(operation, "prepared", "isolated")
                 run("systemctl", "stop", SERVICE)
                 backup(root)
-                if admin is not None:
-                    admin_touched = True
-                    quiesce_admin_routes(admin)
+                store.advance(operation, "isolated", "backed_up")
+                admin_touched = True
+                quiesce_admin_routes(admin)
+                store.advance(operation, "backed_up", "migrating")
+                # The new application itself can migrate data during startup,
+                # even if school-model.py has not yet run.
+                migration_started = True
                 switch_active(target / "app")
                 switched = True
                 run("systemctl", "start", SERVICE)
                 ready(readiness)
                 model = boot / "school-model.py"
                 if model.exists():
-                    migration_started = True
-                    # Internal maintenance stays on loopback. The request never uses a proxy.
                     run("python3", str(model), "--host", "127.0.0.1", "--port", "13000",
                         "--local-http", "--initial-login", str(args.initial_login))
-                if admin is not None:
-                    activate_admin_routes(admin)
+                activate_admin_routes(admin, maintenance=True)
+                wait_for_gateway(admin["host"], admin["port"], admin["certificate"], None,
+                                 expected_status=503)
+                ready(readiness)
                 write_file(ETC / "VERSION", (args.version + "\n").encode(), mode=0o644)
-                record("updated", previous, args.version, root)
+                store.advance(operation, "migrating", "verified")
             except BaseException:
-                run("systemctl", "stop", SERVICE)
-                if switched:
-                    switch_active(current)
+                # Only pre-commit failures enter here; close the public route
+                # before touching data even if the first isolation failed.
+                phase = store.read()["phase"]
+                store.advance(operation, phase, "rolling_back")
                 try:
+                    set_gateway(admin, admin["blocked_old"], 503)
+                    run("systemctl", "stop", SERVICE)
+                    if switched:
+                        switch_active(current)
                     if admin_touched:
-                        restore_admin_routes(admin)
+                        restore_admin_routes(admin, maintenance=True)
                     if migration_started:
                         restore(root)
                     write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
                     run("systemctl", "start", SERVICE)
                     ready(readiness)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    record("rollback_failed", previous, args.version, root)
+                except BaseException:
+                    store.advance(operation, "rolling_back", "rollback_failed")
+                    record("rollback_failed", previous, args.version, root, operation)
                     raise
-                record("rolled_back", previous, args.version, root)
+                store.advance(operation, "rolling_back", "rolled_back")
+                record("rolled_back", previous, args.version, root, operation)
+                finish_gateway(admin, store, operation, previous, committed=False)
                 raise
+            # Commit outside the rollback handler. An ambiguous persistence or
+            # reopening failure leaves the marker, not an unsafe auto-rollback.
+            store.advance(operation, "verified", "committed")
+            record("updated", previous, args.version, root, operation)
+            finish_gateway(admin, store, operation, args.version, committed=True)
         except BaseException:
-            if (ROOT / "current").resolve() != target / "app":
+            # Keep evidence/candidate while any operation marker remains.
+            if store.read() is None and (ROOT / "current").resolve() != target / "app":
                 shutil.rmtree(target)
             raise
 
