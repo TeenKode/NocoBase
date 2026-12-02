@@ -437,6 +437,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "stop_admin_group",
                 side_effect=lambda group: stopped_groups.append(group)))
             stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+            stack.enter_context(patch.object(updater, "require_no_start_permit"))
             gateway_probe = stack.enter_context(patch.object(updater, "wait_for_gateway"))
             stack.enter_context(patch.object(updater, "restore_state",
                 return_value={"phase": "storage_staged"}))
@@ -444,14 +445,15 @@ class UpdateTests(unittest.TestCase):
                 return_value={"availability": "available", "database": "before_switch", "storage": "before_move"}))
             def systemctl(*args, **kwargs):
                 unit = args[-1]
-                if unit == updater.SERVICE:
-                    code = 0 if active_service else 3
-                elif unit == updater.GATEWAY:
-                    code = 0 if active_gateway else 3
-                else:
-                    group = next((item for item in updater.ADMIN_UNITS if unit in item), None)
-                    code = 0 if active_admin and group == updater.ADMIN_UNITS[0] and group not in stopped_groups else 3
-                return SimpleNamespace(returncode=code)
+                if unit == updater.GATEWAY:
+                    return SimpleNamespace(returncode=0 if active_gateway else 3)
+                group = next((item for item in updater.ADMIN_UNITS if unit in item), None)
+                loaded = unit == updater.SERVICE or group == updater.ADMIN_UNITS[0]
+                running = active_service if unit == updater.SERVICE else (
+                    active_admin and loaded and group not in stopped_groups)
+                return SimpleNamespace(returncode=0, stdout=(
+                    "LoadState=" + ("loaded" if loaded else "not-found") + "\nActiveState="
+                    + ("active" if running else "inactive") + "\n"))
             stack.enter_context(patch.object(updater, "run", side_effect=systemctl))
             result = updater.prepare_restore_reconciliation(marker["operation"], backup)
             gateway_probe.assert_called_once()
@@ -462,7 +464,7 @@ class UpdateTests(unittest.TestCase):
         self.exercise_restore_reconcile_preflight()
 
     def test_restore_reconcile_preflight_refuses_running_application(self):
-        with self.assertRaisesRegex(ValueError, "Application service must be stopped"):
+        with self.assertRaisesRegex(ValueError, "Unit is not confirmed stopped"):
             self.exercise_restore_reconcile_preflight(active_service=True)
 
     def test_restore_reconcile_preflight_refuses_down_gateway(self):
@@ -490,13 +492,52 @@ class UpdateTests(unittest.TestCase):
              "storage_install_pending", "storage_installed", "finalize_staging"),
         )
         for action, phase, database, storage, expected, next_phase, next_step in cases:
-            with self.subTest(action=action), patch.object(updater, "advance_restore") as advance:
+            with self.subTest(action=action), ExitStack() as stack:
+                advance = stack.enter_context(patch.object(updater, "advance_restore"))
+                sync = stack.enter_context(patch.object(updater, "sync_directory"))
+                stack.enter_context(patch.object(updater, "protected", side_effect=lambda path: path))
                 result = updater.apply_restore_reconciliation_step(
                     backup, marker, {"phase": phase},
                     {"database": database, "storage": storage}, action)
                 advance.assert_called_once_with(backup, marker, expected, next_phase)
                 self.assertFalse(result["data_mutated"])
                 self.assertEqual(result["next_step"], next_step)
+                if action == "acknowledge_storage_move":
+                    sync.assert_called_once_with(updater.DATA)
+                elif action == "acknowledge_storage_install":
+                    self.assertEqual(sync.call_count, 2)
+                else:
+                    sync.assert_not_called()
+
+    def test_restore_ack_does_not_advance_after_directory_sync_failure(self):
+        with patch.object(updater, "sync_directory", side_effect=OSError("sync failed")), \
+             patch.object(updater, "advance_restore") as advance:
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                updater.apply_restore_reconciliation_step(
+                    Path("/backup"), {"operation": "a"*32}, {"phase": "storage_move_pending"},
+                    {"database": "after_switch", "storage": "between_moves"}, "acknowledge_storage_move")
+            advance.assert_not_called()
+
+    def test_restore_stopped_unit_requires_exact_systemd_evidence(self):
+        for code, output, allow_absent, allowed in (
+            (0, "LoadState=loaded\nActiveState=inactive\n", False, True),
+            (0, "LoadState=loaded\nActiveState=failed\n", False, True),
+            (0, "LoadState=loaded\nActiveState=activating\n", False, False),
+            (0, "LoadState=loaded\nActiveState=deactivating\n", False, False),
+            (1, "", False, False),
+            (1, "LoadState=loaded\nActiveState=inactive\n", False, False),
+            (0, "LoadState=not-found\nActiveState=inactive\n", False, False),
+            (1, "LoadState=not-found\nActiveState=inactive\n", True, True),
+            (0, "LoadState=loaded\nActiveState=inactive\n", True, False),
+            (0, "LoadState=loaded\nActiveState=inactive\nActiveState=active\n", False, False),
+        ):
+            with self.subTest(code=code, output=output, absent=allow_absent), \
+                 patch.object(updater, "run", return_value=SimpleNamespace(returncode=code, stdout=output)):
+                if allowed:
+                    updater.require_stopped_unit("synthetic.service", allow_absent=allow_absent)
+                else:
+                    with self.assertRaises(ValueError):
+                        updater.require_stopped_unit("synthetic.service", allow_absent=allow_absent)
 
     def test_restore_reconcile_database_switch_is_identity_checked_and_atomic(self):
         backup = Path("/synthetic/backup")
