@@ -187,6 +187,33 @@ sudo systemctl is-active --quiet otkrytie-update-broker.service
 [[ "$(sudo stat -c '%a %U %G' /var/cache/otkrytie-update-preflight)" == '700 root root' ]]
 [[ -z "$(sudo find /var/cache/otkrytie-update-preflight -mindepth 1 -maxdepth 1 -print -quit)" ]]
 echo 'Verified actual root-only broker socket, invalid ACL refusal and no apply action'
+# Simulate a protected orphan after the previous service cgroup has stopped.
+sudo systemctl stop otkrytie-update-broker.service
+sudo install -d -m 0700 /var/cache/otkrytie-update-preflight/.job-abcdefgh
+sudo python3 - "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap" <<'PYTHON_STATE'
+import sys
+sys.path.insert(0, sys.argv[1])
+import update_broker as broker
+broker.write_state({"schema":1,"job":"a"*32,"target":"0.1.2","state":"running",
+                    "started_at":broker.stamp(),"finished_at":None})
+PYTHON_STATE
+sudo systemctl start otkrytie-update-broker.service
+sudo python3 - "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap" <<'PYTHON_STATE_CHECK'
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+import update_broker as broker
+for _ in range(50):
+    state = broker.read_state()
+    if state and state["state"] == "interrupted":
+        break
+    time.sleep(0.1)
+else:
+    raise AssertionError("Broker did not mark interrupted verification")
+assert not (broker.STAGING / ".job-abcdefgh").exists()
+assert state["job"] == "a"*32
+PYTHON_STATE_CHECK
+echo 'Verified broker startup recovery of orphan staging and interrupted state'
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \

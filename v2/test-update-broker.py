@@ -55,12 +55,8 @@ class BrokerTests(unittest.TestCase):
             worker.__exit__ = Mock(return_value=False)
             worker.pid = 12345
             worker.communicate.side_effect = [subprocess.TimeoutExpired("worker", 1), (b"", None)]
-            real_lstat = Path.lstat
-            def lstat(path, *args, **kwargs):
-                if path == root:
-                    return SimpleNamespace(st_mode=0o40700, st_uid=0)
-                return real_lstat(path, *args, **kwargs)
-            with patch.object(broker, "STAGING", root), patch.object(Path, "lstat", lstat), \
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()), \
+                 patch.object(broker, "require_root"), \
                  patch.object(broker.subprocess, "Popen", return_value=worker) as popen, \
                  patch.object(broker.os, "killpg") as kill:
                 data = broker.run_bounded(request())
@@ -70,12 +66,71 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(worker.communicate.call_args_list[0].kwargs["timeout"], broker.JOB_TIMEOUT)
             self.assertNotIn("synthetic.token", " ".join(popen.call_args.args[0]))
             self.assertEqual(popen.call_args.kwargs["env"], broker.WORKER_ENV)
-            self.assertEqual(list(root.iterdir()), [])
+            self.assertEqual([p.name for p in root.iterdir()], [broker.STATE_FILE])
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
+                self.assertEqual(broker.read_state()["state"], "timeout")
 
     def test_bad_protocol_does_not_start_worker(self):
         with patch.object(broker.subprocess, "Popen") as popen:
             self.assertEqual(broker.run_bounded(request(action="apply"))["state"], "invalid_request")
             popen.assert_not_called()
+
+    def test_restart_marks_interrupted_and_cleans_only_job_dirs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
+                state = {"schema": 1, "job": "a"*32, "target": "0.1.2", "state": "running",
+                         "started_at": broker.stamp(), "finished_at": None}
+                broker.write_state(state)
+                job = root / ".job-abcdefgh"
+                job.mkdir(mode=0o700)
+                (job / "partial.zip").write_bytes(b"synthetic")
+                stranger = root / "do-not-delete"
+                stranger.write_text("keep")
+                with self.assertRaisesRegex(ValueError, "Unexpected cache entry"):
+                    broker.recover_cache()
+                self.assertTrue(job.exists())
+                self.assertTrue(stranger.exists())
+                stranger.unlink()
+                broker.recover_cache()
+                self.assertFalse(job.exists())
+                recovered = broker.read_state()
+                self.assertEqual(recovered["state"], "interrupted")
+                self.assertEqual(recovered["job"], state["job"])
+                self.assertIsNotNone(recovered["finished_at"])
+                broker.recover_cache()
+                self.assertEqual(broker.read_state(), recovered)
+
+    def test_unauthorized_request_cannot_replace_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
+                state = {"schema": 1, "job": "a"*32, "target": "0.1.2", "state": "running",
+                         "started_at": broker.stamp(), "finished_at": None}
+                broker.write_state(state)
+                with patch.object(broker, "require_root", side_effect=ValueError("revoked")), \
+                     patch.object(broker, "run_worker") as worker:
+                    self.assertEqual(broker.run_bounded(request())["state"], "denied")
+                    worker.assert_not_called()
+                self.assertEqual(broker.read_state(), state)
+                with patch.object(broker, "require_root"), patch.object(broker, "run_worker") as worker:
+                    self.assertEqual(broker.run_bounded(request())["state"], "busy")
+                    worker.assert_not_called()
+                self.assertEqual(broker.read_state(), state)
+
+    def test_symlink_or_malformed_state_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
+                path = root / broker.STATE_FILE
+                path.symlink_to(root / "absent")
+                with self.assertRaises(OSError):
+                    broker.recover_cache()
+                path.unlink()
+                path.write_text("{}")
+                path.chmod(0o600)
+                with self.assertRaises(ValueError):
+                    broker.recover_cache()
 
     def exercise(self, *, enough=True, published=True, compatible=True):
         with tempfile.TemporaryDirectory() as temp:
