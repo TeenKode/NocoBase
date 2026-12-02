@@ -203,6 +203,58 @@ class UpdateTests(unittest.TestCase):
     def test_post_commit_reopening_failure_never_restores_old_data(self):
         self.exercise_reuse(failure="open")
 
+    def test_terminal_recovery_never_restores_data(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            from gateway import config
+            from maintenance_gateway import render
+            base = Path(tmp)
+            etc, root, backup = (base / name for name in ("etc", "app", "backup"))
+            for p in (etc, root, backup):
+                p.mkdir()
+            active = root / "releases/0.1.1/app"
+            active.mkdir(parents=True)
+            (root / "current").symlink_to(active)
+            (etc / "VERSION").write_text("0.1.1\n")
+            (etc / "tls.crt").write_bytes(b"certificate")
+            settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", True, True)
+            normal = config("127.0.0.1", *settings).encode("ascii")
+            blocked = render("127.0.0.1", settings, etc, normal.decode()).encode("ascii")
+            (etc / "gateway.conf").write_bytes(blocked)
+            (backup / "gateway-candidate.conf").write_bytes(normal)
+            for name, value in (("ETC", etc), ("ROOT", root), ("DATA", base / "data"), ("HISTORY", base / "history")):
+                stack.enter_context(patch.object(updater, name, value))
+            stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
+            stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
+            run = stack.enter_context(patch.object(updater, "run"))
+            stack.enter_context(patch.object(updater, "ready"))
+            stack.enter_context(patch.object(updater, "wait_for_gateway"))
+            restore = stack.enter_context(patch.object(updater, "restore"))
+            store = update_operation.OperationStore(etc)
+            ident = store.begin("0.1.0", "0.1.1", b"old", normal)
+            (backup / "operation-id").write_text(ident + "\n")
+            with self.assertRaisesRegex(ValueError, "Nonterminal"):
+                updater.recover_terminal(ident, backup)
+            run.assert_not_called()
+            phases = ["prepared", "isolated", "backed_up", "migrating", "verified", "committed"]
+            for before, after in zip(phases, phases[1:]):
+                store.advance(ident, before, after)
+            (backup / "gateway-candidate.conf").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                updater.recover_terminal(ident, backup)
+            (backup / "gateway-candidate.conf").write_bytes(normal)
+            (etc / "VERSION").write_text("0.1.0\n")
+            with self.assertRaisesRegex(ValueError, "Installed"):
+                updater.recover_terminal(ident, backup)
+            run.assert_not_called()
+            (etc / "VERSION").write_text("0.1.1\n")
+            updater.recover_terminal(ident, backup)
+            self.assertIsNone(store.read())
+            self.assertEqual((etc / "gateway.conf").read_bytes(), normal)
+            self.assertEqual((root / "current").resolve(), active)
+            restore.assert_not_called()
+            self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
+
     def test_backup_under_installation_root_fails_before_service_stop(self):
         self.exercise_reuse("backup")
 

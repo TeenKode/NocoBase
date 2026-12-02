@@ -12,13 +12,14 @@ import re
 import shutil
 import subprocess
 import sys
+import stat
 import tempfile
 
 from initial_login import read_login
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
 from maintenance_gateway import durable_replace, render
-from update_operation import OperationStore
+from update_operation import OperationStore, digest
 
 ROOT = Path("/opt/otkrytie")
 ETC = Path("/etc/otkrytie")
@@ -310,11 +311,18 @@ def finish_gateway(plan, store, operation, version, *, committed):
     normal = plan["candidate"] if committed else plan["old"]
     blocked = plan["blocked_new"] if committed else plan["blocked_old"]
     try:
-        set_gateway(plan, normal, 200)
         installed = protected(ETC / "VERSION").read_text().strip()
         active = (ROOT / "current").resolve(strict=True)
-        if active != ROOT / "releases" / version / "app":
-            raise ValueError("Active release differs from terminal operation")
+        if installed != version or active != ROOT / "releases" / version / "app" or not active.is_dir():
+            raise ValueError("Installed or active release differs from terminal operation")
+        marker = store.read()
+        phase = "committed" if committed else "rolled_back"
+        key = "new_config_sha256" if committed else "old_config_sha256"
+        if (marker is None or marker["operation"] != operation or marker["phase"] != phase
+                or marker["target" if committed else "previous"] != version
+                or digest(normal) != marker[key]):
+            raise ValueError("Terminal marker differs from gateway plan")
+        set_gateway(plan, normal, 200)
         store.release(operation, installed, version, protected(ETC / "gateway.conf").read_bytes())
     except BaseException:
         # Keep the terminal marker for explicit recovery. Best effort to
@@ -392,7 +400,6 @@ def update(args):
             sync_directory(backup_root)
             record("started", previous, args.version, root, operation)
             admin_touched = False
-            switched = False
             migration_started = False
             try:
                 set_gateway(admin, admin["blocked_old"], 503)
@@ -407,7 +414,6 @@ def update(args):
                 # even if school-model.py has not yet run.
                 migration_started = True
                 switch_active(target / "app")
-                switched = True
                 run("systemctl", "start", SERVICE)
                 ready(readiness)
                 model = boot / "school-model.py"
@@ -428,8 +434,13 @@ def update(args):
                 try:
                     set_gateway(admin, admin["blocked_old"], 503)
                     run("systemctl", "stop", SERVICE)
-                    if switched:
+                    # os.replace may have succeeded even if the subsequent
+                    # fsync raised. Inspect the actual symlink, not a flag.
+                    active = (ROOT / "current").resolve(strict=True)
+                    if active == target / "app":
                         switch_active(current)
+                    elif active != current:
+                        raise ValueError("Unknown active release during rollback")
                     if admin_touched:
                         restore_admin_routes(admin, maintenance=True)
                     if migration_started:
@@ -457,19 +468,84 @@ def update(args):
             raise
 
 
+def read_recovery_file(path, limit):
+    """Bounded, protected evidence; no symlinks, devices or writable files."""
+    protected(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Invalid recovery evidence")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Recovery evidence exceeds size limit")
+    return data
+
+
+def recover_terminal(operation, backup):
+    """Explicitly reopen a verified terminal release, without touching data.
+
+    Interrupted migration/rollback cannot be replayed by this command.
+    Caller holds both updater locks. Backup is the actual operation directory.
+    """
+    store = OperationStore(protected(ETC))
+    marker = store.read()
+    if marker is None or marker["operation"] != operation:
+        raise ValueError("Unknown recovery operation")
+    if marker["phase"] not in ("committed", "rolled_back"):
+        raise ValueError("Nonterminal operation requires manual recovery")
+    committed = marker["phase"] == "committed"
+    version = marker["target" if committed else "previous"]
+    backup = protected(backup)
+    if not backup.is_dir() or any(base == backup or base in backup.parents for base in (ROOT, ETC, DATA, HISTORY)):
+        raise ValueError("Expected separate operation backup directory")
+    if read_recovery_file(backup / "operation-id", 64) != (operation + "\n").encode("ascii"):
+        raise ValueError("Backup belongs to a different operation")
+    name = "gateway-candidate.conf" if committed else "previous-gateway.conf"
+    key = "new_config_sha256" if committed else "old_config_sha256"
+    normal = read_recovery_file(backup / name, 16384)
+    if digest(normal) != marker[key]:
+        raise ValueError("Saved gateway digest differs from operation")
+    text = normal.decode("ascii")
+    _, host, settings, cert = read_gateway(ETC, rendered=text)
+    blocked = render(host, settings, cert.parent, text).encode("ascii")
+    if read_recovery_file(ETC / "gateway.conf", 16384) not in (normal, blocked):
+        raise ValueError("Current gateway differs from terminal operation")
+    installed = protected(ETC / "VERSION").read_text().strip()
+    active = (ROOT / "current").resolve(strict=True)
+    if installed != version or active != ROOT / "releases" / version / "app" or not active.is_dir():
+        raise ValueError("Installed or active release differs from terminal operation")
+    plan = {"host": host, "port": settings[0],
+            "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
+            "old": normal, "candidate": normal,
+            "blocked_old": blocked, "blocked_new": blocked}
+    # Do not restart the app, change VERSION/current or restore any data.
+    # Check health before reopening, then validate the exact HTTPS endpoint.
+    ready(load_local("api-readiness"))
+    probe_admin_routes(plan, settings[5:])
+    finish_gateway(plan, store, operation, version, committed=committed)
+    print("Terminal update recovered; application data unchanged", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version")
+    parser.add_argument("version", nargs="?")
+    parser.add_argument("--recover-terminal", metavar="OPERATION_ID")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--initial-login", type=Path, default=ETC / "initial-login.txt")
     args = parser.parse_args()
+    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and args.bundle):
+        parser.error("Choose a version to update or --recover-terminal OPERATION_ID, not both")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
     os.umask(0o077)
     try:
         with install_lock(), gateway_lock():
-            update(args)
+            if args.recover_terminal:
+                recover_terminal(args.recover_terminal, args.backup_dir)
+            else:
+                update(args)
     except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         sys.exit(f"Обновление завершилось ошибкой: {exc}")
 

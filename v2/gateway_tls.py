@@ -42,8 +42,11 @@ def read_input(path, limit):
         return data
 
 
-def read_gateway(directory):
-    rendered = read_input(directory / "gateway.conf", 16384).decode("ascii")
+def read_gateway(directory, *, rendered=None):
+    if rendered is None:
+        rendered = read_input(directory / "gateway.conf", 16384).decode("ascii")
+    if not isinstance(rendered, str) or len(rendered) > 16384:
+        raise ValueError("Unsupported gateway configuration size")
     try:
         bind, port, host = re.search(
             r"^        listen (\S+):(\d+) ssl;\n        server_name (\S+);$", rendered, re.M
@@ -154,6 +157,11 @@ def replace_tls(directory, certificate, key, ca, host, reload_gateway):
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError("Protected gateway configuration directory required")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Do not rotate the certificate while an update (including a
+        # committed but not released operation) awaits explicit recovery.
+        marker = directory / "update-operation.json"
+        if marker.exists() or marker.is_symlink():
+            raise ValueError("Unfinished update operation; certificate replacement refused")
         old_config, old_host, settings, old_certificate = read_gateway(directory)
         port = settings[0]
         host = host.lower() if host else old_host
