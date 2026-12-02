@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -46,6 +47,45 @@ class StartGuardInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             installer.stage(self.source, self.destination)
         self.assertEqual(path.read_text(), "changed")
+
+    def seed_legacy_source(self):
+        parent = Path(__file__).parent
+        for name in installer.MODULES:
+            source = parent / name
+            if name == "gateway.py":
+                source = parent / "fixtures" / "guard-v1-gateway.txt"
+            (self.source / name).write_bytes(source.read_bytes())
+
+    def test_pinned_legacy_snapshot_matches_reviewed_sources(self):
+        self.seed_legacy_source()
+        actual = installer.expected_files(self.source)
+        self.assertEqual({name: hashlib.sha256(data).hexdigest()
+                          for name, data in actual.items()}, installer.LEGACY_SHA256)
+
+    def test_compatible_gateway_change_keeps_original_guard_unchanged(self):
+        self.seed_legacy_source()
+        installer.stage(self.source, self.destination)
+        original = {p.name: (p.stat().st_ino, p.read_bytes()) for p in self.destination.iterdir()}
+        (self.source / "gateway.py").write_text("# new rendering dependency\n")
+        expected = installer.expected_files(self.source)
+        self.assertEqual(installer.verify_compatible(self.destination, expected), "legacy_gateway")
+        installer.stage(self.source, self.destination)
+        self.assertEqual(original, {p.name: (p.stat().st_ino, p.read_bytes())
+                                    for p in self.destination.iterdir()})
+        with self.assertRaises(ValueError):
+            installer.verify(self.destination, expected)
+
+    def test_compatibility_refuses_protocol_change_or_modified_legacy_bytes(self):
+        self.seed_legacy_source()
+        installer.stage(self.source, self.destination)
+        (self.source / "gateway.py").write_text("# new rendering dependency\n")
+        expected = installer.expected_files(self.source)
+        for name in ("start_guard.py", "update_operation.py", "maintenance_gateway.py", "launch.py"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                installer.verify_compatible(self.destination, dict(expected, **{name: b"changed"}))
+        (self.destination / "gateway.py").write_bytes(b"unknown")
+        with self.assertRaises(ValueError):
+            installer.verify_compatible(self.destination, expected)
 
     def test_symlink_and_unexpected_inventory_refused(self):
         self.destination.symlink_to(self.source, target_is_directory=True)

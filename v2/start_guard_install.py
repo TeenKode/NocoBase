@@ -3,6 +3,7 @@
 Call only from the authenticated installer/updater while holding its locks.
 The helper never edits an existing guard or systemd drop-in with unknown bytes.
 """
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,18 @@ LAUNCHER_PATH = "/etc/otkrytie/start-guard/launch.py"
 PYTHON = "/usr/bin/python3"
 DROPIN_NAME = "10-otkrytie-start-guard.conf"
 MAX_SOURCE = 1024 * 1024
+
+# Baseline gateway module bundled with the first stable guard, reviewed at
+# main d15d916ae60fccf9b3b3c457a0d08c6a668cdacc. Guard admission uses
+# durable_replace, not gateway rendering. Only this exact legacy dependency
+# can be retained when the signed candidate changes gateway.py.
+LEGACY_SHA256 = {
+    "start_guard.py": "70166d2d124a218642d27d5f4b145d1f1de3a9a15b859ca96704786e3e5c18b1",
+    "update_operation.py": "aab4b537b5654f0883ac22167580b5950e5669bb2662c57211299b7a4b50d43a",
+    "maintenance_gateway.py": "b91e4b87867c94c2492592da321053a73311c75683d7bac19ab63acf87f31d50",
+    "gateway.py": "754b8948391627492929899285e109b1d17fec51e5261c883cd82f891ed4c236",
+    "launch.py": "a84cb6303c25cb3a62d844f104b7ab4980225295d612e2a051e5ef60dea65e13",
+}
 
 
 def sync_dir(path):
@@ -60,28 +73,48 @@ def expected_files(source):
             "launch.py": LAUNCHER}
 
 
-def verify(directory, expected):
+def read_installed(directory, expected):
     start_guard.protected_directory(directory)
     if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
         raise ValueError("Guard directory must be root-only")
     if {path.name for path in directory.iterdir()} != set(expected):
         raise ValueError("Unexpected installed guard inventory")
-    for name, contents in expected.items():
-        if read_regular(directory / name, installed=True) != contents:
-            raise ValueError("Installed guard differs from trusted candidate")
+    return {name: read_regular(directory / name, installed=True) for name in expected}
+
+
+def verify(directory, expected):
+    if read_installed(directory, expected) != expected:
+        raise ValueError("Installed guard differs from trusted candidate")
+
+
+def verify_compatible(directory, expected):
+    """Recognize the exact candidate or the pinned legacy rendering dependency.
+
+    No compatibility exception for the launcher, admission code, operation
+    protocol or durability helper. Never replace the installed guard here.
+    A new protocol or unknown installed snapshot requires a separate upgrade.
+    """
+    actual = read_installed(directory, expected)
+    if actual == expected:
+        return "exact"
+    if (set(expected) == {*MODULES, "launch.py"}
+            and {name: hashlib.sha256(data).hexdigest() for name, data in actual.items()} == LEGACY_SHA256
+            and all(actual[name] == expected[name] for name in expected if name != "gateway.py")):
+        return "legacy_gateway"
+    raise ValueError("Installed guard differs from trusted compatible inventory")
 
 
 def stage(source, directory=DIRECTORY):
     """Stage the complete fixed inventory atomically; never modify systemd.
 
     The caller supplies the already authenticated source directory and holds
-    both locks. An existing different bootstrap is a refusal, not an upgrade.
+    both locks. Reuse only the exact or explicitly compatible inventory.
     """
     source, directory = Path(source), Path(directory)
     start_guard.protected_directory(directory.parent)
     expected = expected_files(source)
     if directory.exists() or directory.is_symlink():
-        verify(directory, expected)
+        verify_compatible(directory, expected)
         return
     temporary = Path(tempfile.mkdtemp(prefix=".start-guard-", dir=directory.parent))
     try:

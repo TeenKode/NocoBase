@@ -498,7 +498,7 @@ def ensure_start_guard(bundle):
 def verify_installed_start_guard():
     """Recovery must use an existing verified guard, not install a new one."""
     installer = load_local("start_guard_install")
-    installer.verify(installer.DIRECTORY, installer.expected_files(Path(__file__).parent))
+    installer.verify_compatible(installer.DIRECTORY, installer.expected_files(Path(__file__).parent))
     path = installer.SYSTEMD / (SERVICE + ".d") / installer.DROPIN_NAME
     if installer.read_regular(path, installed=True, expected_mode=0o644) != installer.dropin_contents():
         raise ValueError("Installed systemd guard drop-in differs")
