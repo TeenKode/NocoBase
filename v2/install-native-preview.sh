@@ -99,7 +99,7 @@ install -d -m 0750 -o otkrytie -g otkrytie "$app_root" /var/lib/otkrytie
 install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,update_auth.py,update_log_access.py,update_log_web.py,start_guard.py,start_guard_launcher.py} /opt/otkrytie/bootstrap/
 install -d -m 0755 "$app_root/bootstrap"
 cp -a /opt/otkrytie/bootstrap/. "$app_root/bootstrap/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS} /opt/otkrytie/bootstrap/dependencies/
@@ -130,6 +130,11 @@ chown root:otkrytie /etc/otkrytie
 chmod 0750 /etc/otkrytie
 ln -s "$app" /opt/otkrytie/current
 install -m 0644 "$here/v2/deploy/otkrytie.service" /etc/systemd/system/otkrytie.service
+install -d -m 0700 /etc/otkrytie/start-guard
+install -m 0600 "$here/v2/"{start_guard.py,update_operation.py,maintenance_gateway.py,gateway.py} /etc/otkrytie/start-guard/
+install -m 0600 "$here/v2/start_guard_launcher.py" /etc/otkrytie/start-guard/launch.py
+install -d -m 0755 /etc/systemd/system/otkrytie.service.d
+install -m 0644 "$here/v2/deploy/otkrytie-start-guard.conf" /etc/systemd/system/otkrytie.service.d/60-otkrytie-start-guard.conf
 install -m 0644 "$here/deploy/"{otkrytie-gateway.service,otkrytie-tls.service,otkrytie-tls.socket,otkrytie-update-status.service,otkrytie-update-status.socket,otkrytie-update-log.service,otkrytie-update-log.socket} /etc/systemd/system/
 systemctl daemon-reload
 started=1

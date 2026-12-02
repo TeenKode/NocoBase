@@ -102,3 +102,6 @@ CLI updater 0.1.2: интерактивный подписанный launcher з
 
 
 `--inspect-recovery` дополнительно классифицирует фактические DB/storage по сохранённым до switch OID и device/inode. `unknown`/`invalid`/`unavailable` требуют ручного разбора; совпадение identity не подтверждает содержимое и не разрешает повторять restore. При отсутствии identity (старый updater или прерывание до фиксации) автоматических действий нет.
+
+
+Кандидат: startup guard использует отдельный root-only каталог `/etc/otkrytie/start-guard` и systemd drop-in. При обновлении он устанавливается до marker; изменённые unit/override/guard файлы требуют отдельной миграции, не перезаписываются. При незавершённом marker обычный autostart не разрешён; только контролируемый startup из проверенного updater. Не удалять marker/guard для обхода. Пока кандидат не опубликован, требуется CI и отдельная приёмка.

@@ -17,6 +17,7 @@ import stat
 import tempfile
 import tarfile
 
+import start_guard
 from update_auth import session_from_login, require_root
 from update_log_access import GrantStore
 from gateway import config
@@ -43,7 +44,7 @@ BOOTSTRAP_FILES = (
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
     "maintenance_gateway.py", "update_operation.py", "update_auth.py",
-    "update_log_access.py", "update_log_web.py",
+    "update_log_access.py", "update_log_web.py", "start_guard.py", "start_guard_launcher.py",
 )
 
 
@@ -781,6 +782,87 @@ def issue_log_access(grants, tty, cleanup, operation):
               file=sys.stderr, flush=True)
 
 
+GUARD_FILES = {"start_guard.py": "start_guard.py", "start_guard_launcher.py": "launch.py",
+               "update_operation.py": "update_operation.py", "maintenance_gateway.py": "maintenance_gateway.py",
+               "gateway.py": "gateway.py"}
+GUARD_DROPIN = "60-otkrytie-start-guard.conf"
+
+
+def ensure_start_guard(bundle):
+    """Install only from the already signature-verified bundle, before marker.
+
+    Retain the stable guard across rollback. Never overwrite local systemd
+    customizations or an unknown earlier guard version. A partial installation
+    is safe (no marker yet) and must be reviewed before retry.
+    """
+    if OperationStore(protected(ETC)).read() is not None:
+        raise ValueError("Cannot migrate startup guard during an operation")
+    base = bundle / "v2"
+    dropdir = UNITS / (SERVICE + ".d")
+    drop = dropdir / GUARD_DROPIN
+    directory = ETC / "start-guard"
+    expected = {dest: (base / source).read_bytes() for source, dest in GUARD_FILES.items()}
+    drop_bytes = (base / "deploy/otkrytie-start-guard.conf").read_bytes()
+    if protected(UNITS / SERVICE).read_bytes() != (base / "deploy/otkrytie.service").read_bytes():
+        raise ValueError("Customized application unit requires explicit migration")
+    def property_value(name):
+        return run("systemctl", "show", SERVICE, "--property=" + name, "--value",
+                   capture_output=True, text=True).stdout.strip()
+    if property_value("FragmentPath") != str(UNITS / SERVICE):
+        raise ValueError("Unexpected application unit fragment")
+    loaded = property_value("DropInPaths")
+    if loaded not in ("", str(drop)):
+        raise ValueError("Unexpected application unit drop-ins")
+    if dropdir.exists() or dropdir.is_symlink():
+        protected(dropdir)
+        if not dropdir.is_dir() or set(p.name for p in dropdir.iterdir()) != {GUARD_DROPIN}:
+            raise ValueError("Unexpected application drop-in directory")
+        if read_recovery_file(drop, 4096) != drop_bytes:
+            raise ValueError("Modified application startup guard drop-in")
+        if not directory.exists():
+            raise ValueError("Incomplete stable startup guard")
+    if directory.exists() or directory.is_symlink():
+        protected(directory)
+        if (not directory.is_dir() or directory.stat().st_mode & 0o077
+                or set(p.name for p in directory.iterdir()) != set(expected)):
+            raise ValueError("Unexpected stable guard inventory")
+        for name, contents in expected.items():
+            path = directory / name
+            if read_recovery_file(path, 128 * 1024) != contents or path.stat().st_mode & 0o077:
+                raise ValueError("Modified stable startup guard")
+    else:
+        directory.mkdir(mode=0o700)
+        sync_directory(ETC)
+        for name, contents in expected.items():
+            durable_replace(directory / name, contents)
+    if not dropdir.exists():
+        dropdir.mkdir(mode=0o755)
+        sync_directory(UNITS)
+        write_file(drop, drop_bytes, mode=0o644)
+    # Validate loaded unit, not just the on-disk files. Guard code is stable
+    # and cannot disappear when current is switched back to an old release.
+    run("systemctl", "daemon-reload")
+    if (property_value("FragmentPath") != str(UNITS / SERVICE)
+            or property_value("DropInPaths") != str(drop)
+            or property_value("NeedDaemonReload") != "no"):
+        raise ValueError("Startup guard is not loaded by systemd")
+    run("systemd-analyze", "verify", str(UNITS / SERVICE))
+
+
+def start_application():
+    """Only trusted orchestration calls this after checking data readiness."""
+    path = start_guard.RUN / start_guard.PERMIT
+    # Never remove another permit or authorize a stale marker.
+    start_guard.issue()
+    try:
+        run("systemctl", "start", SERVICE)
+        run("systemctl", "is-active", "--quiet", SERVICE)
+    finally:
+        # systemd consumes on admission; remove our unconsumed permit on
+        # failure/timeout. A crash leaves only a short-lived /run permit.
+        path.unlink(missing_ok=True)
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -818,6 +900,7 @@ def update(args):
                 # Revalidate the live role after local preflight, before any
                 # operation marker is written or read capability issued.
                 require_root(session)
+            ensure_start_guard(bundle)
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
@@ -845,7 +928,7 @@ def update(args):
                 # even if school-model.py has not yet run.
                 migration_started = True
                 switch_active(target / "app")
-                run("systemctl", "start", SERVICE)
+                start_application()
                 ready(readiness)
                 model = boot / "school-model.py"
                 if model.exists():
@@ -878,8 +961,10 @@ def update(args):
                         restore_admin_routes(admin, maintenance=True)
                     if migration_started:
                         restore(root)
+                        if restore_state(root, store.read())["phase"] != "complete":
+                            raise ValueError("Incomplete rollback data restoration")
                     write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
-                    run("systemctl", "start", SERVICE)
+                    start_application()
                     ready(readiness)
                 except BaseException:
                     store.advance(operation, "rolling_back", "rollback_failed")
@@ -1049,7 +1134,7 @@ def recover_before_migration(operation, backup):
         for group, enabled in zip(ADMIN_UNITS, flags):
             if enabled:
                 run("systemctl", "start", group[1])
-        run("systemctl", "start", SERVICE)
+        start_application()
         ready(load_local("api-readiness"))
         probe_admin_routes(plan, flags)
     except BaseException:
@@ -1099,8 +1184,12 @@ def recover_terminal(operation, backup):
             "certificate": leaf_der(read_recovery_file(cert, 256 * 1024)),
             "old": normal, "candidate": normal,
             "blocked_old": blocked, "blocked_new": blocked}
-    # Do not restart the app, change VERSION/current or restore any data.
-    # Check health before reopening, then validate the exact HTTPS endpoint.
+    # A guarded service may be stopped following a reboot with a terminal
+    # marker. Validate the exact release first, isolate before starting.
+    # Never restart an already active application or restore its data.
+    if run("systemctl", "is-active", "--quiet", SERVICE, check=False).returncode != 0:
+        set_gateway(plan, blocked, 503)
+        start_application()
     ready(load_local("api-readiness"))
     # A dead gateway must not prevent recovery. Establish the known closed
     # configuration before probing admin routes, then reopen normally.

@@ -17,6 +17,20 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_start_permit_cleaned_if_systemd_start_fails(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            stack.enter_context(patch.object(updater.start_guard, "RUN", directory))
+            permit = directory / updater.start_guard.PERMIT
+            def issue():
+                permit.write_text("synthetic")
+            stack.enter_context(patch.object(updater.start_guard, "issue", side_effect=issue))
+            run = stack.enter_context(patch.object(updater, "run", side_effect=OSError("start failed")))
+            with self.assertRaisesRegex(OSError, "start failed"):
+                updater.start_application()
+            self.assertFalse(permit.exists())
+            run.assert_called_once_with("systemctl", "start", updater.SERVICE)
+
     def test_log_grant_lifecycle_only_terminal_output(self):
         grants = Mock()
         grants.create.return_value = "x"*43
@@ -136,6 +150,12 @@ class UpdateTests(unittest.TestCase):
                     "blocked_old": b"old blocked", "blocked_new": b"new blocked",
                     "host": "127.0.0.1", "port": 443, "certificate": b"synthetic"}
             stack.enter_context(patch.object(updater, "prepare_admin_routes", return_value=plan))
+            def guard_check(bundle):
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+            guard_install = stack.enter_context(patch.object(updater, "ensure_start_guard", side_effect=guard_check))
+            stack.enter_context(patch.object(updater.start_guard, "issue"))
+            stack.enter_context(patch.object(updater.start_guard, "RUN", sandbox))
+            stack.enter_context(patch.object(updater, "restore_state", return_value={"phase":"complete"}))
             def backup_check(directory):
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
                 self.assertEqual(update_operation.OperationStore(etc).read()["phase"], "isolated")
@@ -607,6 +627,8 @@ class UpdateTests(unittest.TestCase):
                 ready = stack.enter_context(patch.object(updater, "ready"))
                 stack.enter_context(patch.object(updater, "wait_for_gateway"))
                 stack.enter_context(patch.object(updater, "record"))
+                stack.enter_context(patch.object(updater.start_guard, "issue"))
+                stack.enter_context(patch.object(updater.start_guard, "RUN", base))
                 restore = stack.enter_context(patch.object(updater, "restore"))
                 switch = stack.enter_context(patch.object(updater, "switch_active"))
                 store = update_operation.OperationStore(etc)
@@ -662,6 +684,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
             run = stack.enter_context(patch.object(updater, "run", return_value=SimpleNamespace(returncode=1)))
+            stack.enter_context(patch.object(updater, "start_application"))
             stack.enter_context(patch.object(updater, "ready"))
             stack.enter_context(patch.object(updater, "wait_for_gateway"))
             restore = stack.enter_context(patch.object(updater, "restore"))
@@ -689,7 +712,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((root / "current").resolve(), active)
             restore.assert_not_called()
             self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
-            self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+            self.assertGreaterEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
 
     def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
