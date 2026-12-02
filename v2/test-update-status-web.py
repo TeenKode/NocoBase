@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import update_status_web as web
+import update_verify_web as verify_web
 
 
 def exchange(method="POST", path=web.ROUTE, headers=None):
@@ -138,6 +139,98 @@ class WebStatusTests(unittest.TestCase):
         with patch.object(web, "root_authorized", return_value=True), \
              patch.object(web, "snapshot", return_value={"oversize": "x" * 65536}):
             self.assertEqual(exchange()[0], 503)
+
+
+VERIFY_HEADERS = [
+    ("Origin", "https://school.example"),
+    ("X-Otkrytie-Origin", "https://school.example"),
+    ("Authorization", "Bearer synthetic-token"),
+    ("X-Otkrytie-Version", "0.1.2"),
+    ("Content-Length", "0"),
+]
+VERIFY_GOOD = {"schema": 1, "state": "verified_compatible", "target": "0.1.2",
+        "signature_verified": True, "compatibility": "compatible", "apply_enabled": False}
+
+
+def verify_exchange(method="POST", path=verify_web.ROUTE, headers=VERIFY_HEADERS):
+    raw = f"{method} {path} HTTP/1.1\r\nHost: school.example\r\n"
+    raw += "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
+    server, client = socket.socketpair()
+    with server, client:
+        client.settimeout(3)
+        client.sendall(raw.encode("ascii"))
+        client.shutdown(socket.SHUT_WR)
+        verify_web.Handler(server, "local", None)
+        server.shutdown(socket.SHUT_WR)
+        chunks = []
+        while chunk := client.recv(65536):
+            chunks.append(chunk)
+    head, body = b"".join(chunks).split(b"\r\n\r\n", 1)
+    return int(head.splitlines()[0].split()[1]), json.loads(body) if body else None
+
+
+class VerifyWebTests(unittest.TestCase):
+    def test_fixed_verify_route_and_fresh_acl(self):
+        with patch.object(verify_web, "require_root") as auth, \
+             patch.object(verify_web, "verify_via_broker", return_value=VERIFY_GOOD) as verify:
+            self.assertEqual(verify_exchange(), (200, VERIFY_GOOD))
+            self.assertEqual(auth.call_count, 2)
+            verify.assert_called_once_with("0.1.2", "synthetic-token")
+        with patch.object(verify_web, "require_root", side_effect=[None, ValueError("revoked")]), \
+             patch.object(verify_web, "verify_via_broker", return_value=VERIFY_GOOD):
+            self.assertEqual(verify_exchange()[0], 403)
+
+    def test_reject_before_broker(self):
+        cases = [
+            ("GET", verify_web.ROUTE, VERIFY_HEADERS, 405),
+            ("POST", verify_web.ROUTE+"?version=0.1.2", VERIFY_HEADERS, 404),
+            ("POST", "/_otkrytie/updates/apply", VERIFY_HEADERS, 404),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS[1:], 403),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS+[( "Origin", "https://school.example")], 403),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS+[( "Authorization", "Bearer other")], 403),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS+[( "X-Otkrytie-Version", "0.1.2")], 400),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS[:3]+[("X-Otkrytie-Version", "latest")]+VERIFY_HEADERS[4:], 400),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS[:3]+[("X-Otkrytie-Version", "0.0.9")]+VERIFY_HEADERS[4:], 400),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS[:4]+[("Content-Length", "1")], 400),
+            ("POST", verify_web.ROUTE, VERIFY_HEADERS+[("Transfer-Encoding", "chunked")], 400),
+        ]
+        with patch.object(verify_web, "require_root") as auth, patch.object(verify_web, "verify_via_broker") as verify:
+            for method, path, headers, expected in cases:
+                with self.subTest(method=method, path=path, expected=expected):
+                    self.assertEqual(verify_exchange(method, path, headers)[0], expected)
+            auth.assert_not_called()
+            verify.assert_not_called()
+        with patch.object(verify_web, "require_root", side_effect=ValueError("denied")), \
+             patch.object(verify_web, "verify_via_broker") as verify:
+            self.assertEqual(verify_exchange()[0], 403)
+            verify.assert_not_called()
+
+    def test_broker_protocol_projection(self):
+        for data, valid in [(dict(VERIFY_GOOD, secret="private"), True),
+                            (dict(VERIFY_GOOD, target="0.1.3"), False),
+                            (dict(VERIFY_GOOD, apply_enabled=True), False),
+                            (dict(VERIFY_GOOD, signature_verified=False), False),
+                            (dict(VERIFY_GOOD, schema=True), False),
+                            (dict(VERIFY_GOOD, state="unknown"), False)]:
+            with self.subTest(data=data), patch.object(verify_web.socket, "socket") as factory:
+                client = factory.return_value.__enter__.return_value
+                client.recv.side_effect = [json.dumps(data).encode()+b"\n", b""]
+                if valid:
+                    self.assertEqual(verify_web.verify_via_broker("0.1.2", "synthetic-token"), VERIFY_GOOD)
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_web.verify_via_broker("0.1.2", "synthetic-token")
+                client.connect.assert_called_once_with(verify_web.BROKER_PATH)
+                sent = json.loads(client.sendall.call_args.args[0])
+                self.assertEqual(sent, {"action": "verify", "version": "0.1.2", "session": "synthetic-token"})
+
+    def test_errors_sanitized(self):
+        with patch.object(verify_web, "require_root"), \
+             patch.object(verify_web, "verify_via_broker", side_effect=OSError("private")):
+            code, body = verify_exchange()
+            self.assertEqual(code, 503)
+            self.assertNotIn("private", json.dumps(body))
+
 
 
 if __name__ == "__main__":
