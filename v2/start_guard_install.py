@@ -147,19 +147,25 @@ def install_dropin(unit="otkrytie.service", *, systemd_dir=SYSTEMD,
         except FileExistsError:
             if read_regular(path, installed=True, expected_mode=0o644) != expected:
                 raise ValueError("Existing systemd start guard drop-in differs")
-        sync_dir(directory)
     finally:
         try:
             temporary.unlink()
         except FileNotFoundError:
             pass
+    sync_dir(directory)
     if read_regular(path, installed=True, expected_mode=0o644) != expected:
         raise ValueError("Systemd start guard drop-in verification failed")
     return path
 
 
 def verify_effective_condition(output, launcher=LAUNCHER_PATH):
-    """Check systemd's effective ExecCondition representation."""
-    if not isinstance(output, str) or output.count(launcher) != 1:
-        raise ValueError("Effective systemd unit does not contain exactly one start guard")
+    """Require one exact command, not a substring in a foreign command."""
+    if not isinstance(output, str):
+        raise ValueError("Invalid effective systemd start guard")
+    command = f"{PYTHON} -I -B {launcher}"
+    records = re.findall(r"[{]([^{}]*)[}]", output)
+    if (len(records) != 1 or output.count(launcher) != 1
+            or not re.search(r"(?:^|;) *path=" + re.escape(PYTHON) + r" *(?:;|$)", records[0])
+            or not re.search(r"(?:^|;) *argv\[\]=" + re.escape(command) + r" *(?:;|$)", records[0])):
+        raise ValueError("Effective systemd unit does not contain exactly one exact start guard")
     return True
