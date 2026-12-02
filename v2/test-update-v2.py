@@ -604,12 +604,14 @@ class UpdateTests(unittest.TestCase):
 
     def test_restore_reconcile_final_readiness_does_not_start_application(self):
         marker = {"phase": "rollback_failed", "operation": "a"*32}
-        with patch.object(updater, "check_rollback_start_readiness") as check, \
-             patch.object(updater, "run") as run:
-            result = updater.apply_restore_reconciliation_step(
-                Path("/backup"), marker, {"phase": "complete"},
-                {"database": "after_switch", "storage": "after_install"},
-                "verify_rollback_start_readiness")
+        with ExitStack() as stack:
+            check = stack.enter_context(patch.object(updater, "check_rollback_start_readiness"))
+            stack.enter_context(patch.object(updater, "prepare_restore_reconciliation",
+                return_value=(marker, Path("/backup"), {"phase": "complete"},
+                              {"database": "after_switch", "storage": "after_install"},
+                              "verify_rollback_start_readiness")))
+            run = stack.enter_context(patch.object(updater, "run"))
+            result = updater.reconcile_restore(marker["operation"], Path("/backup"))
         check.assert_called_once_with(Path("/backup"), marker, migration_started=True)
         run.assert_not_called()
         self.assertTrue(result["restore_complete"])
