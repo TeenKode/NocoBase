@@ -144,9 +144,10 @@ def ready(readiness):
 
 def enable_web_tls(bundle, staging):
     old_config, host, settings, certificate = read_gateway(ETC)
-    if settings[-1]:
+    if settings[5]:
         return
-    replacement = config(host, *settings[:-1], tls_web=True, certificate_directory=certificate.parent)
+    replacement = config(host, *settings[:5], tls_web=True, updates_web=settings[6],
+                         certificate_directory=certificate.parent)
     candidate = staging / "gateway.conf"
     candidate.write_text(replacement)
     run("nginx", "-t", "-e", "stderr", "-c", str(candidate))

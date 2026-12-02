@@ -24,5 +24,19 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mod.config("localhost", 8443, 13002, Path("/etc/bad;path"), Path("/run/test"), "127.0.0.1")
 
+    def test_exact_update_routes_opt_in(self):
+        args = ("school.example.test", 8443, 13000, Path("/etc/test"),
+                Path("/run/test"), "127.0.0.1")
+        original = mod.config(*args, tls_web=True)
+        self.assertNotIn("/_otkrytie/updates", original)
+        enabled = mod.config(*args, tls_web=True, updates_web=True)
+        for suffix in ("", "/client.js", "/style.css", "/status", "/releases"):
+            self.assertEqual(enabled.count("location = /_otkrytie/updates" + suffix + " {"), 1)
+        self.assertEqual(enabled.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), 5)
+        self.assertEqual(enabled.count("proxy_set_header X-Otkrytie-Origin https://school.example.test:8443;"), 6)
+        self.assertIn("location = /_otkrytie/tls {", enabled)
+        self.assertNotIn("location /_otkrytie/updates", enabled)
+        self.assertIn("client_max_body_size 1k;", enabled)
+
 if __name__ == "__main__":
     unittest.main()

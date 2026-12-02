@@ -1,0 +1,14 @@
+[Unit]
+Description=Otkrytie read-only update diagnostics
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/otkrytie/current/../bootstrap/update_status_web.py
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

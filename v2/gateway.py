@@ -24,7 +24,7 @@ def nginx_path(path):
         raise ValueError("Unsafe nginx path")
     return str(path)
 
-def config(host, port, upstream, directory, run, bind, tls_web=False, certificate_directory=None):
+def config(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False, certificate_directory=None):
     name, _ = authority(host, port)
     if upstream not in (13000, 13002) or bind not in ("0.0.0.0", "127.0.0.1"):
         raise ValueError("Unsupported gateway endpoint")
@@ -39,6 +39,19 @@ def config(host, port, upstream, directory, run, bind, tls_web=False, certificat
         }}
         location = /_otkrytie/tls/client.js {{
             proxy_pass http://unix:/run/otkrytie-tls.sock:;
+        }}
+"""
+    updates_location = ""
+    if updates_web:
+        for path in ("/_otkrytie/updates", "/_otkrytie/updates/client.js",
+                     "/_otkrytie/updates/style.css", "/_otkrytie/updates/status",
+                     "/_otkrytie/updates/releases"):
+            updates_location += f"""        location = {path} {{
+            client_max_body_size 1k;
+            proxy_set_header X-Otkrytie-Origin https://{name};
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 40s;
+            proxy_pass http://unix:/run/otkrytie-update-status.sock:;
         }}
 """
     return f"""user www-data;
@@ -63,7 +76,7 @@ http {{
         ssl_session_tickets off;
         if ($host != {host}) {{ return 421; }}
         client_max_body_size 32m;
-{tls_location}        location / {{
+{tls_location}{updates_location}        location / {{
             proxy_pass http://127.0.0.1:{upstream};
             proxy_http_version 1.1;
             proxy_set_header Host {name};
@@ -81,9 +94,9 @@ http {{
 }}
 """
 
-def create(host, port, upstream, directory, run, bind, tls_web=False):
+def create(host, port, upstream, directory, run, bind, tls_web=False, updates_web=False):
     _, san = authority(host, port)
-    rendered = config(host, port, upstream, directory, run, bind, tls_web)
+    rendered = config(host, port, upstream, directory, run, bind, tls_web, updates_web)
     if not directory.is_dir() or directory.is_symlink() or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o022:
         raise ValueError("Root-owned protected configuration directory required")
     if any((directory / name).exists() or (directory / name).is_symlink()
@@ -110,10 +123,12 @@ def main():
     parser.add_argument("--run", type=Path, default=Path("/run/otkrytie-gateway"))
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--tls-web", action="store_true")
+    parser.add_argument("--updates-web", action="store_true")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("Gateway configuration requires root")
-    create(args.host, args.port, args.upstream, args.directory, args.run, args.bind, args.tls_web)
+    create(args.host, args.port, args.upstream, args.directory, args.run, args.bind,
+           args.tls_web, args.updates_web)
 
 if __name__ == "__main__":
     main()

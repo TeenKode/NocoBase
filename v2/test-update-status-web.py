@@ -103,6 +103,7 @@ class WebStatusTests(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertIn(content_type, head)
                 self.assertIn(b"Cache-Control: no-store", head)
+                self.assertIn(b"X-Otkrytie-Updates: 1", head)
                 self.assertIn(b"Content-Security-Policy:", head)
                 self.assertIn(marker, body)
             self.assertEqual(exchange(method="GET", path=web.PAGE+"?anything")[0], 404)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Otkrytie read-only update status socket
+
+[Socket]
+ListenStream=/run/otkrytie-update-status.sock
+SocketUser=root
+SocketGroup=www-data
+SocketMode=0660
+Backlog=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
