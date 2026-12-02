@@ -23,6 +23,8 @@ ETC = Path("/etc/otkrytie")
 DATA = Path("/var/lib/otkrytie")
 UNITS = Path("/etc/systemd/system")
 TLS_UNITS = ("otkrytie-tls.service", "otkrytie-tls.socket")
+STATUS_UNITS = ("otkrytie-update-status.service", "otkrytie-update-status.socket")
+ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS)
 HISTORY = Path("/var/lib/otkrytie-updates")
 SERVICE = "otkrytie.service"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
@@ -30,6 +32,8 @@ BOOTSTRAP_FILES = (
     "PLATFORM_VERSION", "plugin-profile.json", "gateway.py", "gateway_tls.py", "initial_login.py",
     "api-readiness.py", "install-signed-preview.py", "update-v2.py", "school-model.py",
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
+    "update_status.py", "release_metadata.py", "update_status_web.py",
+    "update-web.html", "update-web.js", "update-web.css",
 )
 
 
@@ -142,41 +146,121 @@ def ready(readiness):
     readiness.wait_ready(opener, base, 120)
 
 
-def enable_web_tls(bundle, staging):
+@contextmanager
+def gateway_lock():
+    # Same directory inode and lock as gateway_tls.replace_tls().
+    fd = os.open(ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("Каталог шлюза не защищён")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def prepare_admin_routes(bundle, staging):
+    """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
-    if settings[-1]:
-        return
-    replacement = config(host, *settings[:-1], tls_web=True, certificate_directory=certificate.parent)
-    candidate = staging / "gateway.conf"
-    candidate.write_text(replacement)
+    old_flags = tuple(settings[5:])
+    old_certificate = leaf_der(protected(certificate).read_bytes())
+    desired = config(host, *settings[:5], tls_web=True, updates_web=True,
+                     certificate_directory=certificate.parent)
+    candidate = staging / "gateway-candidate.conf"
+    candidate.write_text(desired)
     run("nginx", "-t", "-e", "stderr", "-c", str(candidate))
-    for name in TLS_UNITS:
-        path = UNITS / name
-        if path.exists() or path.is_symlink():
-            raise ValueError("Найдена существующая конфигурация веб-загрузки TLS")
-    backup_config = staging / "previous-gateway.conf"
-    backup_config.write_text(old_config)
-    for name in TLS_UNITS:
-        write_file(UNITS / name, (bundle / "deploy" / name).read_bytes(), mode=0o644)
-    run("systemctl", "daemon-reload")
-    run("systemctl", "enable", "--now", TLS_UNITS[1])
-    write_file(ETC / "gateway.conf", candidate.read_bytes())
-    reload_service("otkrytie-gateway.service")
-    wait_for_gateway(host, settings[0], leaf_der(certificate.read_bytes()), None,
-                     path="/_otkrytie/tls", header=("X-Otkrytie-TLS", "1"))
+    unit_bytes = {}
+    new_groups = []
+    for group, enabled in zip(ADMIN_UNITS, old_flags):
+        for name in group:
+            contents = (bundle / "deploy" / name).read_bytes()
+            unit_bytes[name] = contents
+            path = UNITS / name
+            if enabled:
+                if protected(path).read_bytes() != contents:
+                    raise ValueError("Изменён существующий административный unit; требуется отдельная миграция")
+            elif path.exists() or path.is_symlink():
+                raise ValueError("Обнаружен посторонний административный unit")
+        if enabled:
+            run("systemctl", "is-enabled", "--quiet", group[1])
+            run("systemctl", "is-active", "--quiet", group[1])
+        else:
+            new_groups.append(group)
+    (staging / "previous-gateway.conf").write_text(old_config)
+    return {"old_flags": old_flags, "new_groups": tuple(new_groups),
+            "unit_bytes": unit_bytes, "old": old_config.encode("ascii"),
+            "candidate": desired.encode("ascii"), "host": host,
+            "port": settings[0], "certificate": old_certificate,
+            "created_units": set(), "started_groups": set()}
 
 
-def undo_web_tls(staging):
-    old = staging / "previous-gateway.conf"
-    if not old.exists():
-        return
-    write_file(ETC / "gateway.conf", old.read_bytes())
-    reload_service("otkrytie-gateway.service")
-    run("systemctl", "disable", "--now", TLS_UNITS[1], check=False)
-    run("systemctl", "stop", TLS_UNITS[0], check=False)
-    for name in TLS_UNITS:
-        (UNITS / name).unlink(missing_ok=True)
+def stop_admin_group(group):
+    # Stop activation before stopping the process, to prevent old code
+    # being reactivated between current symlink and gateway changes.
+    run("systemctl", "stop", group[1])
+    run("systemctl", "stop", group[0])
+
+
+def quiesce_admin_routes(plan):
+    for group, enabled in zip(ADMIN_UNITS, plan["old_flags"]):
+        if enabled:
+            stop_admin_group(group)
+
+
+def probe_admin_routes(plan, flags):
+    for enabled, path, header in zip(flags, ("/_otkrytie/tls", "/_otkrytie/updates"),
+                                     ("X-Otkrytie-TLS", "X-Otkrytie-Updates")):
+        if enabled:
+            wait_for_gateway(plan["host"], plan["port"], plan["certificate"], None,
+                             path=path, header=(header, "1"))
+
+
+def activate_admin_routes(plan):
+    for group in plan["new_groups"]:
+        for name in group:
+            # Only previously absent, curated units may be created.
+            if (UNITS / name).exists() or (UNITS / name).is_symlink():
+                raise ValueError("Административный unit появился во время обновления")
+            write_file(UNITS / name, plan["unit_bytes"][name], mode=0o644)
+            plan["created_units"].add(name)
     run("systemctl", "daemon-reload")
+    for group in ADMIN_UNITS:
+        if group in plan["new_groups"]:
+            # Include attempted activation: enable may succeed before start fails.
+            plan["started_groups"].add(group)
+            run("systemctl", "enable", "--now", group[1])
+        else:
+            run("systemctl", "start", group[1])
+    write_file(ETC / "gateway.conf", plan["candidate"])
+    reload_service("otkrytie-gateway.service")
+    probe_admin_routes(plan, (True, True))
+
+
+def restore_admin_routes(plan):
+    # Rollback after current points at the previous release. Stop any
+    # candidate processes before reactivating old sockets. Never remove
+    # units which existed before the update.
+    for group, enabled in zip(ADMIN_UNITS, plan["old_flags"]):
+        if enabled:
+            stop_admin_group(group)
+        elif group in plan["started_groups"]:
+            run("systemctl", "disable", "--now", group[1])
+            run("systemctl", "stop", group[0])
+    write_file(ETC / "gateway.conf", plan["old"])
+    for group in plan["new_groups"]:
+        for name in group:
+            path = UNITS / name
+            if name in plan["created_units"] and (path.exists() or path.is_symlink()):
+                if protected(path).read_bytes() != plan["unit_bytes"][name]:
+                    raise ValueError("Неизвестный unit при откате; требуется ручная проверка")
+                path.unlink()
+    run("systemctl", "daemon-reload")
+    for group, enabled in zip(ADMIN_UNITS, plan["old_flags"]):
+        if enabled:
+            run("systemctl", "start", group[1])
+    reload_service("otkrytie-gateway.service")
+    probe_admin_routes(plan, plan["old_flags"])
 
 
 def staged_bundle(stage, version, source):
@@ -238,12 +322,17 @@ def update(args):
             deps.chmod(0o755)
             shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
             root = Path(tempfile.mkdtemp(prefix=f"before-{previous}-", dir=backup_root))
+            admin = prepare_admin_routes(bundle, root) if (boot / "update_status_web.py").exists() else None
             record("started", previous, args.version, root)
+            admin_touched = False
             switched = False
             migration_started = False
             try:
                 run("systemctl", "stop", SERVICE)
                 backup(root)
+                if admin is not None:
+                    admin_touched = True
+                    quiesce_admin_routes(admin)
                 switch_active(target / "app")
                 switched = True
                 run("systemctl", "start", SERVICE)
@@ -254,8 +343,8 @@ def update(args):
                     # Internal maintenance stays on loopback. The request never uses a proxy.
                     run("python3", str(model), "--host", "127.0.0.1", "--port", "13000",
                         "--local-http", "--initial-login", str(args.initial_login))
-                if (boot / "gateway_tls_web.py").exists():
-                    enable_web_tls(bundle, root)
+                if admin is not None:
+                    activate_admin_routes(admin)
                 write_file(ETC / "VERSION", (args.version + "\n").encode(), mode=0o644)
                 record("updated", previous, args.version, root)
             except BaseException:
@@ -263,7 +352,8 @@ def update(args):
                 if switched:
                     switch_active(current)
                 try:
-                    undo_web_tls(root)
+                    if admin_touched:
+                        restore_admin_routes(admin)
                     if migration_started:
                         restore(root)
                     write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
@@ -291,7 +381,7 @@ def main():
         parser.exit(2, "Обновление требует root\n")
     os.umask(0o077)
     try:
-        with install_lock():
+        with install_lock(), gateway_lock():
             update(args)
     except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         sys.exit(f"Обновление завершилось ошибкой: {exc}")

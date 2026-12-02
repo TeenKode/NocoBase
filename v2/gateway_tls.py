@@ -61,7 +61,8 @@ def read_gateway(directory):
     if stat.S_IMODE(cert_dir.lstat().st_mode) & 0o022 or not stat.S_ISDIR(cert_dir.lstat().st_mode):
         raise ValueError("Unprotected gateway certificate directory")
     tls_web = "        location = /_otkrytie/tls {" in rendered
-    settings = int(port), int(upstream), directory, Path(run), bind, tls_web
+    updates_web = "        location = /_otkrytie/updates {" in rendered
+    settings = int(port), int(upstream), directory, Path(run), bind, tls_web, updates_web
     if config(host, *settings, certificate_directory=cert_dir) != rendered:
         raise ValueError("Gateway configuration was manually modified")
     return rendered, host, settings, cert_dir / "tls.crt"

@@ -11,9 +11,17 @@ sudo chown "$(id -u):$(id -g)" "$work"
 pid=''
 unit=''
 gateway_unit=''
+status_fixture=0
 cleanup() {
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
+  if (( status_fixture == 1 )); then
+    sudo systemctl stop otkrytie-update-status.socket otkrytie-update-status.service 2>/dev/null || true
+    sudo rm -f -- /etc/systemd/system/otkrytie-update-status.{socket,service}
+    sudo systemctl daemon-reload
+    # These fixed paths were checked absent on this disposable runner.
+    sudo rm -rf -- /opt/otkrytie /etc/otkrytie /var/lib/otkrytie
+  fi
   if [[ -n "$unit" ]]; then sudo systemctl stop "$unit" 2>/dev/null || true; fi
   # Only this freshly created disposable CI directory, never an install path.
   [[ "$work" == /opt/otkrytie-v2-ci.* ]] && sudo rm -rf -- "$work"
@@ -30,7 +38,7 @@ sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d otkrytie_v2_ci -c 'SHOW server_
 export DB_PASSWORD="$db_password" INIT_ROOT_USERNAME="$root_username" INIT_ROOT_PASSWORD="$root_password"
 export APP_ENV_PATH="$work/runtime.env" STORAGE_PATH="$work/storage"
 python3 "$source_dir/bootstrap-app.py" --app "$work/app" --runtime "$APP_ENV_PATH" \
-  --storage "$STORAGE_PATH" --database otkrytie_v2_ci --db-user otkrytie_v2_ci --port 13002
+  --storage "$STORAGE_PATH" --database otkrytie_v2_ci --db-user otkrytie_v2_ci --port 13000
 cd "$work/app"
 test ! -e .env
 if grep -q '^INIT_ROOT_PASSWORD=' "$APP_ENV_PATH"; then
@@ -42,13 +50,13 @@ start_server() {
   env -u INIT_ROOT_PASSWORD -u DB_PASSWORD setsid yarn start --launch-mode node >"$work/server.log" 2>&1 &
   pid=$!
   for attempt in $(seq 1 120); do
-    if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13002/ -o "$work/index.html"; then
+    if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13000/ -o "$work/index.html"; then
       test -s "$work/index.html"
       kill -0 "$pid"
       local listeners
-      listeners="$(ss -H -ltn 'sport = :13002' | awk '{print $4}')"
-      [[ "$listeners" == '127.0.0.1:13002' ]] || { echo 'Unexpected V2 listener' >&2; return 1; }
-      python3 "$source_dir/api-readiness.py" --port 13002
+      listeners="$(ss -H -ltn 'sport = :13000' | awk '{print $4}')"
+      [[ "$listeners" == '127.0.0.1:13000' ]] || { echo 'Unexpected V2 listener' >&2; return 1; }
+      python3 "$source_dir/api-readiness.py" --port 13000
       return 0
     fi
     kill -0 "$pid" || { echo 'Server exited before readiness' >&2; return 1; }
@@ -65,7 +73,7 @@ kill -- "-$pid"
 wait "$pid" || true
 pid=''
 for attempt in $(seq 1 30); do
-  [[ -z "$(ss -H -ltn 'sport = :13002')" ]] && break
+  [[ -z "$(ss -H -ltn 'sport = :13000')" ]] && break
   sleep 1
 done
 start_server
@@ -75,7 +83,7 @@ kill -- "-$pid"
 wait "$pid" || true
 pid=''
 for attempt in $(seq 1 30); do
-  [[ -z "$(ss -H -ltn 'sport = :13002')" ]] && break
+  [[ -z "$(ss -H -ltn 'sport = :13000')" ]] && break
   sleep 1
 done
 python3 "$source_dir/configure-plugins.py" --app "$PWD"
@@ -98,7 +106,7 @@ sudo systemd-run --unit="$unit" --uid="$(id -u)" --gid="$(id -g)" \
   --working-directory="$PWD" \
   --setenv="PATH=$PATH" --setenv="HOME=$STORAGE_PATH" \
   --setenv="APP_ENV_PATH=$APP_ENV_PATH" --setenv="STORAGE_PATH=$STORAGE_PATH" \
-  --setenv=APP_HOST=127.0.0.1 --setenv=APP_PORT=13002 --setenv=APP_ENV=production \
+  --setenv=APP_HOST=127.0.0.1 --setenv=APP_PORT=13000 --setenv=APP_ENV=production \
   --property=ProtectSystem=strict --property=ProtectHome=yes --property=PrivateTmp=yes \
   --property=NoNewPrivileges=yes --property=UMask=0077 --property=KillMode=control-group \
   --property=CapabilityBoundingSet= \
@@ -106,7 +114,7 @@ sudo systemd-run --unit="$unit" --uid="$(id -u)" --gid="$(id -g)" \
   "$(command -v node)" "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" start --launch-mode node
 ready=0
 for attempt in $(seq 1 120); do
-  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13002/ -o "$work/index.html"; then
+  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13000/ -o "$work/index.html"; then
     test -s "$work/index.html"
     sudo systemctl is-active --quiet "$unit"
     ready=1
@@ -120,15 +128,35 @@ for attempt in $(seq 1 120); do
   sleep 2
 done
 [[ "$ready" == 1 ]] || { echo 'Restricted systemd service readiness timeout' >&2; exit 1; }
-[[ "$(ss -H -ltn 'sport = :13002' | awk '{print $4}')" == '127.0.0.1:13002' ]]
-python3 "$source_dir/api-readiness.py" --port 13002
+[[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == '127.0.0.1:13000' ]]
+python3 "$source_dir/api-readiness.py" --port 13000
 python3 "$source_dir/test-native-api.py" --verify-restart
 echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
+# Only the diagnostics filesystem is synthetic; the HTTP endpoint, ACL and
+# production service/socket are real. No second application or container.
+for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
+  /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
+  /run/otkrytie-update-status.sock; do
+  [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
+done
+export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
+[[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+status_fixture=1
+sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
+printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
+sudo chmod 0644 /etc/otkrytie/VERSION
+sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-status.{service,socket} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start otkrytie-update-status.socket
+sudo test -S /run/otkrytie-update-status.sock
+[[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-status.sock)" == '660 root www-data' ]]
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
-sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13002 \
-  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1
+sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \
+  --directory "$work/gateway" --run "$work/nginx-run" --bind 127.0.0.1 --updates-web
 sudo nginx -e stderr -t -c "$work/gateway/gateway.conf"
 gateway_unit=otkrytie-v2-gateway-smoke.service
 sudo systemd-run --unit="$gateway_unit" --property=ProtectSystem=strict \
@@ -168,6 +196,15 @@ replace_tls(work / "gateway", certificate, work / "replacement.key", certificate
             None, lambda: reload_service(sys.argv[3]))
 PYTHON
 NOCOBASE_TEST_HTTPS_CA="$work/replacement.crt" python3 "$source_dir/test-native-api.py" --verify-restart
+# Real certificate rotation must preserve the status socket route.
+curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 10 -fsS \
+  -D "$work/status-headers" https://127.0.0.1:18443/_otkrytie/updates -o "$work/status-page"
+grep -Fi 'X-Otkrytie-Updates: 1' "$work/status-headers"
+grep -F 'id="login"' "$work/status-page"
+[[ "$(curl --noproxy '*' --cacert "$work/replacement.crt" --max-time 10 -s -o /dev/null -w '%{http_code}' \
+  -X POST -H 'Origin: https://127.0.0.1:18443' https://127.0.0.1:18443/_otkrytie/updates/status)" == 403 ]]
+sudo systemctl is-active --quiet otkrytie-update-status.service
+echo 'Verified actual systemd status socket and HTTPS route after TLS rotation'
 echo 'Verified TLS replacement, native authentication and persisted API records'
 sudo systemctl stop "$gateway_unit"
 gateway_unit=''

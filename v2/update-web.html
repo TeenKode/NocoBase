@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Обновления · Открытие</title>
+<link rel="stylesheet" href="/_otkrytie/updates/style.css">
+<script defer src="/_otkrytie/updates/client.js"></script>
+</head>
+<body>
+<main>
+  <header><div><p class="eyebrow">ЦЕНТР ОБРАЗОВАНИЯ «ОТКРЫТИЕ»</p><h1>Обновления и диагностика</h1></div><a href="/">В NocoBase</a></header>
+  <section id="login-panel" aria-labelledby="login-title">
+    <h2 id="login-title">Вход администратора</h2>
+    <p>Для просмотра сведений требуется действующая роль root. Система пока работает в режиме просмотра.</p>
+    <form id="login">
+      <label>Логин<input name="account" autocomplete="username" required></label>
+      <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Войти</button>
+    </form>
+  </section>
+  <p id="message" role="status" aria-live="polite"></p>
+  <section id="dashboard" hidden>
+    <div class="toolbar"><h2>Состояние системы</h2><div><button id="refresh">Обновить сведения</button><button id="logout" class="secondary">Выйти</button></div></div>
+    <div class="tiles">
+      <article><h3>Установленная версия</h3><p class="metric" id="version">—</p><p id="consistency">—</p></article>
+      <article><h3>Канал обновлений</h3><p class="metric">Preview</p><p>Stable отключён. Установка из браузера ещё недоступна.</p></article>
+      <article><h3>Последняя проверка</h3><p id="checked">—</p><p>Проверка локального состояния не требует интернета.</p></article>
+    </div>
+    <div class="tiles">
+      <article><h3>Службы</h3><dl id="services"></dl></article>
+      <article><h3>Дисковое пространство</h3><dl id="disk"></dl><p>Разделы приложения и данных могут находиться на одном диске.</p></article>
+    </div>
+    <article class="release"><div class="toolbar"><h3>Доступный выпуск Preview</h3><button id="check-release">Проверить релизы</button></div><p id="release-state">Проверка не выполнялась.</p><p id="release-version" class="metric"></p><p id="release-checked"></p><pre id="release-notes"></pre><p>Данные GitHub справочные. Подпись и совместимость не проверены. Установка из панели отключена.</p></article>
+    <article><h3>История обновлений</h3><p id="history-message"></p><div class="table-wrap"><table><thead><tr><th>Время</th><th>Событие</th><th>Версии</th></tr></thead><tbody id="history"></tbody></table></div><p>До 30 последних записей. Пути резервных копий и сырой журнал не отображаются.</p></article>
+  </section>
+</main>
+</body>
+</html>

@@ -67,11 +67,19 @@ app="$app_root/app"
 started=0
 gateway_started=0
 tls_started=0
+updates_started=0
 success=0
 cleanup() {
   local rc=$?
   if (( success == 0 )); then
-    if (( tls_started == 1 )); then systemctl disable --now otkrytie-tls.socket >/dev/null 2>&1 || true; fi
+    if (( updates_started == 1 )); then
+      systemctl disable --now otkrytie-update-status.socket >/dev/null 2>&1 || true
+      systemctl stop otkrytie-update-status.service >/dev/null 2>&1 || true
+    fi
+    if (( tls_started == 1 )); then
+      systemctl disable --now otkrytie-tls.socket >/dev/null 2>&1 || true
+      systemctl stop otkrytie-tls.service >/dev/null 2>&1 || true
+    fi
     if (( gateway_started == 1 )); then systemctl disable --now otkrytie-gateway.service >/dev/null 2>&1 || true; fi
     if (( started == 1 )); then systemctl disable --now otkrytie.service >/dev/null 2>&1 || true; fi
     echo 'Preview install incomplete; created state retained. Do not retry on this host without review.' >&2
@@ -86,7 +94,7 @@ install -d -m 0750 -o otkrytie -g otkrytie "$app_root" /var/lib/otkrytie
 install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js} /opt/otkrytie/bootstrap/
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css} /opt/otkrytie/bootstrap/
 install -d -m 0755 "$app_root/bootstrap"
 cp -a /opt/otkrytie/bootstrap/. "$app_root/bootstrap/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS} /opt/otkrytie/bootstrap/dependencies/
@@ -117,7 +125,7 @@ chown root:otkrytie /etc/otkrytie
 chmod 0750 /etc/otkrytie
 ln -s "$app" /opt/otkrytie/current
 install -m 0644 "$here/v2/deploy/otkrytie.service" /etc/systemd/system/otkrytie.service
-install -m 0644 "$here/deploy/"{otkrytie-gateway.service,otkrytie-tls.service,otkrytie-tls.socket} /etc/systemd/system/
+install -m 0644 "$here/deploy/"{otkrytie-gateway.service,otkrytie-tls.service,otkrytie-tls.socket,otkrytie-update-status.service,otkrytie-update-status.socket} /etc/systemd/system/
 systemctl daemon-reload
 started=1
 systemctl enable --now otkrytie.service
@@ -129,9 +137,11 @@ done
 [[ "$ready" == 1 ]]
 python3 "$here/v2/api-readiness.py" --port 13000
 [[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == 127.0.0.1:13000 ]]
-python3 "$here/v2/gateway.py" --host "$public_ip" --tls-web
+python3 "$here/v2/gateway.py" --host "$public_ip" --tls-web --updates-web
 tls_started=1
 systemctl enable --now otkrytie-tls.socket
+updates_started=1
+systemctl enable --now otkrytie-update-status.socket
 gateway_started=1
 systemctl enable --now otkrytie-gateway.service
 curl --noproxy '*' --cacert /etc/otkrytie/tls.crt --retry 5 --retry-connrefused --retry-delay 1 --max-time 10 -fsS "https://$public_ip/" >/dev/null
@@ -140,10 +150,21 @@ printf 'Настраиваем школьные реестры…\n'
 python3 "$here/v2/school-model.py" --host "$public_ip"
 printf '%s\n' "$version" > /etc/otkrytie/VERSION
 chmod 0644 /etc/otkrytie/VERSION
+# Verify the actual dedicated socket, not a fallback NocoBase HTML page.
+python3 - "$here/v2" "$public_ip" <<'PYTHON_STATUS'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from gateway_tls import leaf_der, wait_for_gateway
+certificate = leaf_der(Path("/etc/otkrytie/tls.crt").read_bytes())
+wait_for_gateway(sys.argv[2], 443, certificate, None, path="/_otkrytie/updates",
+                 header=("X-Otkrytie-Updates", "1"))
+PYTHON_STATUS
 success=1
 printf '\nNocoBase «Открытие» %s установлен.\n' "$version"
 printf 'Вход в систему: https://%s/\nЛогин администратора: %s\n' "$public_ip" "$admin_user"
 printf 'Данные для первого входа: sudo cat /etc/otkrytie/initial-login.txt\n'
 printf 'Сертификат для доверия в браузере: /etc/otkrytie/tls.crt\n'
 printf 'Веб-загрузка сертификата: https://%s/_otkrytie/tls\n' "$public_ip"
+printf 'Панель диагностики обновлений: https://%s/_otkrytie/updates\n' "$public_ip"
 printf 'Состояние служб: systemctl status otkrytie otkrytie-gateway postgresql\n'

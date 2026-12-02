@@ -71,6 +71,35 @@ class GatewayTlsTests(unittest.TestCase):
         self.assertEqual(current.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(current.with_name("tls.key").stat().st_mode & 0o777, 0o600)
 
+    def test_old_and_new_gateway_configs_roundtrip(self):
+        for tls_web, updates_web in ((False, False), (True, False), (False, True), (True, True)):
+            rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
+                                      Path("/run/test"), "127.0.0.1", tls_web, updates_web)
+            self.configuration.write_text(rendered)
+            old, host, settings, cert = tls.read_gateway(self.directory)
+            self.assertEqual(old, rendered)
+            self.assertEqual(settings[5:], (tls_web, updates_web))
+            self.assertEqual(gateway.config(host, *settings, certificate_directory=cert.parent), rendered)
+        self.configuration.write_text(rendered.replace("proxy_read_timeout 40s;", "proxy_read_timeout 99s;", 1))
+        with self.assertRaisesRegex(ValueError, "manually modified"):
+            tls.read_gateway(self.directory)
+
+    def test_tls_replacement_retains_update_routes(self):
+        rendered = gateway.config("127.0.0.1", 18443, 13002, self.directory,
+                                  Path("/run/test"), "127.0.0.1", True, True)
+        self.configuration.write_text(rendered)
+        command = tls.command
+        with patch.object(tls, "command", side_effect=lambda *args, **kw: (
+            b"" if args[0] == "nginx" else command(*args, **kw)
+        )), patch.object(tls, "wait_for_gateway"):
+            self.replace(Mock(), "school.example.test")
+        actual, host, settings, cert = tls.read_gateway(self.directory)
+        self.assertEqual(host, "school.example.test")
+        self.assertEqual(settings[5:], (True, True))
+        self.assertEqual(actual.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), 5)
+        self.assertIn("proxy_set_header X-Otkrytie-Origin https://school.example.test:18443;", actual)
+        self.assertEqual(cert.read_bytes(), self.certificate.read_bytes())
+
     def test_probe_failure_restores_configuration(self):
         command = tls.command
         with patch.object(tls, "command", side_effect=lambda *args, **kw: (
