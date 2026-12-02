@@ -152,3 +152,6 @@ UPD-04 follow-up: CI №105 SUCCESS, PR #32 merged, all eight injected interrupt
 
 
 UPD-03 follow-up: prepare broker verification bound to exact published preview ZIP size/SHA-256 and repeat metadata selection after signature/compatibility checks; reject changed or missing evidence and dangling failed-storage links. No apply admission, production delivery or web route yet. CI pending.
+
+
+UPD-03 follow-up: CI-only dedicated verification HTTP bridge and socket/service prepared; native ACL before/after, exact version and Origin, bounded broker response, no apply. Separate worker keeps status available during verification. Native unauthorized/socket tests and HTTP regressions prepared; new CI pending. HTTPS/UI and signed deployment integration remain open.
