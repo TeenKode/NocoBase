@@ -48,18 +48,19 @@ class SelectorTests(unittest.TestCase):
                 select_release(items)
 
     def test_download_bound_matches_verifier(self):
-        verifier = runpy.run_path(str(Path(__file__).with_name('install-signed-preview.py')))
-        limit = int(re.search(r'^archive_max_bytes=(\d+)
-        self.assertIn("verifier_version=0.1.0", script)
-        self.assertIn("verifier_sha256=5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73", script)
-        self.assertIn('bash "$stage/launcher.sh" "$mode" "$stage/artifact.zip" "$version" "$fingerprint"', script)
-
-
-if __name__ == "__main__":
-    unittest.main()
-, script, re.MULTILINE).group(1))
-        self.assertEqual(limit, verifier['MAX_ARCHIVE'] + 1024**2)
+        verifier = runpy.run_path(str(Path(__file__).with_name("install-signed-preview.py")))
+        limit = int(re.search(r"^archive_max_bytes=(\d+)$", script, re.MULTILINE).group(1))
+        self.assertEqual(limit, verifier["MAX_ARCHIVE"] + 1024**2)
         self.assertIn('artifact.zip "$archive_max_bytes"', script)
+
+    def test_api_authentication_is_scoped(self):
+        api = script.split("download_metadata() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("https://api.github.com/repos/TeenKode/NocoBase/releases?", api)
+        self.assertIn("--header @-", api)
+        self.assertNotIn("--location", api)
+        self.assertIn("unset OTKRYTIE_RELEASE_API_TOKEN", script)
+        self.assertNotIn("api_token", script.split("download() {", 1)[1].split("\n}", 1)[0])
+        self.assertIn("unset api_token", script)
 
     def test_verifier_is_independently_pinned(self):
         self.assertIn("verifier_version=0.1.0", script)

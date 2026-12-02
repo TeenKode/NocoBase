@@ -9,6 +9,12 @@ mode="${1:---install}"
   echo 'Usage: bash install.sh [--verify-only]' >&2
   exit 2
 }
+# Optional read-only token for CI metadata checks, never for installation.
+api_token=""
+if [[ "$mode" == --verify-only ]]; then
+  api_token="${OTKRYTIE_RELEASE_API_TOKEN:-}"
+fi
+unset OTKRYTIE_RELEASE_API_TOKEN
 fingerprint=27a90f6c5774d4a601499b493dd4a72d1e22d76dc82617fc53cfa5979ca38516
 base=https://github.com/TeenKode/NocoBase/releases/download
 # Trusted verifier anchor. Future compatible ZIPs are verified with this launcher.
@@ -44,18 +50,39 @@ download() {
     --connect-timeout 20 --max-time 600 --retry 2 --max-filesize "$3" \
     "$1" -o "$stage/$2"
 }
+# Metadata requests use a fixed host, no redirects and no token in argv.
+download_metadata() {
+  local page="$1" output="$2"
+  local url="https://api.github.com/repos/TeenKode/NocoBase/releases?per_page=100&page=$page"
+  local -a args=( -q --fail --silent --show-error --proto '=https'
+    --connect-timeout 20 --max-time 90 --retry 2 --max-filesize 16777216
+    --header 'Accept: application/vnd.github+json' --header 'X-GitHub-Api-Version: 2022-11-28'
+    "$url" -o "$stage/$output" )
+  if [[ -n "$api_token" ]]; then
+    [[ "$api_token" =~ ^[A-Za-z0-9_]+$ ]] || {
+      echo 'Invalid release API token format' >&2; return 1;
+    }
+    printf 'Authorization: Bearer %s\n' "$api_token" | curl "${args[@]}" --header @-
+  else
+    curl "${args[@]}"
+  fi
+}
 # Metadata is inert; it may select only an exact version and a transport checksum.
 # The Ed25519 key and executable verifier are never taken from that metadata.
 command -v python3 >/dev/null || { echo 'Python 3 is required for --verify-only' >&2; exit 1; }
 pages=()
 for page in $(seq 1 10); do
   name="releases-$page.json"
-  download "https://api.github.com/repos/TeenKode/NocoBase/releases?per_page=100&page=$page" "$name" 16777216
+  if ! download_metadata "$page" "$name"; then
+    echo 'Cannot read release inventory. GitHub API may be rate-limited; retry later or use the verified command from the explicit release page.' >&2
+    exit 1
+  fi
   pages+=("$stage/$name")
   count="$(python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); assert isinstance(x,list) and len(x)<=100; print(len(x))' "$stage/$name")"
   if (( count < 100 )); then break; fi
   if (( page == 10 )); then echo 'Release inventory exceeds supported page limit' >&2; exit 1; fi
 done
+unset api_token
 selection="$(python3 -I - "${pages[@]}" <<'PY_RELEASE_SELECTOR'
 import json
 import re

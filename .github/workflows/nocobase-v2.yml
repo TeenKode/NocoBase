@@ -25,7 +25,10 @@ jobs:
           bash -n install.sh
           python3 v2/test-universal-install.py
           sha256sum install.sh
-          bash install.sh --verify-only
+      - name: Verify universal bootstrap against published releases
+        env:
+          OTKRYTIE_RELEASE_API_TOKEN: ${{ github.token }}
+        run: bash install.sh --verify-only
   native-v2:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -45,6 +48,7 @@ jobs:
           python3 v2/test-plugin-profile.py
           python3 v2/test-locked-dependencies.py
           python3 v2/test-dependency-footprint.py
+          python3 v2/test-universal-install.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
           python3 v2/test-gateway-tls.py
