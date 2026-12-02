@@ -1,0 +1,80 @@
+name: Publish verified 0.0.5 test prerelease
+on:
+  push:
+    branches: [release/preview-0.0.5]
+    paths: ['.github/workflows/publish-preview-005.yml']
+permissions: {}
+concurrency:
+  group: publish-preview-005
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'TeenKode/NocoBase' && github.ref == 'refs/heads/release/preview-0.0.5'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: ac825bdf57c6528dbae203e46c30427768197635
+      RUN_ID: '46832148628'
+      EXPECTED_FINGERPRINT: 27a90f6c5774d4a601499b493dd4a72d1e22d76dc82617fc53cfa5979ca38516
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ac825bdf57c6528dbae203e46c30427768197635
+          persist-credentials: false
+      - name: Confirm successful exact main build and no existing tag
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" | jq -e '[.jobs[] | select((.name == "native-v2" or .name == "sign-preview") and .conclusion == "success")] | length == 2'
+          if gh release view v0.0.5 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo 'Release already exists; refusing replacement'; exit 1; fi
+          test -z "$(git ls-remote --tags origin refs/tags/v0.0.5)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-signed-preview
+          run-id: 46832148628
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/signed
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-preview-launcher
+          run-id: 46832148628
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/launcher
+      - name: Verify signed content and exact launcher
+        run: |
+          set -euo pipefail
+          signed="$RUNNER_TEMP/signed"
+          launcher="$RUNNER_TEMP/launcher/install-preview.sh"
+          echo "3e7ebe85672b97373c1ef84a4e048c3cabcdd57a41449a7555e8674c2b2fea6c  $launcher" | sha256sum -c -
+          python3 v2/install-signed-preview.py --directory "$signed" --public-key "$signed/release.pub" --version 0.0.5 --fingerprint "$EXPECTED_FINGERPRINT"
+          mkdir "$RUNNER_TEMP/delivery"
+          python3 - <<'PY'
+          import os, zipfile, shutil
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          signed = root / "signed"
+          names = {"otkrytie-0.0.5-preview.tar.gz", "release.pub", "SHA256SUMS", "SHA256SUMS.sig"}
+          assert {p.name for p in signed.iterdir()} == names
+          with zipfile.ZipFile(root / "delivery/otkrytie-0.0.5-signed.zip", "x", compression=zipfile.ZIP_STORED) as z:
+              for name in sorted(names):
+                  p = signed / name
+                  assert p.is_file() and not p.is_symlink()
+                  z.write(p, name)
+          shutil.copyfile(root / "launcher/install-preview.sh", root / "delivery/otkrytie-0.0.5-install.sh")
+          PY
+          cd "$RUNNER_TEMP/delivery"
+          bash otkrytie-0.0.5-install.sh --verify-only otkrytie-0.0.5-signed.zip 0.0.5 "$EXPECTED_FINGERPRINT"
+          sha256sum otkrytie-0.0.5-install.sh otkrytie-0.0.5-signed.zip > DELIVERY.SHA256SUMS
+      - name: Publish test-only prerelease, never replace assets
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/delivery"
+          gh release create v0.0.5 otkrytie-0.0.5-install.sh otkrytie-0.0.5-signed.zip DELIVERY.SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --prerelease --latest=false \
+            --title '0.0.5 — испытательный pre-release' \
+            --notes 'Подписанная сборка CI №11 (46832148628), NocoBase 2.2.53 Community. Только чистый тестовый непривилегированный Debian 13 LXC без Docker и реальные данные не загружать. Полная установка LXC, лицензионная проверка распространяемых компонентов, школьные реестры, обновления и загрузка сертификатов ещё не приняты. Launcher SHA-256: 3e7ebe85672b97373c1ef84a4e048c3cabcdd57a41449a7555e8674c2b2fea6c. Независимо доверенный Ed25519 fingerprint: 27a90f6c5774d4a601499b493dd4a72d1e22d76dc82617fc53cfa5979ca38516. Не production-релиз.'
+          gh release view v0.0.5 --repo "$GITHUB_REPOSITORY" --json isPrerelease,tagName,assets,url
