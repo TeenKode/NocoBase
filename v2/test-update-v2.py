@@ -689,6 +689,11 @@ class UpdateTests(unittest.TestCase):
                 switch.assert_not_called()
 
     def test_terminal_recovery_never_restores_data(self):
+        for app_active in (True, False):
+            with self.subTest(app_active=app_active):
+                self.exercise_terminal_recovery(app_active)
+
+    def exercise_terminal_recovery(self, app_active):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             from gateway import config
             from maintenance_gateway import render
@@ -711,7 +716,9 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
-            run = stack.enter_context(patch.object(updater, "run", side_effect=lambda *args, **kw: SimpleNamespace(returncode=0 if args[-1] == updater.SERVICE else 1)))
+            run = stack.enter_context(patch.object(updater, "run", side_effect=lambda *args, **kw: SimpleNamespace(returncode=0 if app_active and args[-1] == updater.SERVICE else 1)))
+            verify = stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+            start = stack.enter_context(patch.object(updater, "start_with_permit"))
             stack.enter_context(patch.object(updater, "ready"))
             stack.enter_context(patch.object(updater, "wait_for_gateway"))
             restore = stack.enter_context(patch.object(updater, "restore"))
@@ -739,7 +746,14 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((root / "current").resolve(), active)
             restore.assert_not_called()
             self.assertTrue(all(c.args[-1] in (updater.GATEWAY, updater.SERVICE) for c in run.call_args_list))
-            self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+            if app_active:
+                verify.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
+            else:
+                verify.assert_called_once_with()
+                start.assert_called_once_with(updater.issue_start_permit)
+                self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
 
     def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
