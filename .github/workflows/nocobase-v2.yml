@@ -22,6 +22,10 @@ jobs:
           bash -n v2/install.sh
           sha256sum v2/install.sh
           bash v2/install.sh --verify-only
+          bash -n install.sh
+          python3 v2/test-universal-install.py
+          sha256sum install.sh
+          bash install.sh --verify-only
   native-v2:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -123,6 +127,10 @@ jobs:
           python3 v2/pack-delivery.py --signed "$keydir/signed" --launcher "$RUNNER_TEMP/preview-launcher/install-preview.sh" --output "$keydir/delivery" --version "$version"
           (cd "$keydir/delivery" && sha256sum --strict -c DELIVERY.SHA256SUMS)
           bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$fp"
+          # The universal bootstrap uses this separately trusted verifier for every compatible release.
+          curl -q -fsSL --proto "=https" --proto-redir "=https" --connect-timeout 20 --max-time 90 --max-filesize 1048576 https://github.com/TeenKode/NocoBase/releases/download/v0.1.0/otkrytie-0.1.0-install.sh -o "$keydir/universal-verifier.sh"
+          printf "%s  %s\n" 5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73 "$keydir/universal-verifier.sh" | sha256sum --strict -c -
+          bash "$keydir/universal-verifier.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$fp"
           if bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$(printf '%064d' 0)"; then
             echo 'Untrusted fingerprint accepted' >&2; exit 1
           fi
@@ -224,65 +232,8 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  accept-debian-lxc:
-    needs: native-v2
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: otkrytie-v2-preview
-          path: ${{ runner.temp }}/lxc-bundle
-      - uses: actions/download-artifact@v4
-        with:
-          name: otkrytie-preview-launcher
-          path: ${{ runner.temp }}/lxc-launcher
-      - name: Prepare unprivileged Debian LXC runner
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends incus iptables dnsmasq-base python3-pexpect
-          sudo systemctl start incus.service
-          sudo incus admin waitready --timeout=30
-          sudo incus admin init --preseed <<'PRESEED'
-          config:
-            images.auto_update_interval: "0"
-          networks:
-          - name: incusbr0
-            type: bridge
-            config:
-              ipv4.address: auto
-              ipv4.nat: "true"
-              ipv6.address: none
-          storage_pools:
-          - name: default
-            driver: dir
-          profiles:
-          - name: default
-            devices:
-              eth0:
-                name: eth0
-                network: incusbr0
-                type: nic
-              root:
-                path: /
-                pool: default
-                type: disk
-          PRESEED
-          egress="$(ip -4 route show default | awk 'NR==1 {print $5}')"
-          test -n "$egress"
-          sudo sysctl -w net.ipv4.ip_forward=1
-          # The hosted image can have a DROP forwarding policy from Docker.
-          # The disposable LXC only needs outbound NAT and established replies.
-          sudo iptables -I FORWARD 1 -i incusbr0 -o "$egress" -j ACCEPT
-          sudo iptables -I FORWARD 2 -i "$egress" -o incusbr0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-      - name: Verify signed installation and restart in Debian 13 LXC
-        run: bash v2/accept-release-ci.sh "$RUNNER_TEMP/lxc-bundle" "$RUNNER_TEMP/lxc-launcher/install-preview.sh"
-
   publish-preview:
-    needs: [accept-debian-lxc, sign-preview, verify-published-preview]
+    needs: [native-v2, sign-preview, verify-published-preview]
     if: github.repository == 'TeenKode/NocoBase' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -334,6 +285,7 @@ jobs:
           digest="$(sha256sum "$launcher" | cut -d' ' -f1)"
           {
             echo 'Тестовый выпуск для чистого непривилегированного Debian 13 amd64 LXC. Используйте синтетические данные.'
+            echo 'CI: нативные тесты и проверка подписи. Приёмка на Proxmox выполняется отдельно; LXC не создаётся в CI.'
             echo
             echo 'Выполните от root. Во время установки задайте логин и пароль администратора.'
             echo

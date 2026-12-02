@@ -23,3 +23,7 @@ Workflow Native V2 validation: job sign-preview только для main push/wo
 python3 v2/install-signed-preview.py --directory /path/to/signed-preview --public-key /root/nocobase-signing/public.pem --fingerprint "$(cat /root/nocobase-signing/fingerprint.txt)" --version 0.0.3
 ```
 Без --install проверка ничего не устанавливает. Не запускать на рабочем LXC до приёмки.
+
+## Действующий порядок публикации
+
+Начиная с изменения CI после 0.1.0, автоматическая публикация тестовых pre-release требует успешных native-v2, verify-published-preview и sign-preview. По решению владельца установка в LXC/Incus не является этапом GitHub Actions. Проверка фактического развёртывания на Proxmox и допуск к реальным ПДн остаются отдельными критериями.
