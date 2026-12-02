@@ -2,7 +2,8 @@
 
 Never executes on a user installation. The stopped synthetic CI database is
 read only. A random rehearsal database is created, verified and removed.
-No real school data, no application version switch or database rename.
+No real school data or application version switch. Separate synthetic fixture
+DBs exercise real rename/reconciliation after injected journal interruptions.
 """
 import importlib.util
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+from unittest.mock import patch
 
 SOURCE = "otkrytie_v2_ci"
 ROLE = SOURCE
@@ -134,6 +136,153 @@ def rehearsal(work):
     updater.verify_backup(backup, marker)
 
 
+
+class InjectedInterruption(Exception):
+    """Simulate loss of control after a mutation, before its durable ack."""
+
+
+def require_disposable_restore_names():
+    # Production updater uses fixed DB names. On the hosted runner only,
+    # reserve those names after proving that none of them exists.
+    names = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
+               "SELECT datname FROM pg_database WHERE datname IN "
+               "('otkrytie','otkrytie_restore','otkrytie_failed')")
+    role = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
+              "SELECT rolname FROM pg_roles WHERE rolname='otkrytie'")
+    if names.strip() or role.strip():
+        raise ValueError("Fixed restore fixture names already exist")
+
+
+def cleanup_restore_fixture():
+    # Only databases owned by the newly created fixture role may be removed.
+    # Never force-drop, terminate sessions, or delete unknown resources.
+    rows = pg("psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c",
+              "SELECT datname, pg_get_userbyid(datdba) FROM pg_database WHERE datname IN "
+              "('otkrytie','otkrytie_restore','otkrytie_failed')")
+    names = []
+    for row in rows.decode("ascii").splitlines():
+        name, sep, owner = row.partition("|")
+        if not sep or name not in updater.RESTORE_DATABASES or owner != "otkrytie":
+            raise ValueError("Unknown restore fixture database; cleanup refused")
+        names.append(name)
+    for name in names:
+        pg("dropdb", name)
+    pg("dropuser", "otkrytie")
+
+
+def interruption_scenario(work, failure_phase, boundary, expected_first):
+    work.mkdir(mode=0o700)
+    etc, data, backup = (work / name for name in ("etc", "data", "backup"))
+    for directory in (etc, data, backup):
+        directory.mkdir(mode=0o700)
+    storage = data / "storage"
+    storage.mkdir()
+    original = b"original synthetic attachment\n"
+    changed = b"changed synthetic attachment\n"
+    (storage / "example.txt").write_bytes(original)
+    require_disposable_restore_names()
+    pg("createuser", "--no-login", "--no-superuser", "--no-createdb", "--no-createrole", "otkrytie")
+    try:
+        pg("createdb", "--template=template0", "--encoding=UTF8", "--owner=otkrytie", "otkrytie")
+        pg("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie", "-c",
+           "SET ROLE otkrytie; CREATE TABLE fixture (id integer PRIMARY KEY, value text); "
+           "INSERT INTO fixture VALUES (1,'original');")
+        with patch.object(updater, "ETC", etc), patch.object(updater, "DATA", data):
+            store = updater.OperationStore(etc)
+            operation = store.begin("0.1.0", "0.1.2", b"old", b"new")
+            (backup / "operation-id").write_text(operation + "\n", encoding="ascii")
+            store.advance(operation, "prepared", "isolated")
+            updater.backup(backup)
+            updater.seal_backup(backup, store.read())
+            store.advance(operation, "isolated", "backed_up")
+            store.advance(operation, "backed_up", "migrating")
+            pg("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie", "-c",
+               "UPDATE fixture SET value='changed' WHERE id=1")
+            (storage / "example.txt").write_bytes(changed)
+            store.advance(operation, "migrating", "rolling_back")
+            real_advance = updater.advance_restore
+            def interrupt(directory, marker, expected, phase):
+                if phase == failure_phase and boundary == "before":
+                    raise InjectedInterruption(phase)
+                result = real_advance(directory, marker, expected, phase)
+                if phase == failure_phase and boundary == "after":
+                    raise InjectedInterruption(phase)
+                return result
+            with patch.object(updater, "advance_restore", side_effect=interrupt):
+                try:
+                    updater.restore(backup)
+                except InjectedInterruption:
+                    pass
+                else:
+                    raise ValueError("Expected restore interruption did not occur")
+            store.advance(operation, "rolling_back", "rollback_failed")
+            marker = store.read()
+            captured = updater.read_restore_identity(backup, marker)
+            actions = []
+            for _ in range(len(updater.RESTORE_RECONCILIATION) + 1):
+                updater.verify_backup(backup, marker)
+                progress = updater.restore_state(backup, marker)
+                resources = updater.inspect_restore_resources(backup, marker)
+                plan = updater.plan_restore_reconciliation(
+                    marker, integrity="verified",
+                    progress={"availability": "available", "phase": progress["phase"]},
+                    resources=resources, installed="0.1.0", active="0.1.0",
+                    gateway_matches=["previous_blocked"])
+                action = plan["next_step"]
+                if plan["assessment"] != "explicit_reconciliation_candidate" or action is None:
+                    raise ValueError("Interrupted restore evidence was not reconciled")
+                actions.append(action)
+                result = updater.apply_restore_reconciliation_step(backup, marker, progress, resources, action)
+                if result.get("next_step") == "complete_rollback":
+                    break
+            else:
+                raise ValueError("Restore reconciliation did not terminate")
+            if actions[0] != expected_first or len(actions) != len(set(actions)):
+                raise ValueError("Unexpected or repeated reconciliation action")
+            if actions[-1] != "verify_rollback_start_readiness":
+                raise ValueError("Restore readiness was not verified")
+            if updater.restore_state(backup, marker)["phase"] != "complete":
+                raise ValueError("Restore journal incomplete")
+            if store.read() != marker:
+                raise ValueError("Reconciliation modified the operation marker")
+            if updater.read_restore_identity(backup, marker) != captured:
+                raise ValueError("Reconciliation modified captured resource identities")
+            observed = updater.observe_restore_resources(operation)
+            if observed["databases"] != dict(zip(updater.RESTORE_DATABASES,
+                    (captured["restored_database"], None, captured["old_database"]))):
+                raise ValueError("Final database OIDs differ from captured identity")
+            if observed["storage"] != {"live": captured["restored_storage"],
+                    "failed": captured["old_storage"], "staged": None}:
+                raise ValueError("Final storage identities differ from captured identity")
+            actual = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie",
+                        "-c", "SELECT id,value FROM fixture ORDER BY id")
+            failed = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie_failed",
+                        "-c", "SELECT id,value FROM fixture ORDER BY id")
+            if actual.strip() != b"1|original" or failed.strip() != b"1|changed":
+                raise ValueError("Reconciled database contents differ")
+            if ((data / "storage/example.txt").read_bytes() != original
+                    or (data / "storage.failed/example.txt").read_bytes() != changed
+                    or (data.parent / (".otkrytie-restore-" + operation)).exists()):
+                raise ValueError("Reconciled storage contents or staging differ")
+            updater.verify_backup(backup, marker)
+            print("Verified native restore interruption: " + boundary + " " + failure_phase, flush=True)
+    finally:
+        cleanup_restore_fixture()
+
+
+def rehearse_interrupted_restore(work):
+    for index, (phase, boundary, action) in enumerate((
+            ("database_switch_pending", "before", "record_database_switch_intent"),
+            ("database_switch_pending", "after", "switch_database"),
+            ("database_switched", "before", "acknowledge_database_switch"),
+            ("storage_move_pending", "after", "move_old_storage"),
+            ("storage_moved", "before", "acknowledge_storage_move"),
+            ("storage_install_pending", "after", "install_restored_storage"),
+            ("storage_installed", "before", "acknowledge_storage_install"),
+            ("complete", "before", "finalize_staging"))):
+        interruption_scenario(work / ("interrupt-" + str(index)), phase, boundary, action)
+
+
 def main():
     if (os.geteuid() != 0 or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
@@ -141,10 +290,17 @@ def main():
     os.umask(0o077)
     try:
         with tempfile.TemporaryDirectory(prefix=".otkrytie-rehearsal-", dir="/root") as directory:
-            rehearsal(Path(directory))
+            work = Path(directory)
+            rehearsal(work)
+            original_schema = schema(SOURCE)
+            original_inventory = inventory(SOURCE, work)
+            rehearse_interrupted_restore(work)
+            if schema(SOURCE) != original_schema or inventory(SOURCE, work) != original_inventory:
+                raise ValueError("Synthetic NocoBase source changed during interrupted restore rehearsal")
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
-        raise SystemExit("Native backup rehearsal failed; no source database replacement") from None
+        raise SystemExit("Native backup or interrupted restore rehearsal failed; inspect synthetic fixture") from None
     print("Verified native backup rehearsal: schema, row fingerprints, sequences, synthetic attachments and unchanged source", flush=True)
+    print("Verified interrupted restore with real PostgreSQL renames and directory identities; no application startup", flush=True)
 
 
 if __name__ == "__main__":
