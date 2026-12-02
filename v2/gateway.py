@@ -24,11 +24,12 @@ def nginx_path(path):
         raise ValueError("Unsafe nginx path")
     return str(path)
 
-def config(host, port, upstream, directory, run, bind):
+def config(host, port, upstream, directory, run, bind, certificate_directory=None):
     name, _ = authority(host, port)
     if upstream not in (13000, 13002) or bind not in ("0.0.0.0", "127.0.0.1"):
         raise ValueError("Unsupported gateway endpoint")
-    d, run = nginx_path(directory), nginx_path(run)
+    certificates = nginx_path(certificate_directory or directory)
+    run = nginx_path(run)
     return f"""user www-data;
 worker_processes 1;
 pid {run}/nginx.pid;
@@ -45,8 +46,8 @@ http {{
     server {{
         listen {bind}:{port} ssl;
         server_name {host};
-        ssl_certificate {d}/tls.crt;
-        ssl_certificate_key {d}/tls.key;
+        ssl_certificate {certificates}/tls.crt;
+        ssl_certificate_key {certificates}/tls.key;
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_session_tickets off;
         if ($host != {host}) {{ return 421; }}

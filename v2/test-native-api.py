@@ -48,9 +48,10 @@ def key(record):
     return str(value)
 
 def main():
+    root_username = os.environ["INIT_ROOT_USERNAME"]
     root_password = os.environ["INIT_ROOT_PASSWORD"]
-    call("auth:signIn", values={"account": "nocobase", "password": "invalid-ci-password"}, expected=(401,))
-    session = call("auth:signIn", values={"account": "nocobase", "password": root_password})
+    call("auth:signIn", values={"account": root_username, "password": "invalid-ci-password"}, expected=(401,))
+    session = call("auth:signIn", values={"account": root_username, "password": root_password})
     token = session["token"]
     assert isinstance(token, str) and token
     print("Native password authentication passed")

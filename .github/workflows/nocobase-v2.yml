@@ -42,6 +42,8 @@ jobs:
           python3 v2/test-locked-dependencies.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
+          python3 v2/test-gateway-tls.py
+          python3 v2/test-initial-login.py
           python3 v2/test-runtime.py
           python3 v2/test-signed-preview.py
           python3 v2/test-api-readiness.py

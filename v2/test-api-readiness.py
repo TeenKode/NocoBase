@@ -30,11 +30,13 @@ class ReadinessTests(unittest.TestCase):
     def test_login(self):
         with patch.object(mod, "request", side_effect=[(200, {"data": {"token": "synthetic"}}),
                                                        (200, {"data": []})]) as call:
-            mod.verify_login(None, "", "test")
+            mod.verify_login(None, "", "School_admin", "пароль #123")
+            self.assertEqual(call.call_args_list[0].args[3],
+                             {"account": "School_admin", "password": "пароль #123"})
             self.assertEqual(call.call_args.kwargs["token"], "synthetic")
         with patch.object(mod, "request", return_value=(401, {"errors": [{}]})):
             with self.assertRaises(ValueError):
-                mod.verify_login(None, "", "test")
+                mod.verify_login(None, "", "School_admin", "пароль #123")
 
     def test_endpoint(self):
         _, base = mod.client("127.0.0.1", 13002, None)

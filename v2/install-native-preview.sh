@@ -2,6 +2,7 @@
 # Developer acceptance candidate: execute ONLY from a verified local root-owned tree.
 # Requires a verified local bundle (including runtime). No V3 upgrade or cleanup.
 set -euo pipefail
+set +x
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [[ $# == 1 && $1 == --preview-local ]] || { echo 'Usage: install-native-preview.sh --preview-local' >&2; exit 2; }
@@ -36,6 +37,10 @@ v2_check_platform
 exec 9>/run/lock/otkrytie-install.lock
 flock -n 9
 v2_check_clean_host
+credentials="$(python3 "$here/v2/initial_login.py")"
+admin_user="${credentials%%$'\n'*}"
+admin="${credentials#*$'\n'}"
+unset credentials
 v2_install_os_packages
 v2_check_ports 443 13000 13001
 v2_check_database
@@ -73,24 +78,23 @@ cleanup() {
 }
 trap cleanup EXIT
 dbpass="$(openssl rand -hex 32)"
-admin="$(openssl rand -hex 24)"
 useradd --system --user-group --home-dir /var/lib/otkrytie --shell /usr/sbin/nologin otkrytie
 install -d -m 0755 /opt/otkrytie/releases
 install -d -m 0750 -o otkrytie -g otkrytie "$app_root" /var/lib/otkrytie
 install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py} /opt/otkrytie/bootstrap/
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py} /opt/otkrytie/bootstrap/
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS} /opt/otkrytie/bootstrap/dependencies/
 # Deliver initial login in a root-only file, never stdout or command arguments.
-printf 'Username: nocobase\nPassword: %s\n' "$admin" > /etc/otkrytie/initial-login.txt
+printf 'Username: %s\nPassword: %s\n' "$admin_user" "$admin" > /etc/otkrytie/initial-login.txt
 printf "CREATE ROLE otkrytie LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;\n" "$dbpass" | runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 >/dev/null
 create_native_database otkrytie otkrytie
-export DB_PASSWORD="$dbpass" INIT_ROOT_PASSWORD="$admin"
+export DB_PASSWORD="$dbpass" INIT_ROOT_USERNAME="$admin_user" INIT_ROOT_PASSWORD="$admin"
 runuser -u otkrytie --preserve-environment -- env HOME=/var/lib/otkrytie USER=otkrytie LOGNAME=otkrytie python3 /opt/otkrytie/bootstrap/bootstrap-app.py \
   --app "$app" --runtime /var/lib/otkrytie/runtime.env --storage /var/lib/otkrytie/storage \
   --database otkrytie --db-user otkrytie --port 13000
-unset DB_PASSWORD INIT_ROOT_PASSWORD dbpass admin
+unset DB_PASSWORD INIT_ROOT_USERNAME INIT_ROOT_PASSWORD dbpass admin
 # Freeze the release only after native CLI initialization.
 generated=(tsconfig.paths.json node_modules/@nocobase/app/dist/client/index.html node_modules/@nocobase/app/dist/client/index.html.tpl)
 for path in "${generated[@]}"; do
@@ -128,4 +132,8 @@ python3 "$here/v2/api-readiness.py" --host "$public_ip" --port 443 --ca /etc/otk
 printf '%s\n' "$version" > /etc/otkrytie/VERSION
 chmod 0644 /etc/otkrytie/VERSION
 success=1
-printf 'Preview: https://%s/\nInitial login (root only): /etc/otkrytie/initial-login.txt\nTrust /etc/otkrytie/tls.crt; rotate the initial password. Test LAN only, synthetic data only.\n' "$public_ip"
+printf '\nNocoBase «Открытие» %s установлен.\n' "$version"
+printf 'Вход в систему: https://%s/\nЛогин администратора: %s\n' "$public_ip" "$admin_user"
+printf 'Данные для первого входа: sudo cat /etc/otkrytie/initial-login.txt\n'
+printf 'Сертификат для доверия в браузере: /etc/otkrytie/tls.crt\n'
+printf 'Состояние служб: systemctl status otkrytie otkrytie-gateway postgresql\n'

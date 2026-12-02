@@ -20,13 +20,14 @@ cleanup() {
 }
 trap cleanup EXIT
 db_password=$(openssl rand -hex 24)
-root_password=$(openssl rand -hex 24)
+root_username=School_ci
+root_password="Тест #= $(openssl rand -hex 24)"
 echo "::add-mask::$db_password"
 echo "::add-mask::$root_password"
 sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "CREATE ROLE otkrytie_v2_ci LOGIN PASSWORD '$db_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
 sudo -u postgres createdb -T template0 -E UTF8 -O otkrytie_v2_ci otkrytie_v2_ci
 sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d otkrytie_v2_ci -c 'SHOW server_encoding' | grep -Fx UTF8
-export DB_PASSWORD="$db_password" INIT_ROOT_PASSWORD="$root_password"
+export DB_PASSWORD="$db_password" INIT_ROOT_USERNAME="$root_username" INIT_ROOT_PASSWORD="$root_password"
 export APP_ENV_PATH="$work/runtime.env" STORAGE_PATH="$work/storage"
 python3 "$source_dir/bootstrap-app.py" --app "$work/app" --runtime "$APP_ENV_PATH" \
   --storage "$STORAGE_PATH" --database otkrytie_v2_ci --db-user otkrytie_v2_ci --port 13002
@@ -142,7 +143,30 @@ python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt"
 NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/test-native-api.py" --verify-restart
 [[ "$(curl --noproxy '*' --cacert "$work/trusted.crt" -s -o /dev/null -w '%{http_code}' \
   -H 'Host: unexpected.example.test' https://127.0.0.1:18443/)" == 421 ]]
-echo 'Verified HTTPS gateway and native authentication passed'
+printf 'Username: %s\nPassword: %s\n' "$root_username" "$root_password" > "$work/initial-login.tmp"
+sudo install -m 0600 "$work/initial-login.tmp" "$work/initial-login.txt"
+rm -- "$work/initial-login.tmp"
+sudo python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt" --initial-login "$work/initial-login.txt"
+sudo rm -- "$work/initial-login.txt"
+openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=localhost' \
+  -addext 'subjectAltName=IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
+  -keyout "$work/replacement.key" -out "$work/replacement.crt" >/dev/null 2>&1
+sudo python3 - "$source_dir" "$work" "$gateway_unit" <<'PYTHON'
+from pathlib import Path
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from gateway_tls import reload_service, replace_tls
+
+os.umask(0o077)
+work = Path(sys.argv[2])
+certificate = work / "replacement.crt"
+replace_tls(work / "gateway", certificate, work / "replacement.key", certificate,
+            None, lambda: reload_service(sys.argv[3]))
+PYTHON
+NOCOBASE_TEST_HTTPS_CA="$work/replacement.crt" python3 "$source_dir/test-native-api.py" --verify-restart
+echo 'Verified TLS replacement, native authentication and persisted API records'
 sudo systemctl stop "$gateway_unit"
 gateway_unit=''
 sudo systemctl stop "$unit"
