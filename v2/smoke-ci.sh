@@ -182,5 +182,7 @@ python3 "$source_dir/check-dependency-metadata.py" package.json yarn.lock
 install -m 0644 package.json yarn.lock "$metadata_dir/"
 python3 "$source_dir/dependency-footprint.py" "$PWD/node_modules" > "$metadata_dir/runtime-footprint.json"
 cat "$metadata_dir/runtime-footprint.json"
-(cd "$metadata_dir" && sha256sum package.json yarn.lock runtime-footprint.json > SHA256SUMS)
+python3 "$source_dir/offline-mirror-inventory.py" yarn.lock > "$metadata_dir/mirror-inventory.json"
+python3 "$source_dir/offline-mirror-inventory.py" yarn.lock --summary
+(cd "$metadata_dir" && sha256sum package.json yarn.lock runtime-footprint.json mirror-inventory.json > SHA256SUMS)
 

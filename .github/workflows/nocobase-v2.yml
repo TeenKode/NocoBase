@@ -48,6 +48,7 @@ jobs:
           python3 v2/test-plugin-profile.py
           python3 v2/test-locked-dependencies.py
           python3 v2/test-dependency-footprint.py
+          python3 v2/test-offline-mirror-inventory.py
           python3 v2/test-universal-install.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
