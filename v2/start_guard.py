@@ -1,0 +1,106 @@
+"""CI-only one-shot start admission during an unfinished update.
+
+Intended for a future privileged systemd ExecCondition. No service changes,
+no network access. A boot without the volatile permit cannot start an app
+while a durable operation marker exists. Never deploy before the updater
+and unit migration are integrated.
+"""
+import json
+import os
+from pathlib import Path
+import stat
+
+from maintenance_gateway import durable_replace
+from update_operation import OperationStore, unique_object
+
+ETC = Path("/etc/otkrytie")
+ROOT = Path("/opt/otkrytie")
+RUN = Path("/run")
+PERMIT = "otkrytie-start-permit.json"
+OWNER = 0
+
+
+def protected_directory(path):
+    if path.resolve(strict=True) != path:
+        raise ValueError("Noncanonical directory")
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER or info.st_mode & 0o022:
+            raise ValueError("Unprotected directory")
+
+
+def marker_and_active():
+    protected_directory(ETC)
+    marker = OperationStore(ETC).read()
+    if marker is None:
+        return None, None
+    if marker["phase"] not in ("migrating", "rolling_back", "committed", "rolled_back"):
+        raise ValueError("Operation phase does not admit application startup")
+    expected = marker["target"] if marker["phase"] in ("migrating", "committed") else marker["previous"]
+    protected_directory(ROOT)
+    current = ROOT / "current"
+    active = ROOT / "releases" / expected / "app"
+    if not current.is_symlink() or current.resolve(strict=True) != active:
+        raise ValueError("Unexpected active release")
+    protected_directory(active)
+    return marker, expected
+
+
+def read_permit():
+    protected_directory(RUN)
+    fd = os.open(RUN / PERMIT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != OWNER
+                or info.st_nlink != 1 or info.st_mode & 0o077 or not 0 < info.st_size <= 2048):
+            raise ValueError("Unprotected permit")
+        data = stream.read(2049)
+    if len(data) > 2048:
+        raise ValueError("Oversized permit")
+    return json.loads(data, object_pairs_hook=unique_object)
+
+
+def expected_permit(marker, version):
+    return {"schema": 1, "operation": marker["operation"], "phase": marker["phase"],
+            "version": version}
+
+
+def issue():
+    """Trusted updater only, under both locks, immediately before start."""
+    marker, version = marker_and_active()
+    if marker is None:
+        raise ValueError("No update operation")
+    protected_directory(RUN)
+    path = RUN / PERMIT
+    if path.exists() or path.is_symlink():
+        raise ValueError("Existing permit requires explicit review")
+    durable_replace(path, (json.dumps(expected_permit(marker, version), sort_keys=True) + "\n").encode("ascii"))
+
+
+def admit():
+    """Consume before admitting exactly one start; fail closed on errors."""
+    marker, version = marker_and_active()
+    if marker is None:
+        return True
+    permit = read_permit()
+    if (not isinstance(permit, dict) or type(permit.get("schema")) is not int
+            or permit != expected_permit(marker, version)):
+        return False
+    # Concurrent invocations cannot both unlink the one protected file.
+    # No persistent permit survives reboot. No permit is issued by this hook.
+    (RUN / PERMIT).unlink()
+    return True
+
+
+def main():
+    try:
+        if os.geteuid() == 0 and admit():
+            return 0
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    # ExecCondition exit 1 skips service start without a restart loop.
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
