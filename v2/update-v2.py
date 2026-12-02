@@ -1317,7 +1317,9 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     if action == "verify_rollback_start_readiness":
         check_rollback_start_readiness(backup, marker, migration_started=True)
         return {"action": action, "restore_phase": "complete",
-                "rollback_start_ready": True, "data_mutated": False}
+                "restore_complete": True, "application_started": False,
+                "requires_explicit_rollback_completion": True, "data_mutated": False,
+                "next_step": "complete_rollback"}
 
     raise ValueError("Unsupported restore reconciliation action")
 
