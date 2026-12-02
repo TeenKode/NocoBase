@@ -102,3 +102,6 @@ CLI updater 0.1.2: интерактивный подписанный launcher з
 
 
 `--inspect-recovery` дополнительно классифицирует фактические DB/storage по сохранённым до switch OID и device/inode. `unknown`/`invalid`/`unavailable` требуют ручного разбора; совпадение identity не подтверждает содержимое и не разрешает повторять restore. При отсутствии identity (старый updater или прерывание до фиксации) автоматических действий нет.
+
+
+В кандидате 0.1.2 `--inspect-recovery` дополнительно возвращает `restore_reconciliation` с `assessment` и `next_step`. Это только диагностический план при совпадении защищённых evidence, старого active release и закрытого прежнего gateway. `acknowledge_*` означает, что соответствующая операция уже наблюдается в ресурсах, но durable intent ещё не подтверждён журналом; не повторять её вручную. `manual_review_required` означает недостаточные либо противоречивые evidence. Команду выполнения этого плана кандидат пока не предоставляет. Не запускать приложение, не менять БД/файлы или marker по одному полю next_step; actual service quiescence, guard и admin units ещё должны быть проверены.

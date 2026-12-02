@@ -393,6 +393,54 @@ def inspect_restore_resources(directory, marker):
             "automatic_replay_allowed": False}
 
 
+# Only combinations reachable from the durable intent protocol. In a
+# pending phase, either side of that one mutation is possible. A later
+# mutation without its preceding durable phase is never a valid replay.
+RESTORE_RECONCILIATION = {
+    ("storage_staged", "before_switch", "before_move"): "record_database_switch_intent",
+    ("database_switch_pending", "before_switch", "before_move"): "switch_database",
+    ("database_switch_pending", "after_switch", "before_move"): "acknowledge_database_switch",
+    ("database_switched", "after_switch", "before_move"): "record_storage_move_intent",
+    ("storage_move_pending", "after_switch", "before_move"): "move_old_storage",
+    ("storage_move_pending", "after_switch", "between_moves"): "acknowledge_storage_move",
+    ("storage_moved", "after_switch", "between_moves"): "record_storage_install_intent",
+    ("storage_install_pending", "after_switch", "between_moves"): "install_restored_storage",
+    ("storage_install_pending", "after_switch", "after_install"): "acknowledge_storage_install",
+    ("storage_installed", "after_switch", "after_install"): "finalize_staging",
+    ("complete", "after_switch", "after_install"): "verify_rollback_start_readiness",
+}
+
+
+def plan_restore_reconciliation(marker, *, integrity, progress, resources,
+                                installed, active, gateway_matches):
+    """Read-only classification, not authorization to mutate or start.
+
+    Require protected operation-bound backup and resource evidence, old
+    release pointer, known installed version and closed previous gateway.
+    No plan before identity is captured, for impossible phase combinations,
+    or for a non-rollback marker. The caller must independently validate
+    service quiescence, effective guard, admin units and live evidence before
+    any explicit recovery action. No automatic replay is ever authorized.
+    """
+    result = {"assessment": "manual_review_required", "next_step": None,
+              "automatic_replay_allowed": False}
+    if (marker["phase"] not in ("rolling_back", "rollback_failed")
+            or integrity != "verified"
+            or progress.get("availability") != "available"
+            or resources.get("availability") != "available"
+            or active != marker["previous"]
+            or installed not in (marker["previous"], marker["target"])
+            or not isinstance(gateway_matches, list)
+            or "previous_blocked" not in gateway_matches
+            or any(name not in ("previous_blocked", "candidate_blocked") for name in gateway_matches)):
+        return result
+    key = (progress.get("phase"), resources.get("database"), resources.get("storage"))
+    action = RESTORE_RECONCILIATION.get(key)
+    if action is not None:
+        result.update(assessment="explicit_reconciliation_candidate", next_step=action)
+    return result
+
+
 def check_rollback_start_readiness(directory, marker, *, migration_started):
     """Preparation for guarded CLI startup; never replay an interrupted restore.
 
@@ -1079,6 +1127,9 @@ def inspect_recovery(operation, backup):
             "active": active_version, "gateway_matches": matches,
             "gateway_known": known_gateway, "backup_files": files,
             "assessment": assessment, "backup_integrity": integrity, "restore_progress": restore_progress, "restore_resources": resources,
+            "restore_reconciliation": plan_restore_reconciliation(
+                marker, integrity=integrity, progress=restore_progress, resources=resources,
+                installed=installed, active=active_version, gateway_matches=matches),
             "restore_verified": False,
             "automatic_replay_allowed": False}
 

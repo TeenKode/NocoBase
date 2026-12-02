@@ -333,6 +333,64 @@ class UpdateTests(unittest.TestCase):
     def test_backup_seal_failure_prevents_migration(self):
         self.exercise_reuse(failure="seal")
 
+    def test_restore_reconciliation_exhaustive_reachable_states(self):
+        marker = {"phase": "rolling_back", "previous": "0.1.0", "target": "0.1.2"}
+        expected = {
+            ("storage_staged", "before_switch", "before_move"): "record_database_switch_intent",
+            ("database_switch_pending", "before_switch", "before_move"): "switch_database",
+            ("database_switch_pending", "after_switch", "before_move"): "acknowledge_database_switch",
+            ("database_switched", "after_switch", "before_move"): "record_storage_move_intent",
+            ("storage_move_pending", "after_switch", "before_move"): "move_old_storage",
+            ("storage_move_pending", "after_switch", "between_moves"): "acknowledge_storage_move",
+            ("storage_moved", "after_switch", "between_moves"): "record_storage_install_intent",
+            ("storage_install_pending", "after_switch", "between_moves"): "install_restored_storage",
+            ("storage_install_pending", "after_switch", "after_install"): "acknowledge_storage_install",
+            ("storage_installed", "after_switch", "after_install"): "finalize_staging",
+            ("complete", "after_switch", "after_install"): "verify_rollback_start_readiness",
+        }
+        for phase in (None, *updater.RESTORE_PHASES, "unexpected"):
+            for database in ("before_switch", "after_switch", "unknown"):
+                for storage in ("before_move", "between_moves", "after_install", "unknown"):
+                    key = (phase, database, storage)
+                    with self.subTest(key=key):
+                        result = updater.plan_restore_reconciliation(
+                            marker, integrity="verified",
+                            progress={"availability": "available", "phase": phase},
+                            resources={"availability": "available", "database": database, "storage": storage},
+                            installed="0.1.0", active="0.1.0", gateway_matches=["previous_blocked"])
+                        self.assertEqual(result["next_step"], expected.get(key))
+                        self.assertEqual(result["assessment"], "explicit_reconciliation_candidate"
+                                         if key in expected else "manual_review_required")
+                        self.assertFalse(result["automatic_replay_allowed"])
+
+    def test_restore_reconciliation_requires_all_safety_evidence(self):
+        marker = {"phase": "rolling_back", "previous": "0.1.0", "target": "0.1.2"}
+        valid = dict(integrity="verified",
+                     progress={"availability": "available", "phase": "storage_install_pending"},
+                     resources={"availability": "available", "database": "after_switch", "storage": "after_install"},
+                     installed="0.1.0", active="0.1.0", gateway_matches=["previous_blocked"])
+        for phase in ("rolling_back", "rollback_failed"):
+            with self.subTest(marker=phase):
+                result = updater.plan_restore_reconciliation(dict(marker, phase=phase), **valid)
+                self.assertEqual(result["next_step"], "acknowledge_storage_install")
+                self.assertFalse(result["automatic_replay_allowed"])
+        for phase in ("prepared", "isolated", "backed_up", "migrating", "verified", "committed", "rolled_back"):
+            self.assertIsNone(updater.plan_restore_reconciliation(dict(marker, phase=phase), **valid)["next_step"])
+        for invalid in (
+                dict(integrity="absent"), dict(integrity="invalid"),
+                dict(progress={"availability": "invalid", "phase": "storage_install_pending"}),
+                dict(resources={"availability": "unavailable", "database": "after_switch", "storage": "after_install"}),
+                dict(active="0.1.2"), dict(installed="0.9.9"),
+                dict(gateway_matches=["previous_normal"]), dict(gateway_matches=["candidate_blocked"]),
+                dict(gateway_matches=["previous_blocked", "candidate_normal"]),
+                dict(gateway_matches="previous_blocked"), dict(gateway_matches=[])):
+            with self.subTest(invalid=invalid):
+                result = updater.plan_restore_reconciliation(marker, **dict(valid, **invalid))
+                self.assertEqual(result, {"assessment": "manual_review_required", "next_step": None,
+                                          "automatic_replay_allowed": False})
+        result = updater.plan_restore_reconciliation(marker, **dict(valid, installed="0.1.2"))
+        self.assertEqual(result["next_step"], "acknowledge_storage_install")
+
     def test_restore_resource_classification_requires_matching_identities(self):
         identity = {"old_database": 101, "restored_database": 102,
                     "old_storage": [1,10], "restored_storage": [1,11]}
