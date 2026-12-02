@@ -44,6 +44,7 @@ jobs:
           python3 v2/test-gateway.py
           python3 v2/test-gateway-tls.py
           python3 v2/test-initial-login.py
+          python3 v2/test-network-install-command.py
           python3 v2/test-runtime.py
           python3 v2/test-signed-preview.py
           python3 v2/test-api-readiness.py
@@ -219,3 +220,131 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  accept-debian-lxc:
+    needs: native-v2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-v2-preview
+          path: ${{ runner.temp }}/lxc-bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-preview-launcher
+          path: ${{ runner.temp }}/lxc-launcher
+      - name: Prepare unprivileged Debian LXC runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends incus iptables dnsmasq-base python3-pexpect
+          sudo systemctl start incus.service
+          sudo incus admin waitready --timeout=30
+          sudo incus admin init --preseed <<'PRESEED'
+          config:
+            images.auto_update_interval: "0"
+          networks:
+          - name: incusbr0
+            type: bridge
+            config:
+              ipv4.address: auto
+              ipv4.nat: "true"
+              ipv6.address: none
+          storage_pools:
+          - name: default
+            driver: dir
+          profiles:
+          - name: default
+            devices:
+              eth0:
+                name: eth0
+                network: incusbr0
+                type: nic
+              root:
+                path: /
+                pool: default
+                type: disk
+          PRESEED
+          egress="$(ip -4 route show default | awk 'NR==1 {print $5}')"
+          test -n "$egress"
+          sudo sysctl -w net.ipv4.ip_forward=1
+          # The hosted image can have a DROP forwarding policy from Docker.
+          # The disposable LXC only needs outbound NAT and established replies.
+          sudo iptables -I FORWARD 1 -i incusbr0 -o "$egress" -j ACCEPT
+          sudo iptables -I FORWARD 2 -i "$egress" -o incusbr0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      - name: Verify signed installation and restart in Debian 13 LXC
+        run: bash v2/accept-release-ci.sh "$RUNNER_TEMP/lxc-bundle" "$RUNNER_TEMP/lxc-launcher/install-preview.sh"
+
+  publish-preview:
+    needs: [accept-debian-lxc, sign-preview, verify-published-preview]
+    if: github.repository == 'TeenKode/NocoBase' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit release version and unused tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          [[ "$version" =~ ^0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          if [[ ! -f v2/RELEASE || "$version" != "$(cat v2/RELEASE)" ]]; then
+            exit 0
+          fi
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName; then
+            echo 'Release already exists; leaving published artifacts in place'
+            exit 0
+          fi
+          test -z "$(git ls-remote --tags origin "refs/tags/v$version")"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.version != ''
+        with:
+          name: otkrytie-versioned-delivery
+          path: ${{ runner.temp }}/release-delivery
+      - name: Publish the signed prerelease from this exact main run
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          EXPECTED_FINGERPRINT: ${{ vars.PREVIEW_ED25519_SHA256 }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/release-delivery"
+          launcher="$assets/otkrytie-$VERSION-install.sh"
+          archive="$assets/otkrytie-$VERSION-signed.zip"
+          [[ "$(find "$assets" -mindepth 1 -maxdepth 1 -type f | wc -l)" == 3 ]]
+          bash v2/build-install-launcher.sh "$RUNNER_TEMP/expected-launcher.sh"
+          cmp "$RUNNER_TEMP/expected-launcher.sh" "$launcher"
+          (cd "$assets" && sha256sum --strict -c DELIVERY.SHA256SUMS)
+          bash "$launcher" --verify-only "$archive" "$VERSION" "$EXPECTED_FINGERPRINT"
+          digest="$(sha256sum "$launcher" | cut -d' ' -f1)"
+          {
+            echo 'Тестовый выпуск для чистого непривилегированного Debian 13 amd64 LXC. Используйте синтетические данные.'
+            echo
+            echo 'Выполните от root. Во время установки задайте логин и пароль администратора.'
+            echo
+            echo '```bash'
+            python3 v2/network-install-command.py "$VERSION" "$digest" "$EXPECTED_FINGERPRINT"
+            echo '```'
+            echo
+            echo "Проверенная сборка: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "v$VERSION" "$launcher" "$archive" "$assets/DELIVERY.SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Открытие · $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"
+          for attempt in 1 2 3; do
+            if bash "$launcher" --verify-only --release "$VERSION" "$EXPECTED_FINGERPRINT"; then exit 0; fi
+            sleep 5
+          done
+          exit 1
