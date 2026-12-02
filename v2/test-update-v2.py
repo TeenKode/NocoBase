@@ -382,7 +382,8 @@ class UpdateTests(unittest.TestCase):
                 dict(resources={"availability": "unavailable", "database": "after_switch", "storage": "after_install"}),
                 dict(active="0.1.2"), dict(installed="0.9.9"),
                 dict(gateway_matches=["previous_normal"]), dict(gateway_matches=["candidate_blocked"]),
-                dict(gateway_matches=[])):
+                dict(gateway_matches=["previous_blocked", "candidate_normal"]),
+                dict(gateway_matches="previous_blocked"), dict(gateway_matches=[])):
             with self.subTest(invalid=invalid):
                 result = updater.plan_restore_reconciliation(marker, **dict(valid, **invalid))
                 self.assertEqual(result, {"assessment": "manual_review_required", "next_step": None,
