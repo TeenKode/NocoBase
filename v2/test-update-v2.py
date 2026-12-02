@@ -450,7 +450,7 @@ class UpdateTests(unittest.TestCase):
                     code = 0 if active_gateway else 3
                 else:
                     group = next((item for item in updater.ADMIN_UNITS if unit in item), None)
-                    code = 0 if active_admin and group and group not in stopped_groups else 3
+                    code = 0 if active_admin and group == updater.ADMIN_UNITS[0] and group not in stopped_groups else 3
                 return SimpleNamespace(returncode=code)
             stack.enter_context(patch.object(updater, "run", side_effect=systemctl))
             result = updater.prepare_restore_reconciliation(marker["operation"], backup)
