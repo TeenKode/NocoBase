@@ -30,7 +30,13 @@ MAX_SOURCE = 1024 * 1024
 # main d15d916ae60fccf9b3b3c457a0d08c6a668cdacc. Guard admission uses
 # durable_replace, not gateway rendering. Only this exact legacy dependency
 # can be retained when the signed candidate changes gateway.py.
-LEGACY_GATEWAY_SHA256 = "754b8948391627492929899285e109b1d17fec51e5261c883cd82f891ed4c236"
+LEGACY_SHA256 = {
+    "start_guard.py": "70166d2d124a218642d27d5f4b145d1f1de3a9a15b859ca96704786e3e5c18b1",
+    "update_operation.py": "aab4b537b5654f0883ac22167580b5950e5669bb2662c57211299b7a4b50d43a",
+    "maintenance_gateway.py": "b91e4b87867c94c2492592da321053a73311c75683d7bac19ab63acf87f31d50",
+    "gateway.py": "754b8948391627492929899285e109b1d17fec51e5261c883cd82f891ed4c236",
+    "launch.py": "a84cb6303c25cb3a62d844f104b7ab4980225295d612e2a051e5ef60dea65e13",
+}
 
 
 def sync_dir(path):
@@ -92,8 +98,8 @@ def verify_compatible(directory, expected):
     if actual == expected:
         return "exact"
     if (set(expected) == {*MODULES, "launch.py"}
-            and all(actual[name] == expected[name] for name in expected if name != "gateway.py")
-            and hashlib.sha256(actual["gateway.py"]).hexdigest() == LEGACY_GATEWAY_SHA256):
+            and {name: hashlib.sha256(data).hexdigest() for name, data in actual.items()} == LEGACY_SHA256
+            and all(actual[name] == expected[name] for name in expected if name != "gateway.py")):
         return "legacy_gateway"
     raise ValueError("Installed guard differs from trusted compatible inventory")
 
