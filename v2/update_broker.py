@@ -74,8 +74,8 @@ def verify_download_identity(path, selected):
     The updater separately verifies Ed25519 with the installed trusted key.
     Metadata matching is not authentication and cannot authorize apply.
     """
-    expected_size = selected["archive_bytes"]
-    expected_digest = selected["archive_sha256"]
+    expected_size = selected.get("archive_bytes")
+    expected_digest = selected.get("archive_sha256")
     if (type(expected_size) is not int or expected_size <= 0
             or not isinstance(expected_digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
@@ -281,6 +281,7 @@ def worker_main(directory):
     info = stage.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         raise ValueError("Unprotected worker staging")
+    os.umask(0o077)
     STAGING = stage
     raw = sys.stdin.buffer.read(REQUEST_LIMIT + 1)
     print(json.dumps(dispatch(raw, 0), separators=(",", ":")), flush=True)
