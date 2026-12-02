@@ -393,6 +393,37 @@ def inspect_restore_resources(directory, marker):
             "automatic_replay_allowed": False}
 
 
+def check_rollback_start_readiness(directory, marker, *, migration_started):
+    """Preparation for guarded CLI startup; never replay an interrupted restore.
+
+    The trusted caller must hold both updater locks and establish whether
+    migration could have started from its live control flow or a validated
+    pre-migration recovery candidate, never from a user request.
+    """
+    if marker["phase"] != "rolling_back" or type(migration_started) is not bool:
+        raise ValueError("Invalid rollback startup context")
+    backup_identity(directory, marker)
+    progress = restore_state(directory, marker)
+    if not migration_started:
+        identity = directory / RESTORE_IDENTITY
+        if progress is not None or identity.exists() or identity.is_symlink():
+            raise ValueError("Restore evidence contradicts pre-migration rollback")
+        return
+    if progress is None or progress["phase"] != "complete":
+        raise ValueError("Rollback restore is incomplete")
+    resources = inspect_restore_resources(directory, marker)
+    if (resources["availability"] != "available" or resources["database"] != "after_switch"
+            or resources["storage"] != "after_install"):
+        raise ValueError("Rollback restore resources do not match completed switch")
+
+
+def issue_rollback_start_permit(directory, *, migration_started):
+    """CI-only integration seam; no production unit or call site yet."""
+    import start_guard
+    start_guard.issue(rollback_check=lambda marker: check_rollback_start_readiness(
+        directory, marker, migration_started=migration_started))
+
+
 def restore(directory):
     # Verify the exact backup before any database or storage mutation.
     marker = OperationStore(protected(ETC)).read()
