@@ -87,7 +87,7 @@ class StartGuardInstallTests(unittest.TestCase):
             "demo.service", systemd_dir=systemd, launcher="/etc/otkrytie/start-guard/fixture.py")
         self.assertEqual(path.stat().st_ino, inode)
         self.assertTrue(installer.verify_effective_condition(
-            "ExecCondition={ argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/fixture.py }",
+            "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/fixture.py ; flags=privileged ; pid=0 }",
             "/etc/otkrytie/start-guard/fixture.py"))
 
     def test_dropin_refuses_foreign_content_and_symlinks(self):
@@ -117,6 +117,13 @@ class StartGuardInstallTests(unittest.TestCase):
             installer.verify_effective_condition("ExecCondition=/bin/true")
         with self.assertRaisesRegex(ValueError, "exactly one"):
             installer.verify_effective_condition(installer.LAUNCHER_PATH * 2)
+        command = f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {installer.LAUNCHER_PATH} ; flags=privileged ; pid=0 }}"
+        self.assertTrue(installer.verify_effective_condition(command))
+        for invalid in (command.replace("privileged", "ignore-failure"),
+                        command.replace("privileged", ""), command.replace(" -I ", " "),
+                        command.replace("pid=0", "pid=0") + " { path=/bin/true ; flags= }"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                installer.verify_effective_condition(invalid)
 
 
 if __name__ == "__main__":
