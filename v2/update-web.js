@@ -158,13 +158,13 @@ function schedulePoll() {
 async function run(task) {
   if (busy) return;
   busy = true;
-  for (const button of document.querySelectorAll("button")) button.disabled = true;
+  for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) button.disabled = true;
   try { await task(); }
   catch (error) { message.textContent = error.message || "Запрос не выполнен."; }
   finally {
     busy = false;
     form.elements.password.value = "";
-    for (const button of document.querySelectorAll("button")) button.disabled = false;
+    for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) button.disabled = false;
     schedulePoll();
   }
 }
@@ -190,3 +190,86 @@ byId("auto-refresh").addEventListener("change", schedulePoll);
 document.addEventListener("visibilitychange", schedulePoll);
 byId("check-release").addEventListener("click", () => run(checkRelease));
 byId("logout").addEventListener("click", () => {clear();message.textContent="Локальная сессия панели очищена.";});
+
+
+// Independent journal session: no dependency on native ACL or dashboard.
+function initOperationLog() {
+  const form = byId("log-connect"), view = byId("log-view"), output = byId("log-output"),
+    copy = byId("log-copy"), status = byId("log-message"), keyInput = byId("log-key");
+  const labels = {...events,...phases};
+  let grant = null, timer = null, pending = null, epoch = 0;
+  const cancel = () => {if(timer !== null) clearTimeout(timer); timer = null;};
+  function disconnect(message="Журнал отключён.") {
+    ++epoch; cancel(); pending?.abort(); pending = null; grant = null;
+    form.reset(); keyInput.value = ""; output.textContent = ""; copy.disabled = true;
+    byId("log-refresh").disabled = false; view.hidden = true; form.hidden = false;
+    status.textContent = message;
+  }
+  function schedule(delay) {
+    cancel();
+    if(grant && !document.hidden) timer = setTimeout(()=>{timer=null;void refresh();},delay);
+  }
+  function format(data) {
+    if(data?.schema!==1 || data.apply_enabled!==false || !Array.isArray(data.entries) || data.entries.length>100)
+      throw Error("Invalid log");
+    return data.entries.map(row=>{
+      const version = v => typeof v==="string" && /^0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(v);
+      if(!row || !Object.hasOwn(labels,row.event) || typeof row.time!=="string"
+        || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00$/.test(row.time)
+        || !Number.isFinite(Date.parse(row.time)) || !version(row.previous) || !version(row.target)) throw Error("Invalid row");
+      return formatTime(row.time)+"  "+labels[row.event]+"  "+row.previous+" → "+row.target;
+    }).join("\n");
+  }
+  async function refresh() {
+    if(!grant || pending || document.hidden) return;
+    cancel();
+    const current=epoch, controller=new AbortController();
+    pending=controller; byId("log-refresh").disabled=true;
+    let delay=3000;
+    try {
+      const response=await fetch("/_otkrytie/updates/log",{
+        method:"POST",headers:{Authorization:"UpdateLog "+grant.key,"X-Otkrytie-Operation":grant.operation},
+        credentials:"omit",cache:"no-store",redirect:"error",
+        signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])
+      });
+      if(current!==epoch) return;
+      if(response.status===403){disconnect("Разрешение истекло, отозвано или недействительно.");return;}
+      if(!response.ok) throw Error("Unavailable");
+      const data=await response.json();
+      if(current!==epoch) return;
+      const text=format(data), oldScroll=output.scrollTop;
+      output.textContent=text; copy.disabled=!text;
+      output.scrollTop=byId("log-autoscroll").checked?output.scrollHeight:oldScroll;
+      status.textContent=text?"Журнал подключён. Обновление каждые 3 секунды.":"Журнал подключён. Записей пока нет.";
+    } catch {
+      if(current!==epoch) return;
+      delay=10000;
+      status.textContent="Нет связи с журналом. Повтор через 10 секунд; записи могут быть устаревшими.";
+    } finally {
+      if(current===epoch){pending=null;byId("log-refresh").disabled=false;schedule(delay);}
+    }
+  }
+  form.addEventListener("submit",event=>{
+    event.preventDefault();
+    if(grant) return;
+    const operation=byId("log-operation").value,key=keyInput.value;
+    keyInput.value="";
+    if(!/^[a-f0-9]{32}$/.test(operation)||!/^[A-Za-z0-9_-]{43}$/.test(key)){
+      status.textContent="Некорректный идентификатор или ключ.";return;
+    }
+    ++epoch;grant={operation,key};form.reset();form.hidden=true;view.hidden=false;
+    status.textContent="Подключение…";void refresh();
+  });
+  byId("log-refresh").addEventListener("click",()=>void refresh());
+  byId("log-disconnect").addEventListener("click",()=>disconnect());
+  copy.addEventListener("click",async()=>{
+    if(!grant||!output.textContent)return;
+    const current=epoch;
+    try{await navigator.clipboard.writeText(output.textContent);
+      if(current===epoch)status.textContent="Очищенный журнал скопирован.";
+    }catch{if(current===epoch)status.textContent="Копирование недоступно. Выделите текст вручную.";}
+  });
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)cancel();else if(grant)void refresh();});
+  window.addEventListener("pagehide",()=>disconnect(""));
+}
+initOperationLog();

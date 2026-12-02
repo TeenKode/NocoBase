@@ -102,3 +102,7 @@ CI №63 preliminary SUCCESS, полный native ещё выполнялся. �
 ## UPD-05: opt-in HTTPS route and native offline log smoke
 
 CI №62/63 SUCCESS, PR #17 слит в main. Перенесён подготовительный HTTP reader с отдельным systemd/socket. Добавлен opt-in --log-web, точный маршрут Nginx; старый конфиг сохраняется byte-for-byte, новый распознаётся и сохраняется TLS rotation, maintenance gate не удаляет log route. Текущий CLI updater явно отказывает при экспериментальном log route до полной миграции units (не теряет конфиг молча). Нативный smoke на том же runner активирует socket, проверяет grant через HTTPS после остановки NocoBase, фильтрацию другой операции/секретов и отказ после revoke. Добавлены 3 gateway regressions и 4 HTTP tests; CI ещё не подтверждён. Всё ещё CI-only: установка service, реальная выдача grant при admission, журнал переходов и UI открыты; не включать web apply. VERSION/RELEASE не менялись.
+
+## UPD-05: независимый клиент журнала (prep)
+
+CI №65 preliminary SUCCESS, native ещё выполнялся. Добавлен экран вне native dashboard, ручное подключение по operation ID и заранее выданному read-only grant. Ключ в памяти, polling 3 s/retry 10 s, pause скрытой вкладки, disconnect/pagehide с abort и epoch guard, 403 очищает данные, копирование allowlisted полей, выключаемая автопрокрутка. 4 Node VM теста; CI/реальная браузерная проверка не подтверждены. Выдача при admission, журнал фаз и production deployment не готовы. Не отменять текущий CI, изменения в prep. VERSION/RELEASE неизменны.
