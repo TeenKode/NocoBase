@@ -5,6 +5,7 @@ URLs, file uploads, or execution of target release code. A future web adapter
 must enforce Origin/CSRF independently. Verification is advisory, not a permit.
 """
 import importlib.util
+import hashlib
 import json
 from datetime import datetime, timezone
 import re
@@ -67,15 +68,43 @@ def result(state, target=None):
             "compatibility": "compatible" if state == "verified_compatible" else "unknown"}
 
 
+def verify_download_identity(path, selected):
+    """Match the exact downloaded ZIP to the selected public release asset.
+
+    The updater separately verifies Ed25519 with the installed trusted key.
+    Metadata matching is not authentication and cannot authorize apply.
+    """
+    expected_size = selected["archive_bytes"]
+    expected_digest = selected["archive_sha256"]
+    if (type(expected_size) is not int or expected_size <= 0
+            or not isinstance(expected_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
+        raise ValueError("Invalid selected archive identity")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != OWNER
+                or before.st_mode & 0o077 or before.st_nlink != 1
+                or before.st_size != expected_size):
+            raise ValueError("Downloaded archive differs from selected asset")
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(stream.fileno())
+        if (checksum != expected_digest
+                or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError("Downloaded archive identity mismatch")
+
+
 def verify_target(target, session):
     # Serialize with CLI updates and certificate replacement; no nested lock.
     updater = load_updater()
     with updater.install_lock(), updater.gateway_lock():
         require_root(session)
         previous, _, _, bootstrap, _ = updater.preflight_target(target)
-        if (updater.DATA / "storage.failed").exists():
+        failed_storage = updater.DATA / "storage.failed"
+        if failed_storage.exists() or failed_storage.is_symlink():
             raise ValueError("Previous rollback needs review")
-        selected = select_preview(inventory())
+        selected = select_preview(inventory(), include_digest=True)
         if selected is None or selected["version"] != target:
             raise ValueError("Expected latest published preview")
         info = os.statvfs(STAGING)
@@ -83,7 +112,14 @@ def verify_target(target, session):
             return result("insufficient_staging_space", target)
         with tempfile.TemporaryDirectory(prefix=".otkrytie-preflight-", dir=STAGING) as temp:
             bundle = updater.staged_bundle(Path(temp), target, None)
+            verify_download_identity(Path(temp) / "download.zip", selected)
             updater.check_compatibility(bundle, bootstrap)
+            # Refuse stale metadata if a newer preview appeared or the asset
+            # changed while we were downloading and verifying.
+            latest = select_preview(inventory(), include_digest=True)
+            if latest is None or any(latest.get(key) != selected[key] for key in
+                                     ("version", "archive_bytes", "archive_sha256")):
+                raise ValueError("Selected preview changed during verification")
             # Recheck permission after potentially lengthy verification.
             require_root(session)
         return result("verified_compatible", target)
