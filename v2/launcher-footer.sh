@@ -17,7 +17,7 @@ if [[ "$mode" == --install ]]; then
     apt-get update
     apt-get install -y --no-install-recommends "${missing[@]}"
   fi
-  /usr/bin/python3 -I "$stage/verifier.py" --artifact-zip "$artifact" --version "$version" --fingerprint "$fingerprint" --install
+  /usr/bin/python3 -I "$stage/verifier.py" "${source_args[@]}" --version "$version" --fingerprint "$fingerprint" --install
 else
-  /usr/bin/python3 -I "$stage/verifier.py" --artifact-zip "$artifact" --version "$version" --fingerprint "$fingerprint"
+  /usr/bin/python3 -I "$stage/verifier.py" "${source_args[@]}" --version "$version" --fingerprint "$fingerprint"
 fi

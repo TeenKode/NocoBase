@@ -14,11 +14,56 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+import urllib.parse
+import urllib.request
+import time
 
 MAX_ARCHIVE = 1024**3
 MAX_UNPACKED = 4 * 1024**3
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8", "HOME": "/root"}
+
+RELEASE_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+
+def release_url(version):
+    if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version):
+        raise ValueError("Expected explicit preview version")
+    return f"https://github.com/TeenKode/NocoBase/releases/download/v{version}/otkrytie-{version}-signed.zip"
+
+def allowed_release_url(url):
+    parsed = urllib.parse.urlsplit(url)
+    return (parsed.scheme == "https" and parsed.hostname in RELEASE_HOSTS
+            and parsed.port in (None, 443) and parsed.username is None
+            and parsed.password is None and not parsed.fragment)
+
+class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_release_url(newurl):
+            raise ValueError("Release redirect outside approved HTTPS hosts")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def fetch_release(version, target):
+    """Download an explicit version as inert data. Ed25519 is checked separately."""
+    url = release_url(version)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ReleaseRedirect())
+    deadline = time.monotonic() + 600
+    limit = MAX_ARCHIVE + 1024**2
+    with opener.open(url, timeout=30) as response:
+        if response.status != 200 or not allowed_release_url(response.geturl()):
+            raise ValueError("Unexpected release response")
+        length = response.headers.get("Content-Length")
+        if length is not None and not 0 < int(length) <= limit:
+            raise ValueError("Release download exceeds size limit")
+        total = 0
+        with target.open("xb") as out:
+            for block in iter(lambda: response.read(1024 * 1024), b""):
+                total += len(block)
+                if total > limit or time.monotonic() > deadline:
+                    raise ValueError("Release download exceeds limits")
+                out.write(block)
+        if not total or (length is not None and total != int(length)):
+            raise ValueError("Incomplete release download")
+    return target
 
 def snapshot(source, target, limit):
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -167,6 +212,7 @@ def main():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--directory", type=Path)
     source.add_argument("--artifact-zip", type=Path)
+    source.add_argument("--release", action="store_true")
     p.add_argument("--public-key", type=Path)
     p.add_argument("--fingerprint", required=True)
     p.add_argument("--version", required=True)
@@ -183,7 +229,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".otkrytie-verified-", dir="/root" if a.install else None) as tmp:
         stage = Path(tmp)
         name = f"otkrytie-{a.version}-preview.tar.gz"
-        if a.artifact_zip:
+        if a.release:
+            downloaded = fetch_release(a.version, stage / "download.zip")
+            snapshot_zip(downloaded, stage, a.version)
+            downloaded.unlink()
+        elif a.artifact_zip:
             snapshot_zip(a.artifact_zip, stage, a.version)
         else:
             for source, filename, limit in ((a.public_key, "release.pub", 4096),

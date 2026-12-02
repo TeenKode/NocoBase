@@ -110,6 +110,20 @@ class SignedTests(unittest.TestCase):
                     mod.snapshot_zip(path, stage, "0.0.5")
                     self.assertEqual({p.name: p.read_bytes() for p in stage.iterdir()}, files)
 
+    def test_release_source(self):
+        self.assertEqual(mod.release_url("0.0.6"),
+                         "https://github.com/TeenKode/NocoBase/releases/download/v0.0.6/otkrytie-0.0.6-signed.zip")
+        for version in ("latest", "../0.0.6", "0.00.6", "0.0.6?x"):
+            with self.assertRaises(ValueError):
+                mod.release_url(version)
+        for url in ("http://github.com/file", "https://github.com.evil.test/file",
+                    "https://user@github.com/file", "https://github.com:8443/file",
+                    "https://example.test/file"):
+            self.assertFalse(mod.allowed_release_url(url))
+        self.assertTrue(mod.allowed_release_url("https://release-assets.githubusercontent.com/file?token=example"))
+        with self.assertRaises(ValueError):
+            mod.ReleaseRedirect().redirect_request(None, None, 302, "", {}, "https://example.test/file")
+
     def test_snapshot_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

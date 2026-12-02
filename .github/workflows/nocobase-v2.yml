@@ -98,18 +98,14 @@ jobs:
           python3 v2/install-signed-preview.py --directory "$keydir" --public-key "$keydir/public.pem" --fingerprint "$fp" --version "$(cat VERSION)"
           mkdir -p "$RUNNER_TEMP/preview-launcher"
           bash v2/build-install-launcher.sh "$RUNNER_TEMP/preview-launcher/install-preview.sh"
-          python3 - "$keydir" "$(cat VERSION)" <<'PY'
-          import sys, zipfile
-          from pathlib import Path
-          d = Path(sys.argv[1])
-          name = "otkrytie-" + sys.argv[2] + "-preview.tar.gz"
-          with zipfile.ZipFile(d / "test-artifact.zip", "w") as z:
-              for src, dst in [(name, name), ("public.pem", "release.pub"),
-                               ("SHA256SUMS", "SHA256SUMS"), ("SHA256SUMS.sig", "SHA256SUMS.sig")]:
-                  z.write(d / src, dst)
-          PY
-          bash "$RUNNER_TEMP/preview-launcher/install-preview.sh" --verify-only "$keydir/test-artifact.zip" "$(cat VERSION)" "$fp"
-          if bash "$RUNNER_TEMP/preview-launcher/install-preview.sh" --verify-only "$keydir/test-artifact.zip" "$(cat VERSION)" "$(printf '%064d' 0)"; then
+          mkdir "$keydir/signed" "$keydir/delivery"
+          cp "$keydir/"*.tar.gz "$keydir/SHA256SUMS" "$keydir/SHA256SUMS.sig" "$keydir/signed/"
+          cp "$keydir/public.pem" "$keydir/signed/release.pub"
+          version="$(cat VERSION)"
+          python3 v2/pack-delivery.py --signed "$keydir/signed" --launcher "$RUNNER_TEMP/preview-launcher/install-preview.sh" --output "$keydir/delivery" --version "$version"
+          (cd "$keydir/delivery" && sha256sum --strict -c DELIVERY.SHA256SUMS)
+          bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$fp"
+          if bash "$keydir/delivery/otkrytie-$version-install.sh" --verify-only "$keydir/delivery/otkrytie-$version-signed.zip" "$version" "$(printf '%064d' 0)"; then
             echo 'Untrusted fingerprint accepted' >&2; exit 1
           fi
       - name: Save separately trusted launcher candidate
@@ -182,6 +178,30 @@ jobs:
         with:
           name: otkrytie-signed-preview
           path: ${{ runner.temp }}/signed-preview/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-preview-launcher
+          path: ${{ runner.temp }}/preview-launcher
+      - name: Prepare and verify versioned delivery assets (no publication)
+        env:
+          EXPECTED_FINGERPRINT: ${{ vars.PREVIEW_ED25519_SHA256 }}
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          out="$RUNNER_TEMP/versioned-delivery"
+          mkdir "$out"
+          python3 v2/pack-delivery.py --signed "$RUNNER_TEMP/signed-preview" --launcher "$RUNNER_TEMP/preview-launcher/install-preview.sh" --output "$out" --version "$version"
+          (cd "$out" && sha256sum --strict -c DELIVERY.SHA256SUMS)
+          bash "$out/otkrytie-$version-install.sh" --verify-only "$out/otkrytie-$version-signed.zip" "$version" "$EXPECTED_FINGERPRINT"
+          sha256sum "$out/otkrytie-$version-install.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: otkrytie-versioned-delivery
+          path: ${{ runner.temp }}/versioned-delivery/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
