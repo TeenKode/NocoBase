@@ -23,10 +23,11 @@ cleanup() {
     sudo systemctl daemon-reload
   fi
   if (( status_fixture == 1 )); then
+    sudo systemctl stop otkrytie-update-verify.socket otkrytie-update-verify.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-log.socket otkrytie-update-log.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-status.socket otkrytie-update-status.service 2>/dev/null || true
-    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker,log}.{socket,service}
+    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker,log,verify}.{socket,service}
     sudo rm -rf -- /var/cache/otkrytie-update-preflight /run/otkrytie-update-log /var/lib/otkrytie-updates
     sudo systemctl daemon-reload
     # These fixed paths were checked absent on this disposable runner.
@@ -149,6 +150,7 @@ for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-upda
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
   /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
   /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket \
+  /run/otkrytie-update-verify.sock /etc/systemd/system/otkrytie-update-verify.service /etc/systemd/system/otkrytie-update-verify.socket \
   /run/otkrytie-update-log /run/otkrytie-update-log.sock \
   /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
@@ -157,15 +159,24 @@ export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
 sudo chmod 0644 /etc/otkrytie/VERSION
-sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log}.{service,socket} /etc/systemd/system/
+sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log,verify}.{service,socket} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start otkrytie-update-status.socket
 sudo systemctl start otkrytie-update-broker.socket
 sudo systemctl start otkrytie-update-log.socket
+sudo systemctl start otkrytie-update-verify.socket
+[[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-verify.sock)" == '660 root www-data' ]]
+# Dedicated bridge activation without network downloads or apply.
+code="$(sudo -u www-data curl --unix-socket /run/otkrytie-update-verify.sock --max-time 15 -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://school.example' -H 'X-Otkrytie-Origin: https://school.example' -H 'X-Otkrytie-Version: 0.1.2' -H 'Authorization: Bearer invalid' http://localhost/_otkrytie/updates/verify)"
+[[ "$code" == 403 ]]
+sudo systemctl is-active --quiet otkrytie-update-verify.service
+code="$(sudo -u www-data curl --unix-socket /run/otkrytie-update-verify.sock --max-time 15 -sS -o /dev/null -w '%{http_code}' -X POST http://localhost/_otkrytie/updates/apply)"
+[[ "$code" == 404 ]]
+echo 'Verified separate verification HTTP socket, unauthorized refusal and absent apply route'
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-log.sock)" == '660 root www-data' ]]
 sudo test -S /run/otkrytie-update-status.sock
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-status.sock)" == '660 root www-data' ]]
