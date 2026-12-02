@@ -1,0 +1,175 @@
+"""Verify a separately trusted Ed25519 key and exact preview archive BEFORE execution.
+
+This launcher must itself be obtained from a trusted source independently of
+the archive. No network access, automatic key trust, or production install.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+
+MAX_ARCHIVE = 1024**3
+MAX_UNPACKED = 4 * 1024**3
+SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8", "HOME": "/root"}
+
+def snapshot(source, target, limit):
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as inp:
+        info = os.fstat(inp.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("Unexpected input file type or size")
+        total = 0
+        with target.open("xb") as out:
+            for block in iter(lambda: inp.read(1024 * 1024), b""):
+                total += len(block)
+                if total > limit:
+                    raise ValueError("Input grew during verification")
+                out.write(block)
+        if total != info.st_size:
+            raise ValueError("Input size changed")
+
+def run(*args):
+    return subprocess.run(args, env=SAFE_ENV, check=True, timeout=30,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+def verify(stage, version, fingerprint):
+    if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version):
+        raise ValueError("Expected explicit preview version")
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("Expected independently trusted key SHA-256")
+    key = stage / "release.pub"
+    der = run("openssl", "pkey", "-pubin", "-in", str(key), "-outform", "DER")
+    if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+        raise ValueError("Expected Ed25519 public key")
+    if hashlib.sha256(der).hexdigest() != fingerprint:
+        raise ValueError("Untrusted signing key")
+    if (stage / "SHA256SUMS.sig").stat().st_size != 64:
+        raise ValueError("Invalid Ed25519 signature length")
+    run("openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(key),
+        "-rawin", "-in", str(stage / "SHA256SUMS"), "-sigfile", str(stage / "SHA256SUMS.sig"))
+    name = f"otkrytie-{version}-preview.tar.gz"
+    raw = (stage / "SHA256SUMS").read_bytes()
+    match = re.fullmatch(rb"([0-9a-f]{64})  " + re.escape(name.encode()) + rb"\n", raw)
+    if not match:
+        raise ValueError("Signed checksum must name exactly the requested version")
+    archive = stage / name
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != match[1].decode():
+        raise ValueError("Signed archive checksum mismatch")
+    return archive
+
+def unpack(archive, target, version):
+    # Validate every member before extracting anything. No hard links, devices,
+    # duplicate paths, or symlink ancestors; symlinks only within runtime.
+    members = {}
+    total = 0
+    with tarfile.open(archive, "r:gz") as tar:
+        for item in tar:
+            path = PurePosixPath(item.name)
+            if path.is_absolute() or ".." in path.parts or not path.parts:
+                if item.name in (".", "./") and item.isdir():
+                    continue
+                raise ValueError("Unsafe archive path")
+            if path in members or len(members) >= 50000:
+                raise ValueError("Duplicate path or too many archive members")
+            if not (item.isfile() or item.isdir() or item.issym()):
+                raise ValueError("Unsupported archive member type")
+            # POSIX symlinks normally have mode 0777; the kernel ignores it.
+            # Check modes of regular files/directories and validate link targets separately.
+            if not item.issym() and item.mode & 0o7022:
+                raise ValueError("Unsafe archive member permissions")
+            if item.issym():
+                link = PurePosixPath(item.linkname)
+                if path.parts[0] != "runtime" or link.is_absolute():
+                    raise ValueError("Unsafe symlink")
+                normalized = PurePosixPath(os.path.normpath(str(path.parent / link)))
+                if not normalized.parts or normalized.parts[0] != "runtime":
+                    raise ValueError("Symlink escapes runtime")
+            total += item.size
+            if total > MAX_UNPACKED:
+                raise ValueError("Archive exceeds unpacked size limit")
+            members[path] = item
+        for path in members:
+            for parent in path.parents:
+                if parent in members and not members[parent].isdir():
+                    raise ValueError("Archive member has non-directory ancestor")
+        tar.extractall(target, members=members.values(), filter="data")
+    # data_filter intentionally ignores directory modes. Restore traversability
+    # for the isolated non-root runtime; the outer staging directory stays 0700.
+    for path, item in members.items():
+        if item.isdir():
+            (target / path).chmod(0o755)
+    if (target / "VERSION").read_text().strip() != version:
+        raise ValueError("Extracted version mismatch")
+    required = ["v2/install-native-preview.sh", "v2/validate-runtime.py", ".node-version", "SHA256SUMS"]
+    for name in required:
+        p = target / name
+        if not p.is_file() or p.is_symlink():
+            raise ValueError("Missing installer component")
+    # Validate the complete internal checksums before executing any bundle code.
+    expected = {}
+    for line in (target / "SHA256SUMS").read_text().splitlines():
+        m = re.fullmatch(r"([0-9a-f]{64})  \./([^\r\n\\]+)", line)
+        if not m:
+            raise ValueError("Invalid inner checksum entry")
+        path = PurePosixPath(m[2])
+        if path in expected or path.is_absolute() or ".." in path.parts or path == PurePosixPath("SHA256SUMS"):
+            raise ValueError("Invalid inner checksum path")
+        expected[path] = m[1]
+    actual = {p for p, item in members.items() if item.isfile() and p != PurePosixPath("SHA256SUMS")}
+    if actual != expected.keys():
+        raise ValueError("Inner checksum inventory mismatch")
+    for path, digest in expected.items():
+        with (target / path).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("Inner checksum mismatch")
+    # Runtime layout is checked by the existing installer before execution.
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--directory", type=Path, required=True)
+    p.add_argument("--public-key", type=Path, required=True)
+    p.add_argument("--fingerprint", required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--install", action="store_true")
+    a = p.parse_args()
+    if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", a.version):
+        p.error("Expected explicit preview version")
+    if a.install and os.geteuid() != 0:
+        p.error("Installation requires root")
+    os.umask(0o077)
+    # Root extraction must be below a protected ancestor, not /tmp.
+    with tempfile.TemporaryDirectory(prefix=".otkrytie-verified-", dir="/root" if a.install else None) as tmp:
+        stage = Path(tmp)
+        name = f"otkrytie-{a.version}-preview.tar.gz"
+        for source, filename, limit in ((a.public_key, "release.pub", 4096),
+            (a.directory / "SHA256SUMS", "SHA256SUMS", 4096),
+            (a.directory / "SHA256SUMS.sig", "SHA256SUMS.sig", 64),
+            (a.directory / name, name, MAX_ARCHIVE)):
+            snapshot(source, stage / filename, limit)
+        archive = verify(stage, a.version, a.fingerprint)
+        bundle = stage / "bundle"
+        bundle.mkdir(mode=0o700)
+        unpack(archive, bundle, a.version)
+        print("Signed preview archive and extracted files verified", flush=True)
+        if a.install:
+            subprocess.run(["/bin/bash", str(bundle / "v2/install-native-preview.sh"), "--preview-local"],
+                           env=SAFE_ENV, check=True)
+            # Retain the independently trusted key for future V2 updates.
+            with Path("/etc/otkrytie/release.pub").open("xb") as out:
+                out.write((stage / "release.pub").read_bytes())
+            Path("/etc/otkrytie/release.pub").chmod(0o644)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+        raise SystemExit("Signed preview refused or failed: " + str(error))

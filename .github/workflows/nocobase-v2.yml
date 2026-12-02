@@ -31,6 +31,7 @@ jobs:
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
           python3 v2/test-runtime.py
+          python3 v2/test-signed-preview.py
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
@@ -80,11 +81,83 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/v2-preview-bundle"
           bash v2/build-preview-bundle.sh "$RUNNER_TEMP/v2-preview-bundle"
+      - name: Verify actual bundle with disposable Ed25519 test key
+        run: |
+          set -euo pipefail
+          umask 077
+          keydir="$(mktemp -d)"
+          trap 'rm -rf -- "$keydir"' EXIT
+          openssl genpkey -algorithm Ed25519 -out "$keydir/private.pem"
+          openssl pkey -in "$keydir/private.pem" -pubout -out "$keydir/public.pem"
+          fp="$(openssl pkey -pubin -in "$keydir/public.pem" -outform DER | sha256sum | cut -d' ' -f1)"
+          bundle="$RUNNER_TEMP/v2-preview-bundle"
+          cp "$bundle/SHA256SUMS" "$keydir/SHA256SUMS"
+          openssl pkeyutl -sign -rawin -inkey "$keydir/private.pem" -in "$keydir/SHA256SUMS" -out "$keydir/SHA256SUMS.sig"
+          cp "$bundle/"*.tar.gz "$keydir/"
+          python3 v2/install-signed-preview.py --directory "$keydir" --public-key "$keydir/public.pem" --fingerprint "$fp" --version "$(cat VERSION)"
       - name: Save acceptance candidate (not a signed release)
         uses: actions/upload-artifact@v4
         with:
           name: otkrytie-v2-preview
           path: ${{ runner.temp }}/v2-preview-bundle/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  sign-preview:
+    # No signing secrets in PRs, fork runs or untested commits.
+    needs: native-v2
+    if: ${{ github.repository == 'TeenKode/NocoBase' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.PREVIEW_ED25519_SHA256 != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: otkrytie-v2-preview
+          path: ${{ runner.temp }}/signed-preview
+      - name: Sign only the verified main build
+        env:
+          SIGNING_KEY: ${{ secrets.PREVIEW_ED25519_PRIVATE_KEY }}
+          EXPECTED_FINGERPRINT: ${{ vars.PREVIEW_ED25519_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$SIGNING_KEY" && "$EXPECTED_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || { echo 'Configure signing secret and trusted fingerprint'; exit 1; }
+          version="$(cat VERSION)"
+          [[ "$version" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+          cd "$RUNNER_TEMP/signed-preview"
+          name="otkrytie-$version-preview.tar.gz"
+          [[ -f "$name" && ! -L "$name" && -f SHA256SUMS && ! -L SHA256SUMS ]]
+          read -r digest filename extra < SHA256SUMS
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$filename" == "$name" && -z "$extra" && "$(wc -l < SHA256SUMS)" == 1 ]]
+          sha256sum --strict -c SHA256SUMS
+          keydir="$(mktemp -d)"
+          trap 'rm -rf -- "$keydir"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$keydir/private.pem"
+          unset SIGNING_KEY
+          openssl pkey -in "$keydir/private.pem" -pubout -out release.pub
+          fingerprint="$(openssl pkey -pubin -in release.pub -outform DER | sha256sum | cut -d' ' -f1)"
+          [[ "$fingerprint" == "$EXPECTED_FINGERPRINT" ]] || { echo 'Signing key fingerprint mismatch'; exit 1; }
+          openssl pkeyutl -sign -rawin -inkey "$keydir/private.pem" -in SHA256SUMS -out SHA256SUMS.sig
+          rm -f -- "$keydir/private.pem"
+          openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+      - name: Verify signed candidate without access to private key
+        env:
+          EXPECTED_FINGERPRINT: ${{ vars.PREVIEW_ED25519_SHA256 }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/signed-preview"
+          python3 v2/install-signed-preview.py --directory "$bundle" --public-key "$bundle/release.pub" --fingerprint "$EXPECTED_FINGERPRINT" --version "$(cat VERSION)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: otkrytie-signed-preview
+          path: ${{ runner.temp }}/signed-preview/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
