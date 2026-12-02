@@ -170,6 +170,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "ensure_start_guard"))
             stack.enter_context(patch.object(updater, "issue_start_permit"))
             stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
+            stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
             if failure == "progress_log":
                 def fail_progress(event, *args):
                     if event == "migrating":
@@ -655,6 +656,9 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, "record"))
                 restore = stack.enter_context(patch.object(updater, "restore"))
                 switch = stack.enter_context(patch.object(updater, "switch_active"))
+                stack.enter_context(patch.object(updater, "verify_installed_start_guard"))
+                stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
+                stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
                 store = update_operation.OperationStore(etc)
                 ident = store.begin("0.1.0", "0.1.1", old, new)
                 (backup / "operation-id").write_text(ident + "\n")
@@ -707,7 +711,7 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
-            run = stack.enter_context(patch.object(updater, "run", return_value=SimpleNamespace(returncode=1)))
+            run = stack.enter_context(patch.object(updater, "run", side_effect=lambda *args, **kw: SimpleNamespace(returncode=0 if args[-1] == updater.SERVICE else 1)))
             stack.enter_context(patch.object(updater, "ready"))
             stack.enter_context(patch.object(updater, "wait_for_gateway"))
             restore = stack.enter_context(patch.object(updater, "restore"))
@@ -734,7 +738,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((etc / "gateway.conf").read_bytes(), normal)
             self.assertEqual((root / "current").resolve(), active)
             restore.assert_not_called()
-            self.assertTrue(all(c.args[-1] == updater.GATEWAY for c in run.call_args_list))
+            self.assertTrue(all(c.args[-1] in (updater.GATEWAY, updater.SERVICE) for c in run.call_args_list))
             self.assertEqual(sum(c.args[:2] == ("systemctl", "start") for c in run.call_args_list), 2)
 
     def test_marker_unlink_followed_by_fsync_error_keeps_verified_gateway_open(self):
@@ -785,7 +789,7 @@ class UpdateTests(unittest.TestCase):
         installer.verify_effective_condition.return_value = True
         run = Mock(side_effect=[
             SimpleNamespace(stdout=""),
-            SimpleNamespace(stdout="ExecCondition={ argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/launch.py }"),
+            SimpleNamespace(stdout="{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B /etc/otkrytie/start-guard/launch.py ; flags=privileged ; pid=0 }"),
         ])
         with ExitStack() as stack:
             stack.enter_context(patch.object(updater, "load_local", return_value=installer))
@@ -795,14 +799,15 @@ class UpdateTests(unittest.TestCase):
         installer.install_dropin.assert_called_once_with()
         installer.verify_effective_condition.assert_called_once()
         self.assertEqual(run.call_args_list[0].args,
-                         ("systemctl", "show", "--property=ExecCondition", "--value", updater.SERVICE))
+                         ("systemctl", "show", "--property=ExecConditionEx", "--value", updater.SERVICE))
         self.assertEqual(run.call_args_list[1].args, ("systemctl", "daemon-reload"))
         self.assertEqual(run.call_args_list[2].args,
-                         ("systemctl", "show", "--property=ExecCondition", "--value", updater.SERVICE))
+                         ("systemctl", "show", "--property=ExecConditionEx", "--value", updater.SERVICE))
 
     def test_ensure_start_guard_refuses_unmanaged_condition_before_marker(self):
         installer = Mock()
         installer.LAUNCHER_PATH = "/etc/otkrytie/start-guard/launch.py"
+        installer.verify_effective_condition.side_effect = ValueError("manual review")
         run = Mock(return_value=SimpleNamespace(stdout="ExecCondition=/usr/bin/true"))
         with ExitStack() as stack:
             stack.enter_context(patch.object(updater, "load_local", return_value=installer))
@@ -812,6 +817,34 @@ class UpdateTests(unittest.TestCase):
         installer.stage.assert_called_once()
         installer.install_dropin.assert_not_called()
         self.assertEqual(run.call_count, 1)
+
+    def test_start_with_permit_requires_consumption_and_active_service(self):
+        for unused in (True, False):
+            with self.subTest(unused=unused), ExitStack() as stack:
+                permit = {"operation": "synthetic"}
+                issue = Mock(return_value=permit)
+                guard = Mock()
+                guard.revoke.return_value = unused
+                stack.enter_context(patch.object(updater, "load_local", return_value=guard))
+                run = stack.enter_context(patch.object(updater, "run"))
+                if unused:
+                    with self.assertRaisesRegex(ValueError, "not consumed"):
+                        updater.start_with_permit(issue)
+                    run.assert_called_once_with("systemctl", "start", updater.SERVICE)
+                else:
+                    updater.start_with_permit(issue)
+                    self.assertEqual(run.call_args_list[-1].args, ("systemctl", "is-active", "--quiet", updater.SERVICE))
+                guard.revoke.assert_called_once_with(permit)
+
+    def test_failed_start_revokes_permit(self):
+        guard = Mock()
+        permit = {"operation": "synthetic"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(updater, "load_local", return_value=guard))
+            stack.enter_context(patch.object(updater, "run", side_effect=OSError("start failed")))
+            with self.assertRaisesRegex(OSError, "start failed"):
+                updater.start_with_permit(lambda: permit)
+        guard.revoke.assert_called_once_with(permit)
 
 
 if __name__ == "__main__":
