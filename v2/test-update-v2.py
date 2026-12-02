@@ -648,6 +648,98 @@ class UpdateTests(unittest.TestCase):
                     {"database": "after_switch", "storage": "after_install"}, "finalize_staging")
             advance.assert_not_called()
 
+    def test_complete_reconciled_rollback_never_replays_data(self):
+        for initial, failure in (
+                ("rolling_back", None), ("rollback_failed", None),
+                ("rollback_failed", "startup"), ("rolling_back", "reopen"),
+                ("rolling_back", "incomplete")):
+            with self.subTest(initial=initial, failure=failure), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                base = Path(tmp)
+                etc, backup = base / "etc", base / "backup"
+                etc.mkdir()
+                backup.mkdir()
+                normal, blocked = b"previous-normal", b"previous-blocked"
+                cert = etc / "tls.crt"
+                settings = (443, 13000, etc, Path("/run/test"), "127.0.0.1", True, False)
+                stack.enter_context(patch.object(updater, "ETC", etc))
+                stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
+                stack.enter_context(patch.object(update_operation, "OWNER", os.getuid()))
+                store = update_operation.OperationStore(etc)
+                operation = store.begin("0.1.0", "0.1.2", normal, b"candidate")
+                store.advance(operation, "prepared", "rolling_back")
+                if initial == "rollback_failed":
+                    store.advance(operation, "rolling_back", "rollback_failed")
+                marker = store.read()
+                prepare = stack.enter_context(patch.object(updater, "prepare_restore_reconciliation",
+                    return_value=(marker, backup, {"phase": "complete"}, {},
+                                  "verify_rollback_start_readiness")))
+                if failure == "incomplete":
+                    prepare.side_effect = ValueError("Restore reconciliation is not complete")
+                check = stack.enter_context(patch.object(updater, "check_rollback_start_readiness"))
+                def read(path, limit):
+                    if path == backup / "previous-gateway.conf":
+                        return normal
+                    if path == etc / "gateway.conf":
+                        return blocked
+                    if path == cert:
+                        return b"certificate"
+                    raise AssertionError(path)
+                stack.enter_context(patch.object(updater, "read_recovery_file", side_effect=read))
+                stack.enter_context(patch.object(updater, "read_gateway",
+                    return_value=(None, "127.0.0.1", settings, cert)))
+                stack.enter_context(patch.object(updater, "render", return_value=blocked.decode("ascii")))
+                stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
+                stack.enter_context(patch.object(updater, "verify_previous_admin_inventory",
+                    return_value=(True, False, False)))
+                stack.enter_context(patch.object(updater, "require_no_start_permit"))
+                issue = stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
+                def guarded_start(callback):
+                    self.assertEqual(store.read()["phase"], "rolling_back")
+                    self.assertEqual((etc / "VERSION").read_text().strip(), "0.1.0")
+                    callback()
+                start = stack.enter_context(patch.object(updater, "start_with_permit", side_effect=guarded_start))
+                ready = stack.enter_context(patch.object(updater, "ready"))
+                if failure == "startup":
+                    ready.side_effect = ValueError("not ready")
+                stack.enter_context(patch.object(updater, "load_local"))
+                run = stack.enter_context(patch.object(updater, "run"))
+                stop_admin = stack.enter_context(patch.object(updater, "stop_admin_group"))
+                stack.enter_context(patch.object(updater, "probe_admin_routes"))
+                stack.enter_context(patch.object(updater, "wait_for_gateway"))
+                stack.enter_context(patch.object(updater, "record_phase"))
+                stack.enter_context(patch.object(updater, "record"))
+                restore = stack.enter_context(patch.object(updater, "restore"))
+                postgres = stack.enter_context(patch.object(updater, "postgres"))
+                def finish(*args, **kwargs):
+                    self.assertEqual(store.read()["phase"], "rolled_back")
+                    self.assertFalse(kwargs["committed"])
+                    if failure == "reopen":
+                        raise ValueError("reopen failed")
+                finish_gateway = stack.enter_context(patch.object(updater, "finish_gateway", side_effect=finish))
+                if failure:
+                    with self.assertRaises(ValueError):
+                        updater.complete_reconciled_rollback(operation, backup)
+                else:
+                    updater.complete_reconciled_rollback(operation, backup)
+                prepare.assert_called_once_with(operation, backup, required_action="verify_rollback_start_readiness")
+                restore.assert_not_called()
+                postgres.assert_not_called()
+                if failure == "incomplete":
+                    start.assert_not_called()
+                    check.assert_not_called()
+                    finish_gateway.assert_not_called()
+                    self.assertEqual(store.read()["phase"], initial)
+                elif failure == "startup":
+                    self.assertEqual(store.read()["phase"], "rollback_failed")
+                    run.assert_called_with("systemctl", "stop", updater.SERVICE)
+                    stop_admin.assert_called_once_with(updater.ADMIN_UNITS[0])
+                    finish_gateway.assert_not_called()
+                else:
+                    self.assertEqual(store.read()["phase"], "rolled_back")
+                    finish_gateway.assert_called_once()
+                if failure != "incomplete":
+                    issue.assert_called_once_with(backup, migration_started=True)
+
     def test_restore_reconcile_final_readiness_does_not_start_application(self):
         marker = {"phase": "rollback_failed", "operation": "a"*32}
         with ExitStack() as stack:
