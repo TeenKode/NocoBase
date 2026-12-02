@@ -1,0 +1,13 @@
+[Unit]
+Description=Otkrytie independent read-only operation log socket
+
+[Socket]
+ListenStream=/run/otkrytie-update-log.sock
+SocketUser=root
+SocketGroup=www-data
+SocketMode=0660
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
