@@ -24,7 +24,7 @@ class LocalRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def root_authorized(authorization):
-    if not TOKEN.fullmatch(authorization):
+    if not isinstance(authorization, str) or not TOKEN.fullmatch(authorization):
         return False
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalRedirect())
     request = urllib.request.Request("http://127.0.0.1:13000/api/roles:check", headers={
@@ -33,10 +33,13 @@ def root_authorized(authorization):
     })
     try:
         with opener.open(request, timeout=5) as response:
-            data = json.loads(response.read(128 * 1024))
+            raw = response.read(128 * 1024 + 1)
+            if len(raw) > 128 * 1024:
+                return False
+            data = json.loads(raw)
         role = data.get("data", data)
         return role.get("role") == "root" and role.get("allowAll") is True
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError, TypeError):
         return False
 
 

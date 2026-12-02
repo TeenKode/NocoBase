@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 
 from initial_login import read_login
+from update_auth import read_session, require_root
 
 # Stable collection names, build order, plain fields, and native many-to-one links.
 # Dates refer to the period of an actual record, rather than its creation timestamp.
@@ -80,16 +81,21 @@ def page(name, title, fields, portal):
 
 
 class Api:
-    def __init__(self, host, port, ca, login_file, *, synthetic=False):
+    def __init__(self, host, port, ca, login_file, *, synthetic=False, session=None):
         # Launch with verified local HTTPS in the LXC; use the same transport as readiness.
         spec = importlib.util.spec_from_file_location("api_readiness", Path(__file__).with_name("api-readiness.py"))
         api = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(api)
         self.opener, self.base = api.client(host, port, ca)
-        username, password = ((os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
-                              if synthetic else read_login(login_file))
         self.synthetic = synthetic
-        self.token = self.call("auth:signIn", {"account": username, "password": password})["data"]["token"]
+        if session is not None:
+            if synthetic or host != "127.0.0.1" or port != 13000 or ca is not None:
+                raise ValueError("Update session is limited to the native loopback API")
+            self.token = require_root(session)
+        else:
+            username, password = ((os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+                                  if synthetic else read_login(login_file))
+            self.token = self.call("auth:signIn", {"account": username, "password": password})["data"]["token"]
 
     def call(self, action, values=None, **query):
         url = self.base + action
@@ -172,15 +178,21 @@ def main():
     parser.add_argument("--ca", type=Path, default=Path("/etc/otkrytie/tls.crt"))
     parser.add_argument("--local-http", action="store_true")
     parser.add_argument("--synthetic-ci", action="store_true")
-    parser.add_argument("--initial-login", type=Path, default=Path("/etc/otkrytie/initial-login.txt"))
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--initial-login", type=Path)
+    auth.add_argument("--session-stdin", action="store_true")
     params = parser.parse_args()
     if params.synthetic_ci and (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT")) != ("true", "github-hosted"):
         parser.error("Synthetic mode is available only on a disposable GitHub runner")
     if params.local_http and params.host != "127.0.0.1":
         parser.error("Plain HTTP is limited to the loopback interface")
+    if params.session_stdin and (params.synthetic_ci or not params.local_http or params.host != "127.0.0.1" or params.port != 13000):
+        parser.error("Update session requires native loopback HTTP on port 13000")
     try:
+        session = read_session(sys.stdin.buffer) if params.session_stdin else None
         configure(Api(params.host, params.port, None if params.local_http else params.ca,
-                      params.initial_login, synthetic=params.synthetic_ci))
+                      params.initial_login or Path("/etc/otkrytie/initial-login.txt"),
+                      synthetic=params.synthetic_ci, session=session))
     except (ValueError, OSError, KeyError, StopIteration) as exc:
         sys.exit(f"Инициализация школьных реестров: {exc}")
 

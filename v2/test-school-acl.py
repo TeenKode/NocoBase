@@ -3,6 +3,9 @@ import importlib.util
 import os
 from pathlib import Path
 import secrets
+import subprocess
+import sys
+import update_auth
 import urllib.request
 
 import update_status_web as status_web
@@ -18,6 +21,11 @@ def check():
         "account": os.environ["INIT_ROOT_USERNAME"],
         "password": os.environ["INIT_ROOT_PASSWORD"],
     })["token"]
+    # Actual native sign-in and separate model process through anonymous stdin.
+    session = update_auth.authenticate(os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+    command = [sys.executable, str(Path(__file__).with_name("school-model.py")),
+               "--host", "127.0.0.1", "--port", "13000", "--local-http", "--session-stdin"]
+    subprocess.run(command, input=session.encode("ascii"), check=True, timeout=300)
     public = call("schoolSites:create", values={
         "title": "Синтетическая площадка", "code": "internal", "published": True,
     }, token=root, expected=(200, 201))
@@ -36,6 +44,15 @@ def check():
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
     assert status_web.root_authorized("Bearer " + root), "Native root denied"
     assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
+    try:
+        update_auth.authenticate(account, password)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Reader granted update session")
+    denied = subprocess.run(command, input=reader.encode("ascii"), capture_output=True, timeout=30)
+    assert denied.returncode != 0, "Reader admitted to model update"
+    print("Native update session passed: fresh root accepted; reader denied before model migration")
     assert not status_web.root_authorized("Bearer invalid-ci-token"), "Invalid session accepted"
     assert not status_web.root_authorized(""), "Guest granted host administration"
     # Go through the actual HTTPS proxy to the production-shaped socket.

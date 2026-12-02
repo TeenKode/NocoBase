@@ -90,8 +90,11 @@ class UpdateTests(unittest.TestCase):
             (root / "current").symlink_to(current)
             for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", history)):
                 stack.enter_context(patch.object(updater, name, value))
-            for name in ("read_login", "record", "quiesce_admin_routes"):
+            for name in ("record", "quiesce_admin_routes"):
                 stack.enter_context(patch.object(updater, name))
+            auth = stack.enter_context(patch.object(updater, "session_from_login", return_value="synthetic.token"))
+            if failure == "auth":
+                auth.side_effect = ValueError("stale login")
             plan = {"old": b"old normal", "candidate": b"new normal",
                     "blocked_old": b"old blocked", "blocked_new": b"new blocked",
                     "host": "127.0.0.1", "port": 443, "certificate": b"synthetic"}
@@ -158,6 +161,14 @@ class UpdateTests(unittest.TestCase):
                                                 capture_output=True, text=True)
                 else:
                     run.assert_not_called()
+            elif failure == "auth":
+                with self.assertRaisesRegex(ValueError, "stale login"):
+                    updater.update(args)
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                self.assertEqual((root / "current").resolve(), current)
+                self.assertFalse(candidate.parent.exists())
+                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
             elif failure:
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
@@ -193,6 +204,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_same_contract_reuses_dependencies_without_package_manager(self):
         self.exercise_reuse()
+
+    def test_stale_login_refused_before_service_stop(self):
+        self.exercise_reuse(failure="auth")
 
     def test_startup_failure_restores_data_before_reopening(self):
         self.exercise_reuse(failure="migration")

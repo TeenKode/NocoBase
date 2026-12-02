@@ -22,6 +22,13 @@ class WebTlsTests(unittest.TestCase):
                 self.assertEqual(request.get_header("X-role"), "root")
         self.assertFalse(web.root_authorized("Bearer abc\r\nX-Role: root"))
 
+    def test_malformed_or_oversized_acl_is_denied(self):
+        for raw in (b"[" * 2000 + b"]" * 2000, b'{"data":[]}',
+                    b'{"data":{"role":"root","allowAll":true}}' + b" " * (128 * 1024)):
+            with patch.object(web.urllib.request, "build_opener") as build:
+                build.return_value.open.return_value = io.BytesIO(raw)
+                self.assertFalse(web.root_authorized("Bearer synthetic.token"))
+
     def test_origin_and_authorization_fail_before_body(self):
         handler = Mock()
         handler.path = web.ROUTE

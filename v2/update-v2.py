@@ -15,7 +15,7 @@ import sys
 import stat
 import tempfile
 
-from initial_login import read_login
+from update_auth import session_from_login
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
 from maintenance_gateway import durable_replace, render
@@ -38,7 +38,7 @@ BOOTSTRAP_FILES = (
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
-    "maintenance_gateway.py", "update_operation.py",
+    "maintenance_gateway.py", "update_operation.py", "update_auth.py",
 )
 
 
@@ -366,7 +366,6 @@ def update(args):
         raise ValueError("Выберите отдельный каталог резервных копий")
     if (DATA / "storage.failed").exists():
         raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
-    read_login(args.initial_login)
     readiness = load_local("api-readiness")
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
@@ -393,6 +392,9 @@ def update(args):
             shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
             root = Path(tempfile.mkdtemp(prefix=f"before-{previous}-", dir=backup_root))
             admin = prepare_admin_routes(bundle, root)
+            # Confirm the current password and native root ACL while the old
+            # app is still healthy. Keep the token in process memory only.
+            session = session_from_login(args.initial_login, prompt=getattr(args, "prompt_login", False))
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
@@ -419,7 +421,7 @@ def update(args):
                 model = boot / "school-model.py"
                 if model.exists():
                     run("python3", str(model), "--host", "127.0.0.1", "--port", "13000",
-                        "--local-http", "--initial-login", str(args.initial_login))
+                        "--local-http", "--session-stdin", input=session.encode("ascii"))
                 activate_admin_routes(admin, maintenance=True)
                 wait_for_gateway(admin["host"], admin["port"], admin["certificate"], None,
                                  expected_status=503)
@@ -533,12 +535,19 @@ def main():
     parser.add_argument("--recover-terminal", metavar="OPERATION_ID")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
-    parser.add_argument("--initial-login", type=Path, default=ETC / "initial-login.txt")
+    login = parser.add_mutually_exclusive_group()
+    login.add_argument("--initial-login", type=Path)
+    login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and args.bundle):
+    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and (args.bundle or args.initial_login or args.prompt_login)):
         parser.error("Choose a version to update or --recover-terminal OPERATION_ID, not both")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
+    # An interactive signed launcher also inherits the controlling terminal.
+    # Noninteractive callers retain the explicitly protected login-file path.
+    if args.version and args.initial_login is None:
+        args.prompt_login = args.prompt_login or sys.stdin.isatty()
+    args.initial_login = args.initial_login or ETC / "initial-login.txt"
     os.umask(0o077)
     try:
         with install_lock(), gateway_lock():
