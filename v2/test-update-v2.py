@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import update_operation
 from contextlib import ExitStack
@@ -15,6 +16,36 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_log_grant_lifecycle_only_terminal_output(self):
+        grants = Mock()
+        grants.create.return_value = "x"*43
+        tty = io.StringIO()
+        operation = "a"*32
+        with ExitStack() as cleanup, patch("builtins.print") as printed:
+            updater.issue_log_access(grants, tty, cleanup, operation)
+            grants.create.assert_called_once_with(operation)
+            grants.revoke.assert_not_called()
+            self.assertIn(operation, tty.getvalue())
+            self.assertIn("x"*43, tty.getvalue())
+            printed.assert_not_called()
+        grants.revoke.assert_called_once_with(operation)
+
+    def test_log_grant_write_failure_revokes_own_operation(self):
+        grants, tty = Mock(), Mock()
+        grants.create.return_value = "x"*43
+        tty.write.side_effect = OSError("terminal disconnected")
+        with ExitStack() as cleanup, patch("builtins.print") as printed:
+            updater.issue_log_access(grants, tty, cleanup, "a"*32)
+            grants.revoke.assert_called_once_with("a"*32)
+            self.assertNotIn("x"*43, str(printed.call_args_list))
+        self.assertEqual(grants.revoke.call_count, 2)
+
+    def test_log_access_refused_without_installed_reader(self):
+        with ExitStack() as cleanup, patch.object(updater.io, "FileIO") as terminal:
+            with self.assertRaisesRegex(ValueError, "log socket"):
+                updater.prepare_log_access({"old_flags": (True, True, False)}, cleanup)
+            terminal.assert_not_called()
+
     def test_explicit_semver(self):
         self.assertGreater(updater.version_key("0.1.0"), updater.version_key("0.0.99"))
         for value in ("latest", "0.01.0", "../0.0.9", "0.1.0-rc.1"):
@@ -153,7 +184,25 @@ class UpdateTests(unittest.TestCase):
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
             args = SimpleNamespace(version="0.1.1", backup_dir=backup_dir,
-                                   initial_login=etc / "initial-login.txt", bundle=None)
+                                   initial_login=etc / "initial-login.txt", bundle=None,
+                                   log_access=failure in ("log_access", "log_revoked"))
+            if args.log_access:
+                grants, tty = Mock(), io.StringIO()
+                grants.create.return_value = "x"*43
+                prepare = stack.enter_context(patch.object(updater, "prepare_log_access", return_value=(grants, tty)))
+                def validate(session):
+                    self.assertEqual(session, "synthetic.token")
+                    self.assertIsNone(update_operation.OperationStore(etc).read())
+                    if failure == "log_revoked":
+                        raise ValueError("revoked session")
+                stack.enter_context(patch.object(updater, "require_root", side_effect=validate))
+                def create(operation):
+                    marker = update_operation.OperationStore(etc).read()
+                    self.assertEqual(marker["operation"], operation)
+                    self.assertEqual(marker["phase"], "prepared")
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    return "x"*43
+                grants.create.side_effect = create
             if changed:
                 expected = "отдельный каталог" if changed == "backup" else "миграция"
                 with self.assertRaisesRegex(ValueError, expected):
@@ -174,7 +223,14 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((root / "current").resolve(), current)
                 self.assertFalse(candidate.parent.exists())
                 self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
-            elif failure and failure != "progress_log":
+            elif failure == "log_revoked":
+                with self.assertRaisesRegex(ValueError, "revoked session"):
+                    updater.update(args)
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+                grants.create.assert_not_called()
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+            elif failure and failure not in ("progress_log", "log_access"):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
@@ -209,6 +265,11 @@ class UpdateTests(unittest.TestCase):
                                  ["started", "isolated", "backed_up", "migrating", "verified", "committed", "updated"])
                 self.assertEqual(len({c.args[4] for c in records.call_args_list}), 1)
                 restore.assert_not_called()
+                if args.log_access:
+                    prepare.assert_called_once()
+                    grants.create.assert_called_once()
+                    grants.revoke.assert_called_once_with(grants.create.call_args.args[0])
+                    self.assertIn("x"*43, tty.getvalue())
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
                 self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
@@ -218,6 +279,12 @@ class UpdateTests(unittest.TestCase):
 
     def test_progress_append_failure_does_not_rollback(self):
         self.exercise_reuse(failure="progress_log")
+
+    def test_log_access_issued_after_fresh_root_and_marker(self):
+        self.exercise_reuse(failure="log_access")
+
+    def test_revoked_root_cannot_issue_log_access(self):
+        self.exercise_reuse(failure="log_revoked")
 
     def test_stale_login_refused_before_service_stop(self):
         self.exercise_reuse(failure="auth")

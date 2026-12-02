@@ -220,6 +220,7 @@ def main():
     action.add_argument("--install", action="store_true")
     action.add_argument("--update", action="store_true")
     p.add_argument("--backup-dir", type=Path)
+    p.add_argument("--log-access", action="store_true", help="Request a read-only log key in the controlling terminal during update")
     a = p.parse_args()
     if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", a.version):
         p.error("Expected explicit preview version")
@@ -227,8 +228,8 @@ def main():
         p.error("--directory requires --public-key; ZIP uses its included public key")
     if a.update and (a.directory or a.backup_dir is None):
         p.error("--update requires a signed ZIP or --release and --backup-dir")
-    if a.backup_dir and not a.update:
-        p.error("--backup-dir requires --update")
+    if (a.backup_dir or a.log_access) and not a.update:
+        p.error("--backup-dir and --log-access require --update")
     if (a.install or a.update) and os.geteuid() != 0:
         p.error("Installation requires root")
     os.umask(0o077)
@@ -267,7 +268,8 @@ def main():
             Path("/etc/otkrytie/release.pub").chmod(0o644)
         if a.update:
             subprocess.run(["/usr/bin/python3", str(bundle / "v2/update-v2.py"), a.version,
-                            "--bundle", str(downloaded), "--backup-dir", str(a.backup_dir)],
+                            "--bundle", str(downloaded), "--backup-dir", str(a.backup_dir)]
+                           + (["--log-access"] if a.log_access else []),
                            env=SAFE_ENV, check=True)
 
 if __name__ == "__main__":

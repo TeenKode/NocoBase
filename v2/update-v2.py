@@ -1,9 +1,10 @@
 """Install an explicitly selected signed V2 release, with backup and rollback."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
@@ -15,7 +16,8 @@ import sys
 import stat
 import tempfile
 
-from update_auth import session_from_login
+from update_auth import session_from_login, require_root
+from update_log_access import GrantStore
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
 from maintenance_gateway import durable_replace, render
@@ -412,6 +414,47 @@ def check_compatibility(bundle, active_bootstrap):
         raise ValueError("Требуется отдельная миграция версии Node.js")
 
 
+def prepare_log_access(admin, cleanup):
+    """Opt-in, local operator only; no secret in stdout, argv or files."""
+    if not admin["old_flags"][2]:
+        raise ValueError("Независимый журнал требует уже установленного log socket")
+    tty = cleanup.enter_context(io.TextIOWrapper(io.FileIO("/dev/tty", "r+"),
+                                                 encoding="utf-8", line_buffering=True))
+    if not tty.isatty():
+        raise ValueError("Ключ журнала можно показать только в локальном терминале")
+    grants = GrantStore()
+    grants.directory.mkdir(mode=0o700, exist_ok=True)
+    previous = grants.read()
+    if previous is not None and int(datetime.now(timezone.utc).timestamp()) < previous["expires"]:
+        raise ValueError("Другое разрешение журнала ещё действует")
+    return grants, tty
+
+
+def revoke_log_access(grants, operation):
+    try:
+        grants.revoke(operation)
+    except (OSError, ValueError):
+        # Never change database outcome due to an auxiliary log grant.
+        print("Log grant revocation failed; expires automatically within one hour",
+              file=sys.stderr, flush=True)
+
+
+def issue_log_access(grants, tty, cleanup, operation):
+    # Register before atomic create: replace might have succeeded before fsync
+    # raised. Revoke only our operation, never a pre-existing foreign grant.
+    cleanup.callback(revoke_log_access, grants, operation)
+    try:
+        key = grants.create(operation)
+        tty.write("Идентификатор операции журнала: " + operation + "\n")
+        tty.write("Временный ключ чтения журнала (до 1 часа): " + key + "\n")
+        tty.write("Откройте панель обновлений и подключите журнал. Не передавайте ключ другим лицам.\n")
+        tty.flush()
+    except (OSError, ValueError):
+        revoke_log_access(grants, operation)
+        print("Независимый журнал недоступен; обновление продолжится без него.",
+              file=sys.stderr, flush=True)
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -420,7 +463,7 @@ def update(args):
     if (DATA / "storage.failed").exists():
         raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
     readiness = load_local("api-readiness")
-    with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary:
+    with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
         check_compatibility(bundle, active_bootstrap)
         target.mkdir()
@@ -443,12 +486,20 @@ def update(args):
             # Confirm the current password and native root ACL while the old
             # app is still healthy. Keep the token in process memory only.
             session = session_from_login(args.initial_login, prompt=getattr(args, "prompt_login", False))
+            log_access = None
+            if getattr(args, "log_access", False):
+                log_access = prepare_log_access(admin, cleanup)
+                # Revalidate the live role after local preflight, before any
+                # operation marker is written or read capability issued.
+                require_root(session)
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
             durable_replace(root / "operation-id", (operation + "\n").encode("ascii"))
             sync_directory(backup_root)
             record("started", previous, args.version, root, operation)
+            if log_access is not None:
+                issue_log_access(*log_access, cleanup, operation)
             admin_touched = False
             migration_started = False
             try:
@@ -593,11 +644,12 @@ def main():
     parser.add_argument("--recover-terminal", metavar="OPERATION_ID")
     parser.add_argument("--backup-dir", required=True, type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
+    parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and (args.bundle or args.initial_login or args.prompt_login)):
+    if bool(args.version) == bool(args.recover_terminal) or (args.recover_terminal and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
         parser.error("Choose a version to update or --recover-terminal OPERATION_ID, not both")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
