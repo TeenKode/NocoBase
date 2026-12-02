@@ -23,6 +23,7 @@ jobs:
           sha256sum v2/install.sh
           bash v2/install.sh --verify-only
           bash -n install.sh
+          python3 v2/test-universal-install.py
           sha256sum install.sh
           bash install.sh --verify-only
   native-v2:

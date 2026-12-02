@@ -1,0 +1,55 @@
+"""Regression tests for the stable bootstrap's embedded release selector."""
+import copy
+from pathlib import Path
+import unittest
+
+script = (Path(__file__).resolve().parent.parent / "install.sh").read_text()
+code = script.split("<<'PY_RELEASE_SELECTOR'\n", 1)[1].split("\nPY_RELEASE_SELECTOR\n", 1)[0]
+namespace = {"__name__": "selector_test"}
+exec(compile(code, "install.sh:release_selector", "exec"), namespace)
+select_release = namespace["select_release"]
+
+
+def release(version, draft=False):
+    name = f"otkrytie-{version}-signed.zip"
+    return {
+        "tag_name": f"v{version}", "draft": draft, "prerelease": True,
+        "assets": [{"name": name, "state": "uploaded", "digest": "sha256:" + "a" * 64,
+                    "browser_download_url": f"https://github.com/TeenKode/NocoBase/releases/download/v{version}/{name}"}],
+    }
+
+
+class SelectorTests(unittest.TestCase):
+    def test_numeric_latest_and_draft_exclusion(self):
+        self.assertEqual(select_release([release("0.1.9"), release("0.1.10"),
+                                         release("0.2.0", True), release("0.0.99")]),
+                         ("0.1.10", "a" * 64))
+
+    def test_reject_incomplete_highest_without_fallback(self):
+        latest = release("0.2.0")
+        latest["assets"] = []
+        with self.assertRaises(ValueError):
+            select_release([release("0.1.0"), latest])
+
+    def test_reject_metadata_tampering(self):
+        for key, value in [("digest", "sha256:bad"), ("state", "new"),
+                           ("browser_download_url", "https://example.test/evil.zip")]:
+            item = copy.deepcopy(release("0.1.0"))
+            item["assets"][0][key] = value
+            with self.assertRaises(ValueError):
+                select_release([item])
+
+    def test_no_compatible_release_or_duplicate(self):
+        for items in ([], [release("0.0.9")], [release("1.0.0")],
+                      [release("0.1.0"), release("0.1.0")]):
+            with self.assertRaises(ValueError):
+                select_release(items)
+
+    def test_verifier_is_independently_pinned(self):
+        self.assertIn("verifier_version=0.1.0", script)
+        self.assertIn("verifier_sha256=5affa1184aba0dfaf4f49942436e70c89aeb5e82d2090aa60ccb1c93ac527f73", script)
+        self.assertIn('bash "$stage/launcher.sh" "$mode" "$stage/artifact.zip" "$version" "$fingerprint"', script)
+
+
+if __name__ == "__main__":
+    unittest.main()
