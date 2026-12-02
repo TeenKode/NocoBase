@@ -105,3 +105,14 @@ CLI updater 0.1.2: интерактивный подписанный launcher з
 
 
 В кандидате 0.1.2 `--inspect-recovery` дополнительно возвращает `restore_reconciliation` с `assessment` и `next_step`. Это только диагностический план при совпадении защищённых evidence, старого active release и закрытого прежнего gateway. `acknowledge_*` означает, что соответствующая операция уже наблюдается в ресурсах, но durable intent ещё не подтверждён журналом; не повторять её вручную. `manual_review_required` означает недостаточные либо противоречивые evidence. Команду выполнения этого плана кандидат пока не предоставляет. Не запускать приложение, не менять БД/файлы или marker по одному полю next_step; actual service quiescence, guard и admin units ещё должны быть проверены.
+
+
+## 0.1.2 candidate: one-step interrupted restore reconciliation (not published)
+
+Only after `--inspect-recovery` reports `restore_reconciliation.assessment=explicit_reconciliation_candidate`, use the exact operation ID and its protected backup directory with the signed updater:
+
+```bash
+sudo python3 /opt/otkrytie/current/../bootstrap/update-v2.py --reconcile-restore OPERATION_ID --backup-dir /root/otkrytie-backups/ACTUAL_OPERATION_DIRECTORY
+```
+
+Each invocation performs **at most one** evidence-checked step. It requires a verified backup manifest and restore identity, the previous release as `current`, the previous gateway configuration actively returning HTTP 503, the application and all administrative units stopped, the exact installed start guard, and the original administrative-unit inventory. Database switching also refuses any remaining connections. It never starts the application, opens the gateway, changes `VERSION`/`current`, or releases the update marker. After a physical DB/storage rename it leaves the journal pending; invoke the command again only after checking its JSON result so the next invocation acknowledges the observed identity instead of repeating the rename. `next_step=complete_rollback` means stop: a separate rollback-completion command is not implemented yet. Any changed/ambiguous evidence refuses the operation. This candidate is not published; do not use on production until CI and Proxmox acceptance.
