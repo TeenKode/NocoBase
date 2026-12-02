@@ -1,0 +1,105 @@
+"""Read-only HTTP adapter for a dedicated local, socket-activated status service.
+
+Not yet deployed. Nginx must overwrite X-Otkrytie-Origin with the configured
+HTTPS origin and route only the exact status path to this Unix socket.
+No web request may install an update or supply a command, URL or file path.
+"""
+import http.server
+import json
+import os
+import re
+import socket
+import socketserver
+
+# Reuse the existing native ACL check, not the TLS handler or its permissions.
+from gateway_tls_web import root_authorized
+from update_status import snapshot
+
+ROUTE = "/_otkrytie/updates/status"
+SOCKET_PATH = "/run/otkrytie-update-status.sock"
+ORIGIN = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?")
+MAX_RESPONSE = 64 * 1024
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(8)
+        super().setup()
+
+    def log_message(self, *_):
+        # Do not log request URLs, headers, credentials or response details.
+        pass
+
+    def respond(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(body) > MAX_RESPONSE:
+            code = 503
+            body = b'{"message":"Status unavailable"}'
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self.close_connection = True
+
+    def result(self, code, message):
+        self.respond(code, {"message": message})
+
+    def send_error(self, code, message=None, explain=None):
+        # BaseHTTPRequestHandler otherwise echoes untrusted request details.
+        self.result(code, "Запрос отклонён")
+
+    def single_header(self, name):
+        values = self.headers.get_all(name, [])
+        return values[0] if len(values) == 1 else None
+
+    def do_GET(self):
+        self.result(405 if self.path == ROUTE else 404, "Запрос отклонён")
+
+    do_HEAD = do_GET
+    do_OPTIONS = do_GET
+
+    def do_POST(self):
+        if self.path != ROUTE:
+            return self.result(404, "Страница не найдена")
+        origin = self.single_header("Origin")
+        expected = self.single_header("X-Otkrytie-Origin")
+        if not origin or not ORIGIN.fullmatch(origin) or origin != expected:
+            return self.result(403, "Запрос должен выполняться из панели")
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding", []) or lengths not in ([], ["0"]):
+            return self.result(400, "Тело запроса не допускается")
+        authorization = self.single_header("Authorization")
+        if not authorization or not root_authorized(authorization):
+            return self.result(403, "Требуется действующая роль root")
+        try:
+            data = snapshot()
+        except (OSError, ValueError, RuntimeError):
+            return self.result(503, "Диагностика временно недоступна")
+        self.respond(200, data)
+
+
+def main():
+    if (os.geteuid() != 0 or os.environ.get("LISTEN_PID") != str(os.getpid())
+            or os.environ.get("LISTEN_FDS") != "1"):
+        raise SystemExit("Run via dedicated update-status socket")
+    # Single synchronous worker: bounded concurrent privileged operations.
+    with socketserver.UnixStreamServer(SOCKET_PATH, Handler, bind_and_activate=False) as server:
+        server.socket.close()
+        server.socket = socket.socket(fileno=3)
+        if (server.socket.family != socket.AF_UNIX
+                or server.socket.type != socket.SOCK_STREAM
+                or server.socket.getsockname() != SOCKET_PATH
+                or not server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise SystemExit("Unexpected inherited status socket")
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

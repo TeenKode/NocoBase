@@ -100,7 +100,7 @@ def clean_history(data):
                 continue
             result.append({"time": stamp, "event": record["event"],
                            "previous": previous, "target": target})
-        except (ValueError, TypeError, KeyError, UnicodeError):
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             continue
     return result[-HISTORY_LIMIT:][::-1]
 
@@ -141,10 +141,15 @@ def snapshot():
     """A whitelisted public schema; only an authorized handler may expose it."""
     try:
         installed = installed_version()
-        active = (ROOT / "current").resolve(strict=True)
-        consistent = active == ROOT / "releases" / installed / "app"
-    except (ValueError, OSError, UnicodeError, RuntimeError):
-        installed, consistent = None, False
+    except (ValueError, OSError, UnicodeError):
+        installed = None
+    consistent = False
+    if installed is not None:
+        try:
+            active = (ROOT / "current").resolve(strict=True)
+            consistent = active == ROOT / "releases" / installed / "app" and active.is_dir()
+        except (ValueError, OSError, RuntimeError):
+            pass
     return {
         "schema": 1,
         "checked_at": datetime.now(timezone.utc).isoformat(),

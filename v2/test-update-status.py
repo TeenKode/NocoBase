@@ -90,6 +90,26 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result["channel"], "preview")
         self.assertEqual(set(result["services"]), set(status.SERVICES))
 
+    def test_installed_version_survives_missing_active_link(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(status, "ROOT", Path(tmp)), \
+             patch.object(status, "installed_version", return_value="0.1.0"), \
+             patch.object(status, "service_status", return_value="unknown"), \
+             patch.object(status, "disk_status", return_value=None), \
+             patch.object(status, "history_status", return_value={"state": "absent", "entries": []}):
+            result = status.snapshot()
+            self.assertEqual(result["installed_version"], "0.1.0")
+            self.assertFalse(result["runtime_consistent"])
+            app = Path(tmp) / "releases/0.1.0/app"
+            app.mkdir(parents=True)
+            (Path(tmp) / "current").symlink_to(app)
+            self.assertTrue(status.snapshot()["runtime_consistent"])
+
+    def test_excessively_nested_history_is_ignored(self):
+        malicious = b"[" * 2000 + b"]" * 2000 + b"\n"
+        self.assertEqual(status.clean_history(malicious + encode([row()])),
+                         status.clean_history(encode([row()])))
+
     def test_history_unavailable(self):
         with patch.object(status, "read_protected", side_effect=PermissionError("private path")):
             self.assertEqual(status.history_status(), {"state": "unavailable", "entries": []})
