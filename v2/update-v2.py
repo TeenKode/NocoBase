@@ -42,7 +42,7 @@ BOOTSTRAP_FILES = (
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
-    "maintenance_gateway.py", "update_operation.py", "update_auth.py",
+    "maintenance_gateway.py", "update_operation.py", "start_guard.py", "start_guard_install.py", "update_auth.py",
     "update_log_access.py", "update_log_web.py",
 )
 
@@ -417,11 +417,35 @@ def check_rollback_start_readiness(directory, marker, *, migration_started):
         raise ValueError("Rollback restore resources do not match completed switch")
 
 
+def issue_start_permit():
+    """Issue one permit for the exact active operation/release."""
+    load_local("start_guard").issue()
+
+
 def issue_rollback_start_permit(directory, *, migration_started):
-    """CI-only integration seam; no production unit or call site yet."""
-    import start_guard
-    start_guard.issue(rollback_check=lambda marker: check_rollback_start_readiness(
+    """Issue a permit only after the operation-bound rollback is ready."""
+    guard = load_local("start_guard")
+    guard.issue(rollback_check=lambda marker: check_rollback_start_readiness(
         directory, marker, migration_started=migration_started))
+
+
+def ensure_start_guard(bundle):
+    """Install and verify the stable guard before writing an operation marker."""
+    installer = load_local("start_guard_install")
+    installer.stage(bundle / "v2")
+    result = run("systemctl", "show", "--property=ExecCondition", "--value",
+                 SERVICE, capture_output=True, text=True)
+    current = result.stdout
+    if installer.LAUNCHER_PATH in current:
+        installer.verify_effective_condition(current)
+        return
+    if current.strip():
+        raise ValueError("Existing application ExecCondition requires manual review")
+    installer.install_dropin()
+    run("systemctl", "daemon-reload")
+    result = run("systemctl", "show", "--property=ExecCondition", "--value",
+                 SERVICE, capture_output=True, text=True)
+    installer.verify_effective_condition(result.stdout)
 
 
 def restore(directory):
@@ -849,6 +873,9 @@ def update(args):
                 # Revalidate the live role after local preflight, before any
                 # operation marker is written or read capability issued.
                 require_root(session)
+            # Install and verify the effective systemd guard while the old app
+            # is healthy and before a durable marker can block its next start.
+            ensure_start_guard(bundle)
             operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
             # Link the protected backup directory to the operation before
             # changing any gateway or application state.
@@ -876,6 +903,7 @@ def update(args):
                 # even if school-model.py has not yet run.
                 migration_started = True
                 switch_active(target / "app")
+                issue_start_permit()
                 run("systemctl", "start", SERVICE)
                 ready(readiness)
                 model = boot / "school-model.py"
@@ -910,6 +938,7 @@ def update(args):
                     if migration_started:
                         restore(root)
                     write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
+                    issue_rollback_start_permit(root, migration_started=migration_started)
                     run("systemctl", "start", SERVICE)
                     ready(readiness)
                 except BaseException:
@@ -1080,6 +1109,7 @@ def recover_before_migration(operation, backup):
         for group, enabled in zip(ADMIN_UNITS, flags):
             if enabled:
                 run("systemctl", "start", group[1])
+        issue_rollback_start_permit(backup, migration_started=False)
         run("systemctl", "start", SERVICE)
         ready(load_local("api-readiness"))
         probe_admin_routes(plan, flags)
