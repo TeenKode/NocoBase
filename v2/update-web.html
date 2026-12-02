@@ -40,6 +40,28 @@
     </article>
     <article><h3>История обновлений</h3><p id="history-message"></p><div class="table-wrap"><table><thead><tr><th>Время</th><th>Событие</th><th>Версии</th></tr></thead><tbody id="history"></tbody></table></div><p>До 30 последних записей. Пути резервных копий и сырой журнал не отображаются.</p></article>
   </section>
+  <section id="log-panel" class="release" aria-labelledby="log-title">
+    <article>
+      <h2 id="log-title">Журнал операции</h2>
+      <p>Для независимого чтения при остановленном NocoBase нужен временный ключ конкретной операции. Выдача ключей из панели ещё не подключена.</p>
+      <form id="log-connect" autocomplete="off">
+        <label>Идентификатор операции<input id="log-operation" required maxlength="32" autocomplete="off" spellcheck="false"></label>
+        <label>Временный ключ<input id="log-key" required type="password" maxlength="43" autocomplete="off" spellcheck="false"></label>
+        <button type="submit">Подключить журнал</button>
+      </form>
+      <div id="log-view" hidden>
+        <div class="toolbar"><h3>Записи операции</h3><div class="log-actions">
+          <label class="log-toggle"><input id="log-autoscroll" type="checkbox" checked>Автопрокрутка</label>
+          <button id="log-refresh" type="button">Обновить</button>
+          <button id="log-copy" type="button" disabled>Копировать</button>
+          <button id="log-disconnect" type="button" class="secondary">Отключить</button>
+        </div></div>
+        <pre id="log-output" tabindex="0" aria-label="Очищенный журнал операции"></pre>
+        <p>До 100 последних записей. Ключ не сохраняется в браузере.</p>
+      </div>
+      <p id="log-message" role="status"></p>
+    </article>
+  </section>
 </main>
 </body>
 </html>
