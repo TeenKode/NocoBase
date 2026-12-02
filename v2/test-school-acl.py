@@ -36,7 +36,8 @@ def check():
     assert [str(row["id"]) for row in allowed] == [str(public["id"])]
     assert allowed[0]["title"] == public["title"] and "code" not in allowed[0]
     assert "organizationId" not in allowed[0] and "organization" not in allowed[0]
-    call("schoolSites:get", query={"filterByTk": str(private["id"])}, token=reader, expected=(403, 404))
+    hidden = call("schoolSites:get", query={"filterByTk": str(private["id"])}, token=reader, expected=(200, 403, 404))
+    assert hidden is None, "A scoped-out record was returned"
     call("schoolSites:export", token=reader, post=True, expected=(401, 403))
     call("schoolPeople:list", token=reader, expected=(401, 403))
     call("schoolPeople:get", query={"filterByTk": str(person["id"])}, token=reader, expected=(401, 403))
