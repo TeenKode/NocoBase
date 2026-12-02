@@ -473,25 +473,26 @@ class UpdateTests(unittest.TestCase):
         marker = {"phase": "rollback_failed", "operation": "a"*32}
         cases = (
             ("record_database_switch_intent", "storage_staged", "before_switch", "before_move",
-             "storage_staged", "database_switch_pending"),
+             "storage_staged", "database_switch_pending", "switch_database"),
             ("acknowledge_database_switch", "database_switch_pending", "after_switch", "before_move",
-             "database_switch_pending", "database_switched"),
+             "database_switch_pending", "database_switched", "record_storage_move_intent"),
             ("record_storage_move_intent", "database_switched", "after_switch", "before_move",
-             "database_switched", "storage_move_pending"),
+             "database_switched", "storage_move_pending", "move_old_storage"),
             ("acknowledge_storage_move", "storage_move_pending", "after_switch", "between_moves",
-             "storage_move_pending", "storage_moved"),
+             "storage_move_pending", "storage_moved", "record_storage_install_intent"),
             ("record_storage_install_intent", "storage_moved", "after_switch", "between_moves",
-             "storage_moved", "storage_install_pending"),
+             "storage_moved", "storage_install_pending", "install_restored_storage"),
             ("acknowledge_storage_install", "storage_install_pending", "after_switch", "after_install",
-             "storage_install_pending", "storage_installed"),
+             "storage_install_pending", "storage_installed", "finalize_staging"),
         )
-        for action, phase, database, storage, expected, next_phase in cases:
+        for action, phase, database, storage, expected, next_phase, next_step in cases:
             with self.subTest(action=action), patch.object(updater, "advance_restore") as advance:
                 result = updater.apply_restore_reconciliation_step(
                     backup, marker, {"phase": phase},
                     {"database": database, "storage": storage}, action)
                 advance.assert_called_once_with(backup, marker, expected, next_phase)
                 self.assertFalse(result["data_mutated"])
+                self.assertEqual(result["next_step"], next_step)
 
     def test_restore_reconcile_database_switch_is_identity_checked_and_atomic(self):
         backup = Path("/synthetic/backup")
