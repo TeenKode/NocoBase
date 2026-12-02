@@ -42,7 +42,9 @@ def call(action, *, token=None, values=None, query=None, expected=(200,), post=F
         raise AssertionError(f"{action}: status {status}, expected {expected}")
     if status >= 400:
         return None
-    return json.loads(body)["data"]
+    if not body:
+        return None
+    return json.loads(body).get("data")
 
 def key(record):
     value = record["id"]

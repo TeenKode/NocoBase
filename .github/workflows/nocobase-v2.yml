@@ -2,7 +2,7 @@ name: Native V2 validation
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/school-prototype-2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -48,6 +48,9 @@ jobs:
           python3 v2/test-runtime.py
           python3 v2/test-signed-preview.py
           python3 v2/test-api-readiness.py
+          python3 v2/test-gateway-tls-web.py
+          python3 v2/test-school-model.py
+          python3 v2/test-update-v2.py
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
@@ -268,6 +271,13 @@ jobs:
                 pool: default
                 type: disk
           PRESEED
+          egress="$(ip -4 route show default | awk 'NR==1 {print $5}')"
+          test -n "$egress"
+          sudo sysctl -w net.ipv4.ip_forward=1
+          # The hosted image can have a DROP forwarding policy from Docker.
+          # The disposable LXC only needs outbound NAT and established replies.
+          sudo iptables -I FORWARD 1 -i incusbr0 -o "$egress" -j ACCEPT
+          sudo iptables -I FORWARD 2 -i "$egress" -o incusbr0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
       - name: Verify signed installation and restart in Debian 13 LXC
         run: bash v2/accept-release-ci.sh "$RUNNER_TEMP/lxc-bundle" "$RUNNER_TEMP/lxc-launcher/install-preview.sh"
 

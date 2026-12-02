@@ -23,7 +23,6 @@ openssl pkeyutl -sign -rawin -inkey "$work/key/private.pem" -in "$work/SHA256SUM
 mkdir "$work/signed"
 mv "$work"/{release.pub,SHA256SUMS,SHA256SUMS.sig,"otkrytie-$version-preview.tar.gz"} "$work/signed/"
 python3 "$source_dir/v2/pack-delivery.py" --signed "$work/signed" --launcher "$launcher" --output "$work/delivery" --version "$version"
-rm -- "$work/key/private.pem"
 sudo incus launch images:debian/13 "$instance" -q -c security.privileged=false -c security.nesting=true
 inside() { sudo incus exec "$instance" -- "$@"; }
 wait_for_systemd() {
@@ -35,7 +34,16 @@ wait_for_systemd() {
 }
 wait_for_systemd
 inside awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}' /proc/self/uid_map
-inside bash -c 'for i in {1..60}; do if ip -4 route show default | grep -q .; then exit 0; fi; sleep 1; done; exit 1'
+inside bash -ec '
+  for i in {1..30}; do
+    if ip -4 route show default | grep -q . && timeout 3 bash -c ":</dev/tcp/deb.debian.org/80" 2>/dev/null; then
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "The Debian LXC cannot reach the configured package repository" >&2
+  exit 1
+'
 sudo incus file push "$work/delivery/otkrytie-$version-"* "$instance/root/" -q --uid=0 --gid=0 --mode=0600
 inside install -d -m 0700 /root/acceptance
 tar -C "$source_dir" -cf - VERSION scripts/native-install-helpers.sh \
@@ -71,5 +79,8 @@ inside bash -ec '
 if inside bash "/root/otkrytie-$version-install.sh" --install "/root/otkrytie-$version-signed.zip" "$version" "$fingerprint"; then
   echo 'Repeated full installer accepted an existing installation' >&2
   exit 1
+fi
+if [[ "$version" == 0.1.0 ]]; then
+  bash "$source_dir/v2/accept-prototype-ci.sh" "$instance" "$work/delivery" "$work/key/private.pem" "$launcher" "$version"
 fi
 echo 'Unprivileged Debian 13 LXC: interactive install, reboot, persisted records and full repeat refusal passed'

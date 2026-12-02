@@ -17,14 +17,17 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/bundle"
 mkdir -p "$bundle/"{v2/dependencies,v2/deploy,scripts,deploy,runtime/bin,runtime/lib/node_modules}
 install -m 0644 "$here/VERSION" "$here/.node-version" "$bundle/"
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,install-preflight.sh,install-native-preview.sh,prepare-system.sh,validate-runtime.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,INSTALLER.md} "$bundle/v2/"
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,install-preflight.sh,install-native-preview.sh,prepare-system.sh,validate-runtime.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,INSTALLER.md} "$bundle/v2/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS,PROVENANCE.json} "$bundle/v2/dependencies/"
 install -m 0644 "$here/v2/deploy/otkrytie.service" "$bundle/v2/deploy/"
 install -m 0644 "$here/scripts/native-install-helpers.sh" "$bundle/scripts/"
-install -m 0644 "$here/deploy/otkrytie-gateway.service" "$bundle/deploy/"
+install -m 0644 "$here/deploy/"{otkrytie-gateway.service,otkrytie-tls.service,otkrytie-tls.socket} "$bundle/deploy/"
 install -m 0755 "$nodebin" "$bundle/runtime/bin/node"
 install -m 0644 "$nodehome/LICENSE" "$bundle/runtime/LICENSE"
 cp -a "$nodehome/lib/node_modules/npm" "$global/yarn" "$bundle/runtime/lib/node_modules/"
+for license in LICENSE lib/node_modules/npm/LICENSE lib/node_modules/yarn/LICENSE; do
+  [[ -s "$bundle/runtime/$license" && ! -L "$bundle/runtime/$license" ]]
+done
 ln -s ../lib/node_modules/npm/bin/npm-cli.js "$bundle/runtime/bin/npm"
 ln -s ../lib/node_modules/npm/bin/npx-cli.js "$bundle/runtime/bin/npx"
 ln -s ../lib/node_modules/yarn/bin/yarn.js "$bundle/runtime/bin/yarn"
