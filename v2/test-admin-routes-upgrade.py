@@ -68,6 +68,20 @@ class AdminTransitionTests(unittest.TestCase):
         self.reload.assert_not_called()
         self.assertFalse(any(c.args[:2] == ("systemctl", "stop") for c in self.run.call_args_list))
 
+    def test_external_unit_created_during_transition_is_not_deleted(self):
+        plan = updater.prepare_admin_routes(self.bundle, self.stage)
+        updater.quiesce_admin_routes(plan)
+        outsider = self.units / updater.STATUS_UNITS[1]
+        outsider.write_text("external socket")
+        with self.assertRaisesRegex(ValueError, "unit"):
+            updater.activate_admin_routes(plan)
+        updater.restore_admin_routes(plan)
+        self.assertEqual(outsider.read_text(), "external socket")
+        self.assertFalse((self.units / updater.STATUS_UNITS[0]).exists())
+        self.assertFalse(any(c.args[:3] == ("systemctl", "disable", "--now")
+                             for c in self.run.call_args_list))
+        self.assertEqual(self.config.read_text(), self.before)
+
     def test_partial_activation_can_rollback(self):
         plan = updater.prepare_admin_routes(self.bundle, self.stage)
         updater.quiesce_admin_routes(plan)

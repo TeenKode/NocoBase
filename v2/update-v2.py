@@ -191,7 +191,8 @@ def prepare_admin_routes(bundle, staging):
     return {"old_flags": old_flags, "new_groups": tuple(new_groups),
             "unit_bytes": unit_bytes, "old": old_config.encode("ascii"),
             "candidate": desired.encode("ascii"), "host": host,
-            "port": settings[0], "certificate": old_certificate}
+            "port": settings[0], "certificate": old_certificate,
+            "created_units": set(), "started_groups": set()}
 
 
 def stop_admin_group(group):
@@ -222,9 +223,12 @@ def activate_admin_routes(plan):
             if (UNITS / name).exists() or (UNITS / name).is_symlink():
                 raise ValueError("Административный unit появился во время обновления")
             write_file(UNITS / name, plan["unit_bytes"][name], mode=0o644)
+            plan["created_units"].add(name)
     run("systemctl", "daemon-reload")
     for group in ADMIN_UNITS:
         if group in plan["new_groups"]:
+            # Include attempted activation: enable may succeed before start fails.
+            plan["started_groups"].add(group)
             run("systemctl", "enable", "--now", group[1])
         else:
             run("systemctl", "start", group[1])
@@ -240,15 +244,14 @@ def restore_admin_routes(plan):
     for group, enabled in zip(ADMIN_UNITS, plan["old_flags"]):
         if enabled:
             stop_admin_group(group)
-        elif (UNITS / group[1]).is_file():
+        elif group in plan["started_groups"]:
             run("systemctl", "disable", "--now", group[1])
-            if (UNITS / group[0]).is_file():
-                run("systemctl", "stop", group[0])
+            run("systemctl", "stop", group[0])
     write_file(ETC / "gateway.conf", plan["old"])
     for group in plan["new_groups"]:
         for name in group:
             path = UNITS / name
-            if path.exists() or path.is_symlink():
+            if name in plan["created_units"] and (path.exists() or path.is_symlink()):
                 if protected(path).read_bytes() != plan["unit_bytes"][name]:
                     raise ValueError("Неизвестный unit при откате; требуется ручная проверка")
                 path.unlink()

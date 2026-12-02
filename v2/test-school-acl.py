@@ -3,7 +3,6 @@ import importlib.util
 import os
 from pathlib import Path
 import secrets
-from unittest.mock import patch
 import urllib.request
 
 import update_status_web as status_web
@@ -35,18 +34,43 @@ def check():
         "password": password, "roles": [role],
     }, token=root, expected=(200, 201))
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
-    # Exercise the actual shared ACL probe against the real native API.
-    # Only the fixed production loopback port changes on the disposable runner.
-    request = urllib.request.Request
-    def ci_request(url, *args, **kwargs):
-        assert url == "http://127.0.0.1:13000/api/roles:check"
-        return request("http://127.0.0.1:13002/api/roles:check", *args, **kwargs)
-    with patch.object(urllib.request, "Request", side_effect=ci_request):
-        assert status_web.root_authorized("Bearer " + root), "Native root denied"
-        assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
-        assert not status_web.root_authorized("Bearer invalid-ci-token"), "Invalid session accepted"
-        assert not status_web.root_authorized(""), "Guest granted host administration"
-    print("Native host status authorization: root allowed, reader/invalid/guest denied")
+    assert status_web.root_authorized("Bearer " + root), "Native root denied"
+    assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
+    assert not status_web.root_authorized("Bearer invalid-ci-token"), "Invalid session accepted"
+    assert not status_web.root_authorized(""), "Guest granted host administration"
+    # Go through the actual HTTPS proxy to the production-shaped socket.
+    origin = native.BASE.removesuffix("/api/")
+    assert origin == "https://127.0.0.1:18443"
+    def status_request(token=None, origin_header=origin, path=status_web.ROUTE, expected=200):
+        headers = {"Origin": origin_header}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        request = urllib.request.Request(origin + path, data=b"", headers=headers, method="POST")
+        try:
+            with native.opener.open(request, timeout=25) as response:
+                code, body = response.status, response.read(65537)
+                assert response.headers.get("X-Otkrytie-Updates") == "1"
+                assert response.headers.get("Cache-Control") == "no-store"
+        except urllib.error.HTTPError as error:
+            with error:
+                code, body = error.code, error.read(65537)
+        assert code == expected, f"Host status HTTP {code}, expected {expected}"
+        assert len(body) <= 65536
+        if code == 200:
+            import json
+            data = json.loads(body)
+            assert data["schema"] == 1
+            assert data["installed_version"] == os.environ["OTKRYTIE_CI_VERSION"]
+            assert data["runtime_consistent"] is True
+            assert data["apply_enabled"] is False and data["stable_enabled"] is False
+            assert data["history"]["state"] == "absent"
+    status_request(root)
+    status_request(reader, expected=403)
+    status_request(expected=403)
+    status_request("invalid-ci-token", expected=403)
+    status_request(root, origin_header="https://other.example.test", expected=403)
+    status_request(reader, path=status_web.RELEASE_ROUTE, expected=403)
+    print("Native HTTPS host diagnostics passed: root allowed, reader/invalid/guest/cross-origin denied")
     call("schoolSites:list", expected=(401, 403))
     allowed = call("schoolSites:list", token=reader)
     assert [str(row["id"]) for row in allowed] == [str(public["id"])]
