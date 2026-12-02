@@ -2,7 +2,8 @@
 
 Never executes on a user installation. The stopped synthetic CI database is
 read only. A random rehearsal database is created, verified and removed.
-No real school data, no application version switch or database rename.
+No real school data or application version switch. Separate synthetic fixture
+DBs exercise real rename/reconciliation after injected journal interruptions.
 """
 import importlib.util
 import os
@@ -258,6 +259,7 @@ def interruption_scenario(work, failure_phase, expected_first):
 
 def rehearse_interrupted_restore(work):
     for index, (phase, action) in enumerate((
+            ("database_switch_pending", "record_database_switch_intent"),
             ("database_switched", "acknowledge_database_switch"),
             ("storage_moved", "acknowledge_storage_move"),
             ("storage_installed", "acknowledge_storage_install"),
@@ -272,10 +274,15 @@ def main():
     os.umask(0o077)
     try:
         with tempfile.TemporaryDirectory(prefix=".otkrytie-rehearsal-", dir="/root") as directory:
-            rehearsal(Path(directory))
-            rehearse_interrupted_restore(Path(directory))
+            work = Path(directory)
+            rehearsal(work)
+            original_schema = schema(SOURCE)
+            original_inventory = inventory(SOURCE, work)
+            rehearse_interrupted_restore(work)
+            if schema(SOURCE) != original_schema or inventory(SOURCE, work) != original_inventory:
+                raise ValueError("Synthetic NocoBase source changed during interrupted restore rehearsal")
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
-        raise SystemExit("Native backup rehearsal failed; no source database replacement") from None
+        raise SystemExit("Native backup or interrupted restore rehearsal failed; inspect synthetic fixture") from None
     print("Verified native backup rehearsal: schema, row fingerprints, sequences, synthetic attachments and unchanged source", flush=True)
     print("Verified interrupted restore with real PostgreSQL renames and directory identities; no application startup", flush=True)
 
