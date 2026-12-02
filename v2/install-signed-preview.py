@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 MAX_ARCHIVE = 1024**3
 MAX_UNPACKED = 4 * 1024**3
@@ -34,6 +35,34 @@ def snapshot(source, target, limit):
                 out.write(block)
         if total != info.st_size:
             raise ValueError("Input size changed")
+
+def snapshot_zip(source, stage, version):
+    """Copy only the four expected regular members; never extract arbitrary ZIP paths."""
+    name = f"otkrytie-{version}-preview.tar.gz"
+    limits = {name: MAX_ARCHIVE, "release.pub": 4096,
+              "SHA256SUMS": 4096, "SHA256SUMS.sig": 64}
+    private_zip = stage / "source.zip"
+    snapshot(source, private_zip, MAX_ARCHIVE + 1024**2)
+    with zipfile.ZipFile(private_zip) as archive:
+        infos = archive.infolist()
+        if len(infos) != len(limits) or {i.filename for i in infos} != limits.keys():
+            raise ValueError("Unexpected signed artifact ZIP inventory")
+        for info in infos:
+            limit = limits[info.filename]
+            mode = info.external_attr >> 16
+            if (info.is_dir() or stat.S_IFMT(mode) not in (0, stat.S_IFREG)
+                    or info.flag_bits & 1 or not 0 < info.file_size <= limit):
+                raise ValueError("Unsafe ZIP member")
+            total = 0
+            with archive.open(info) as inp, (stage / info.filename).open("xb") as out:
+                for block in iter(lambda: inp.read(1024 * 1024), b""):
+                    total += len(block)
+                    if total > limit:
+                        raise ValueError("ZIP member exceeds limit")
+                    out.write(block)
+            if total != info.file_size:
+                raise ValueError("ZIP member size mismatch")
+    private_zip.unlink()
 
 def run(*args):
     return subprocess.run(args, env=SAFE_ENV, check=True, timeout=30,
@@ -135,14 +164,18 @@ def unpack(archive, target, version):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--directory", type=Path, required=True)
-    p.add_argument("--public-key", type=Path, required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--directory", type=Path)
+    source.add_argument("--artifact-zip", type=Path)
+    p.add_argument("--public-key", type=Path)
     p.add_argument("--fingerprint", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--install", action="store_true")
     a = p.parse_args()
     if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", a.version):
         p.error("Expected explicit preview version")
+    if bool(a.directory) != bool(a.public_key):
+        p.error("--directory requires --public-key; ZIP uses its included public key")
     if a.install and os.geteuid() != 0:
         p.error("Installation requires root")
     os.umask(0o077)
@@ -150,11 +183,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".otkrytie-verified-", dir="/root" if a.install else None) as tmp:
         stage = Path(tmp)
         name = f"otkrytie-{a.version}-preview.tar.gz"
-        for source, filename, limit in ((a.public_key, "release.pub", 4096),
-            (a.directory / "SHA256SUMS", "SHA256SUMS", 4096),
-            (a.directory / "SHA256SUMS.sig", "SHA256SUMS.sig", 64),
-            (a.directory / name, name, MAX_ARCHIVE)):
-            snapshot(source, stage / filename, limit)
+        if a.artifact_zip:
+            snapshot_zip(a.artifact_zip, stage, a.version)
+        else:
+            for source, filename, limit in ((a.public_key, "release.pub", 4096),
+                (a.directory / "SHA256SUMS", "SHA256SUMS", 4096),
+                (a.directory / "SHA256SUMS.sig", "SHA256SUMS.sig", 64),
+                (a.directory / name, name, MAX_ARCHIVE)):
+                snapshot(source, stage / filename, limit)
         archive = verify(stage, a.version, a.fingerprint)
         bundle = stage / "bundle"
         bundle.mkdir(mode=0o700)
@@ -171,5 +207,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         raise SystemExit("Signed preview refused or failed: " + str(error))
