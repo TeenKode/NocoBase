@@ -57,6 +57,7 @@ jobs:
           python3 v2/test-update-auth.py
           python3 v2/test-update-broker.py
           python3 v2/test-update-log-access.py
+          python3 v2/test-update-log-web.py
           python3 v2/test-gateway-tls.py
           python3 v2/test-initial-login.py
           python3 v2/test-network-install-command.py
