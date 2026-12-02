@@ -1217,15 +1217,15 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
     phase = progress["phase"]
     database, storage = resources["database"], resources["storage"]
     transitions = {
-        "record_database_switch_intent": ("storage_staged", "database_switch_pending"),
-        "acknowledge_database_switch": ("database_switch_pending", "database_switched"),
-        "record_storage_move_intent": ("database_switched", "storage_move_pending"),
-        "acknowledge_storage_move": ("storage_move_pending", "storage_moved"),
-        "record_storage_install_intent": ("storage_moved", "storage_install_pending"),
-        "acknowledge_storage_install": ("storage_install_pending", "storage_installed"),
+        "record_database_switch_intent": ("storage_staged", "database_switch_pending", "switch_database"),
+        "acknowledge_database_switch": ("database_switch_pending", "database_switched", "record_storage_move_intent"),
+        "record_storage_move_intent": ("database_switched", "storage_move_pending", "move_old_storage"),
+        "acknowledge_storage_move": ("storage_move_pending", "storage_moved", "record_storage_install_intent"),
+        "record_storage_install_intent": ("storage_moved", "storage_install_pending", "install_restored_storage"),
+        "acknowledge_storage_install": ("storage_install_pending", "storage_installed", "finalize_staging"),
     }
     if action in transitions:
-        expected, next_phase = transitions[action]
+        expected, next_phase, next_step = transitions[action]
         if phase != expected:
             raise ValueError("Restore journal changed before reconciliation")
         expected_resources = {
@@ -1239,7 +1239,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
         if (database, storage) != expected_resources:
             raise ValueError("Restore resources changed before journal reconciliation")
         advance_restore(backup, marker, expected, next_phase)
-        return {"action": action, "restore_phase": next_phase, "data_mutated": False}
+        return {"action": action, "restore_phase": next_phase, "next_step": next_step, "data_mutated": False}
 
     if action == "switch_database":
         if (phase, database, storage) != ("database_switch_pending", "before_switch", "before_move"):
@@ -1313,7 +1313,7 @@ def apply_restore_reconciliation_step(backup, marker, progress, resources, actio
             staging.rmdir()
             sync_directory(DATA.parent)
         advance_restore(backup, marker, "storage_installed", "complete")
-        return {"action": action, "restore_phase": "complete", "data_mutated": False}
+        return {"action": action, "restore_phase": "complete", "next_step": "verify_rollback_start_readiness", "data_mutated": False}
 
     if action == "verify_rollback_start_readiness":
         check_rollback_start_readiness(backup, marker, migration_started=True)
