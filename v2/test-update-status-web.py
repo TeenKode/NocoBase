@@ -1,6 +1,7 @@
 """Real HTTP parsing over a local socket pair; no real credentials or system writes."""
 import json
 import socket
+import struct
 import unittest
 from unittest.mock import patch
 
@@ -211,9 +212,11 @@ class VerifyWebTests(unittest.TestCase):
                             (dict(VERIFY_GOOD, apply_enabled=True), False),
                             (dict(VERIFY_GOOD, signature_verified=False), False),
                             (dict(VERIFY_GOOD, schema=True), False),
-                            (dict(VERIFY_GOOD, state="unknown"), False)]:
+                            (dict(VERIFY_GOOD, state="unknown"), False),
+                            (dict(VERIFY_GOOD, state=[]), False)]:
             with self.subTest(data=data), patch.object(verify_web.socket, "socket") as factory:
                 client = factory.return_value.__enter__.return_value
+                client.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
                 client.recv.side_effect = [json.dumps(data).encode()+b"\n", b""]
                 if valid:
                     self.assertEqual(verify_web.verify_via_broker("0.1.2", "synthetic-token"), VERIFY_GOOD)
@@ -223,6 +226,14 @@ class VerifyWebTests(unittest.TestCase):
                 client.connect.assert_called_once_with(verify_web.BROKER_PATH)
                 sent = json.loads(client.sendall.call_args.args[0])
                 self.assertEqual(sent, {"action": "verify", "version": "0.1.2", "session": "synthetic-token"})
+
+    def test_nonroot_broker_peer_never_receives_session(self):
+        with patch.object(verify_web.socket, "socket") as factory:
+            client = factory.return_value.__enter__.return_value
+            client.getsockopt.return_value = struct.pack("3i", 1, 33, 33)
+            with self.assertRaisesRegex(ValueError, "Unexpected broker peer"):
+                verify_web.verify_via_broker("0.1.2", "synthetic-token")
+            client.sendall.assert_not_called()
 
     def test_errors_sanitized(self):
         with patch.object(verify_web, "require_root"), \
