@@ -1,7 +1,7 @@
 """Read-only HTTP adapter for a dedicated local, socket-activated status service.
 
-Not yet deployed. Nginx must overwrite X-Otkrytie-Origin with the configured
-HTTPS origin and route only the exact status path to this Unix socket.
+Nginx overwrites X-Otkrytie-Origin with the configured HTTPS origin and
+routes only the exact administrative paths to this Unix socket.
 No web request may install an update or supply a command, URL or file path.
 """
 import http.server
