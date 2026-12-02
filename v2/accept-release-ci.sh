@@ -23,7 +23,6 @@ openssl pkeyutl -sign -rawin -inkey "$work/key/private.pem" -in "$work/SHA256SUM
 mkdir "$work/signed"
 mv "$work"/{release.pub,SHA256SUMS,SHA256SUMS.sig,"otkrytie-$version-preview.tar.gz"} "$work/signed/"
 python3 "$source_dir/v2/pack-delivery.py" --signed "$work/signed" --launcher "$launcher" --output "$work/delivery" --version "$version"
-rm -- "$work/key/private.pem"
 sudo incus launch images:debian/13 "$instance" -q -c security.privileged=false -c security.nesting=true
 inside() { sudo incus exec "$instance" -- "$@"; }
 wait_for_systemd() {
@@ -83,5 +82,8 @@ inside bash -ec '
 if inside bash "/root/otkrytie-$version-install.sh" --install "/root/otkrytie-$version-signed.zip" "$version" "$fingerprint"; then
   echo 'Repeated full installer accepted an existing installation' >&2
   exit 1
+fi
+if [[ -f "$source_dir/v2/accept-prototype-ci.sh" ]]; then
+  bash "$source_dir/v2/accept-prototype-ci.sh" "$instance" "$work/delivery" "$work/key/private.pem" "$launcher" "$version"
 fi
 echo 'Unprivileged Debian 13 LXC: interactive install, reboot, persisted records and full repeat refusal passed'

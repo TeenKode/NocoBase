@@ -6,10 +6,16 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset PYTHONPATH PYTHONHOME BASH_ENV ENV
 mode="${1:-}"
-[[ $# == 4 && ( "$mode" == --install || "$mode" == --verify-only ) ]] || {
+if [[ "$mode" == --update && $# == 6 && "$5" == --backup-dir ]]; then
+  action_args=(--update --backup-dir "$6")
+elif [[ $# == 4 && ( "$mode" == --install || "$mode" == --verify-only ) ]]; then
+  action_args=()
+  if [[ "$mode" == --install ]]; then action_args=(--install); fi
+else
   echo 'Usage: bash install-preview.sh --install|--verify-only ARTIFACT.zip|--release VERSION TRUSTED_KEY_SHA256' >&2
+  echo '       bash install-preview.sh --update ARTIFACT.zip|--release VERSION TRUSTED_KEY_SHA256 --backup-dir PATH' >&2
   exit 2
-}
+fi
 version="$3"
 fingerprint="$4"
 if [[ "$2" == --release ]]; then
@@ -23,7 +29,7 @@ fi
   echo 'Invalid artifact, version or independently trusted fingerprint' >&2
   exit 2
 }
-if [[ "$mode" == --install ]]; then
+if [[ "$mode" != --verify-only ]]; then
   [[ $EUID == 0 ]] || { echo 'Run on a clean Debian 13 LXC as root' >&2; exit 1; }
   base=/root
   [[ -d "$base" && ! -L "$base" && -O "$base" ]]

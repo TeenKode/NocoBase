@@ -60,7 +60,8 @@ def read_gateway(directory):
         raise ValueError("Unsupported gateway certificate path")
     if stat.S_IMODE(cert_dir.lstat().st_mode) & 0o022 or not stat.S_ISDIR(cert_dir.lstat().st_mode):
         raise ValueError("Unprotected gateway certificate directory")
-    settings = int(port), int(upstream), directory, Path(run), bind
+    tls_web = "        location = /_otkrytie/tls {" in rendered
+    settings = int(port), int(upstream), directory, Path(run), bind, tls_web
     if config(host, *settings, certificate_directory=cert_dir) != rendered:
         raise ValueError("Gateway configuration was manually modified")
     return rendered, host, settings, cert_dir / "tls.crt"
@@ -119,14 +120,14 @@ def stage_certificate(stage, certificate, private_key, ca, host, port):
     return leaf_der(chain[0]), context
 
 
-def wait_for_gateway(host, port, certificate, context, timeout=15):
+def wait_for_gateway(host, port, certificate, context, timeout=15, *, path="/", header=None):
     if context is None:
         # The previous certificate may have expired. Pin its exact bytes for rollback.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     name, _ = authority(host, port)
-    query = f"GET / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n".encode("ascii")
+    query = f"GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n".encode("ascii")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -137,7 +138,7 @@ def wait_for_gateway(host, port, certificate, context, timeout=15):
                         response = http.client.HTTPResponse(tls)
                         with response:
                             response.begin()
-                            if response.status == 200:
+                            if response.status == 200 and (header is None or response.getheader(header[0]) == header[1]):
                                 return
         except (OSError, http.client.HTTPException):
             pass

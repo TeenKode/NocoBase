@@ -148,6 +148,8 @@ sudo install -m 0600 "$work/initial-login.tmp" "$work/initial-login.txt"
 rm -- "$work/initial-login.tmp"
 sudo python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt" --initial-login "$work/initial-login.txt"
 sudo rm -- "$work/initial-login.txt"
+python3 "$source_dir/school-model.py" --host 127.0.0.1 --port 18443 --ca "$work/trusted.crt" --synthetic-ci
+NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/test-school-acl.py"
 openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=localhost' \
   -addext 'subjectAltName=IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
   -keyout "$work/replacement.key" -out "$work/replacement.crt" >/dev/null 2>&1

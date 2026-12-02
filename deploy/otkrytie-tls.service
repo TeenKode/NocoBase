@@ -1,0 +1,15 @@
+[Unit]
+Description=Otkrytie administrator TLS certificate replacement
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/otkrytie/current/../bootstrap/gateway_tls_web.py
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/otkrytie /run/otkrytie-gateway
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,0 +1,301 @@
+"""Install an explicitly selected signed V2 release, with backup and rollback."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from initial_login import read_login
+from gateway import config
+from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
+
+ROOT = Path("/opt/otkrytie")
+ETC = Path("/etc/otkrytie")
+DATA = Path("/var/lib/otkrytie")
+UNITS = Path("/etc/systemd/system")
+TLS_UNITS = ("otkrytie-tls.service", "otkrytie-tls.socket")
+HISTORY = Path("/var/lib/otkrytie-updates")
+SERVICE = "otkrytie.service"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
+BOOTSTRAP_FILES = (
+    "PLATFORM_VERSION", "plugin-profile.json", "gateway.py", "gateway_tls.py", "initial_login.py",
+    "api-readiness.py", "install-signed-preview.py", "update-v2.py", "school-model.py",
+    "gateway_tls_web.py", "tls-web.html", "tls-web.js",
+)
+
+
+def load_local(name):
+    spec = spec_from_file_location(name.replace("-", "_"), Path(__file__).with_name(name + ".py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def version_key(version):
+    if not re.fullmatch(r"0\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", version):
+        raise ValueError("Укажите точный номер версии")
+    return tuple(map(int, version.split(".")))
+
+
+def run(*args, check=True, **kwargs):
+    return subprocess.run(args, timeout=300, env=ENV, check=check, **kwargs)
+
+
+def write_file(path, contents, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        os.fchmod(temporary.fileno(), mode)
+        temporary.write(contents)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        staged = Path(temporary.name)
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def protected(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Требуется абсолютный путь без символических ссылок")
+    for part in (path, *path.parents):
+        entry = part.lstat()
+        if entry.st_uid != 0 or entry.st_mode & 0o022:
+            raise ValueError(f"Каталог или файл должен быть защищён правами root: {part}")
+    return path
+
+
+def postgres(command, *args, **kwargs):
+    return run("runuser", "-u", "postgres", "--", command, *args, **kwargs)
+
+
+def backup(directory):
+    with (directory / "database.dump").open("xb") as out:
+        postgres("pg_dump", "-Fc", "--no-owner", "--no-privileges", "--dbname=otkrytie", stdout=out)
+    with (directory / "database.dump").open("rb") as archive:
+        postgres("pg_restore", "--list", stdin=archive, stdout=subprocess.DEVNULL)
+    run("tar", "-C", str(DATA), "-cf", str(directory / "storage.tar"), "storage")
+    run("tar", "-tf", str(directory / "storage.tar"), stdout=subprocess.DEVNULL)
+
+
+def restore(directory):
+    # Keep the failed database and storage available for diagnosis.
+    db = "otkrytie_restore"
+    postgres("createdb", "--owner=otkrytie", "--template=template0", "--encoding=UTF8", db)
+    with (directory / "database.dump").open("rb") as archive:
+        postgres("pg_restore", "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges",
+                 "--role=otkrytie", "--dbname=" + db, stdin=archive)
+    staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=DATA))
+    try:
+        run("tar", "-C", str(staging), "-xf", str(directory / "storage.tar"))
+        postgres("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+                 "-c", "BEGIN; ALTER DATABASE otkrytie RENAME TO otkrytie_failed; "
+                       "ALTER DATABASE otkrytie_restore RENAME TO otkrytie; COMMIT;")
+        failed = DATA / "storage.failed"
+        (DATA / "storage").rename(failed)
+        try:
+            (staging / "storage").rename(DATA / "storage")
+        except OSError:
+            failed.rename(DATA / "storage")
+            raise
+    finally:
+        shutil.rmtree(staging)
+
+
+def record(event, previous, target, directory):
+    HISTORY.mkdir(mode=0o700, exist_ok=True)
+    protected(HISTORY)
+    data = {"time": datetime.now(timezone.utc).isoformat(), "event": event,
+            "previous": previous, "target": target, "backup": str(directory)}
+    with (HISTORY / "history.jsonl").open("a", encoding="utf-8") as output:
+        output.write(json.dumps(data, ensure_ascii=False) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    print(f"{event}: {previous} → {target}. Резервная копия: {directory}", flush=True)
+
+
+@contextmanager
+def install_lock():
+    with Path("/run/lock/otkrytie-install.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def switch_active(app):
+    with tempfile.TemporaryDirectory(prefix=".current-", dir=ROOT) as temp:
+        link = Path(temp) / "current"
+        link.symlink_to(app)
+        os.replace(link, ROOT / "current")
+
+
+def ready(readiness):
+    # Reuse the native loopback probe. The application service has no external listener.
+    opener, base = readiness.client("127.0.0.1", 13000, None)
+    readiness.wait_ready(opener, base, 120)
+
+
+def enable_web_tls(bundle, staging):
+    old_config, host, settings, certificate = read_gateway(ETC)
+    if settings[-1]:
+        return
+    replacement = config(host, *settings[:-1], tls_web=True, certificate_directory=certificate.parent)
+    candidate = staging / "gateway.conf"
+    candidate.write_text(replacement)
+    run("nginx", "-t", "-e", "stderr", "-c", str(candidate))
+    for name in TLS_UNITS:
+        path = UNITS / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("Найдена существующая конфигурация веб-загрузки TLS")
+    backup_config = staging / "previous-gateway.conf"
+    backup_config.write_text(old_config)
+    for name in TLS_UNITS:
+        write_file(UNITS / name, (bundle / "deploy" / name).read_bytes(), mode=0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", TLS_UNITS[1])
+    write_file(ETC / "gateway.conf", candidate.read_bytes())
+    reload_service("otkrytie-gateway.service")
+    wait_for_gateway(host, settings[0], leaf_der(certificate.read_bytes()), None,
+                     path="/_otkrytie/tls", header=("X-Otkrytie-TLS", "1"))
+
+
+def undo_web_tls(staging):
+    old = staging / "previous-gateway.conf"
+    if not old.exists():
+        return
+    write_file(ETC / "gateway.conf", old.read_bytes())
+    reload_service("otkrytie-gateway.service")
+    run("systemctl", "disable", "--now", TLS_UNITS[1], check=False)
+    run("systemctl", "stop", TLS_UNITS[0], check=False)
+    for name in TLS_UNITS:
+        (UNITS / name).unlink(missing_ok=True)
+    run("systemctl", "daemon-reload")
+
+
+def staged_bundle(stage, version, source):
+    verifier = load_local("install-signed-preview")
+    key = protected(ETC / "release.pub")
+    der = verifier.run("openssl", "pkey", "-pubin", "-in", str(key), "-outform", "DER")
+    fingerprint = hashlib.sha256(der).hexdigest()
+    if source is None:
+        source = verifier.fetch_release(version, stage / "download.zip")
+    verifier.snapshot_zip(source, stage, version)
+    archive = verifier.verify(stage, version, fingerprint)
+    bundle = stage / "bundle"
+    bundle.mkdir(mode=0o700)
+    verifier.unpack(archive, bundle, version)
+    return bundle
+
+
+def update(args):
+    previous = protected(ETC / "VERSION").read_text().strip()
+    if version_key(args.version) <= version_key(previous):
+        raise ValueError("Целевая версия должна быть новее установленной")
+    current = ROOT / "releases" / previous / "app"
+    if (ROOT / "current").resolve(strict=True) != current:
+        raise ValueError("Текущий каталог выпуска не совпадает с установленной версией")
+    active_bootstrap = current.parent / "bootstrap"
+    if not active_bootstrap.exists():
+        active_bootstrap = ROOT / "bootstrap"
+    target = ROOT / "releases" / args.version
+    if target.exists() or target.is_symlink():
+        raise ValueError("Каталог целевого выпуска уже существует")
+    backup_root = protected(args.backup_dir)
+    if not backup_root.is_dir() or any(base == backup_root or base in backup_root.parents for base in (ROOT, ETC, DATA, HISTORY)):
+        raise ValueError("Выберите отдельный каталог резервных копий")
+    if (DATA / "storage.failed").exists():
+        raise ValueError("Разберите результаты предыдущего отката перед повторной попыткой")
+    read_login(args.initial_login)
+    readiness = load_local("api-readiness")
+    with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary:
+        bundle = staged_bundle(Path(temporary), args.version, args.bundle)
+        for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
+            if (bundle / "v2" / relative).read_bytes() != (active_bootstrap / relative).read_bytes():
+                raise ValueError("Требуется отдельная миграция версии NocoBase, зависимостей или профиля плагинов")
+        current_node = run("/opt/otkrytie-node/bin/node", "--version", capture_output=True, text=True).stdout.strip()
+        if current_node != "v" + (bundle / ".node-version").read_text().strip():
+            raise ValueError("Требуется отдельная миграция версии Node.js")
+        target.mkdir()
+        target.chmod(0o755)
+        try:
+            run("cp", "-a", "--reflink=auto", str(current), str(target / "app"))
+            boot = target / "bootstrap"
+            boot.mkdir()
+            boot.chmod(0o755)
+            for name in BOOTSTRAP_FILES:
+                src = bundle / "v2" / name
+                if src.is_file():
+                    shutil.copyfile(src, boot / name)
+            deps = boot / "dependencies"
+            deps.mkdir()
+            deps.chmod(0o755)
+            shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
+            root = Path(tempfile.mkdtemp(prefix=f"before-{previous}-", dir=backup_root))
+            record("started", previous, args.version, root)
+            switched = False
+            migration_started = False
+            try:
+                run("systemctl", "stop", SERVICE)
+                backup(root)
+                switch_active(target / "app")
+                switched = True
+                run("systemctl", "start", SERVICE)
+                ready(readiness)
+                model = boot / "school-model.py"
+                if model.exists():
+                    migration_started = True
+                    # Internal maintenance stays on loopback. The request never uses a proxy.
+                    run("python3", str(model), "--host", "127.0.0.1", "--port", "13000",
+                        "--local-http", "--initial-login", str(args.initial_login))
+                if (boot / "gateway_tls_web.py").exists():
+                    enable_web_tls(bundle, root)
+                write_file(ETC / "VERSION", (args.version + "\n").encode(), mode=0o644)
+                record("updated", previous, args.version, root)
+            except BaseException:
+                run("systemctl", "stop", SERVICE)
+                if switched:
+                    switch_active(current)
+                try:
+                    undo_web_tls(root)
+                    if migration_started:
+                        restore(root)
+                    write_file(ETC / "VERSION", (previous + "\n").encode(), mode=0o644)
+                    run("systemctl", "start", SERVICE)
+                    ready(readiness)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    record("rollback_failed", previous, args.version, root)
+                    raise
+                record("rolled_back", previous, args.version, root)
+                raise
+        except BaseException:
+            if (ROOT / "current").resolve() != target / "app":
+                shutil.rmtree(target)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("--backup-dir", required=True, type=Path)
+    parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
+    parser.add_argument("--initial-login", type=Path, default=ETC / "initial-login.txt")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.exit(2, "Обновление требует root\n")
+    os.umask(0o077)
+    try:
+        with install_lock():
+            update(args)
+    except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        sys.exit(f"Обновление завершилось ошибкой: {exc}")
+
+
+if __name__ == "__main__":
+    main()
