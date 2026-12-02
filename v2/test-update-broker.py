@@ -1,5 +1,6 @@
 """Synthetic admission and signed preflight tests; no network or host writes."""
 from contextlib import nullcontext
+import hashlib
 import json
 import subprocess
 import os
@@ -132,7 +133,7 @@ class BrokerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     broker.recover_cache()
 
-    def exercise(self, *, enough=True, published=True, compatible=True):
+    def exercise(self, *, enough=True, published=True, compatible=True, changed=False, bad_download=False, dangling_failed=False):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             updater = Mock()
@@ -140,32 +141,78 @@ class BrokerTests(unittest.TestCase):
             updater.install_lock.side_effect = lambda: nullcontext()
             updater.gateway_lock.side_effect = lambda: nullcontext()
             updater.preflight_target.return_value = ("0.1.0", None, None, root / "bootstrap", None)
-            updater.staged_bundle.return_value = root / "signed"
+            archive = b"synthetic signed archive"
+            selected = {"version": "0.1.2", "archive_bytes": len(archive),
+                        "archive_sha256": hashlib.sha256(archive).hexdigest()}
+            def stage(directory, target, source):
+                path = directory / "download.zip"
+                path.write_bytes(b"x" * len(archive) if bad_download else archive)
+                path.chmod(0o600)
+                return root / "signed"
+            updater.staged_bundle.side_effect = stage
+            if dangling_failed:
+                updater.DATA.mkdir()
+                (updater.DATA / "storage.failed").symlink_to(root / "missing")
+            latest = dict(selected, archive_sha256="0" * 64) if changed else selected
             if not compatible:
                 updater.check_compatibility.side_effect = ValueError("private")
             with patch.object(broker, "STAGING", root), \
                  patch.object(broker, "load_updater", return_value=updater), \
                  patch.object(broker, "inventory", return_value=[]), \
-                 patch.object(broker, "select_preview", return_value={"version": "0.1.2"} if published else None), \
+                 patch.object(broker, "OWNER", os.getuid()), \
+                 patch.object(broker, "select_preview", side_effect=[selected, latest] if published else [None]), \
                  patch.object(broker.os, "statvfs", return_value=SimpleNamespace(f_bavail=broker.STAGING_MIN_BYTES if enough else 0, f_frsize=1)), \
                  patch.object(broker, "require_root") as auth:
                 data = broker.dispatch(request(), 0)
             self.assertFalse(data["apply_enabled"])
             updater.update.assert_not_called()
             updater.restore.assert_not_called()
-            if not published or not enough:
+            if not published or not enough or dangling_failed:
                 updater.staged_bundle.assert_not_called()
             else:
                 self.assertEqual(updater.staged_bundle.call_args.args[1:], ("0.1.2", None))
-                updater.check_compatibility.assert_called_once_with(root / "signed", root / "bootstrap")
-            self.assertEqual(list(root.iterdir()), [])
-            if enough and published and compatible:
+                if bad_download:
+                    updater.check_compatibility.assert_not_called()
+                else:
+                    updater.check_compatibility.assert_called_once_with(root / "signed", root / "bootstrap")
+            self.assertEqual(list(root.iterdir()), [updater.DATA] if dangling_failed else [])
+            if enough and published and compatible and not changed and not bad_download and not dangling_failed:
                 self.assertEqual(auth.call_count, 3)
                 self.assertTrue(data["signature_verified"])
                 self.assertEqual(data["compatibility"], "compatible")
             else:
                 self.assertFalse(data["signature_verified"])
             return data["state"]
+
+    def test_refuses_changed_preview_and_download_identity(self):
+        self.assertEqual(self.exercise(changed=True), "verification_refused")
+        self.assertEqual(self.exercise(bad_download=True), "verification_refused")
+        self.assertEqual(self.exercise(dangling_failed=True), "verification_refused")
+
+    def test_download_identity_rejects_link_and_unsafe_permissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = b"fixture"
+            selected = {"archive_bytes": len(data),
+                        "archive_sha256": hashlib.sha256(data).hexdigest()}
+            path = root / "download.zip"
+            path.write_bytes(data)
+            path.chmod(0o600)
+            with patch.object(broker, "OWNER", os.getuid()):
+                broker.verify_download_identity(path, selected)
+                with self.assertRaises(ValueError):
+                    broker.verify_download_identity(path, dict(selected, archive_bytes=1))
+                path.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    broker.verify_download_identity(path, selected)
+                path.chmod(0o600)
+                link = root / "link.zip"
+                link.symlink_to(path)
+                with self.assertRaises(OSError):
+                    broker.verify_download_identity(link, selected)
+                os.link(path, root / "hardlink.zip")
+                with self.assertRaises(ValueError):
+                    broker.verify_download_identity(path, selected)
 
     def test_verified_target_is_advisory(self):
         self.assertEqual(self.exercise(), "verified_compatible")
