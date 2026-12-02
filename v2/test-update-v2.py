@@ -423,7 +423,7 @@ class UpdateTests(unittest.TestCase):
                 if path == etc / "gateway.conf":
                     return blocked
                 if path == etc / "VERSION":
-                    return b"0.1.0\\n"
+                    return b"0.1.0\n"
                 if path == cert:
                     return b"certificate"
                 raise AssertionError(path)
