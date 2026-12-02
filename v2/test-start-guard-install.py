@@ -48,14 +48,22 @@ class StartGuardInstallTests(unittest.TestCase):
             installer.stage(self.source, self.destination)
         self.assertEqual(path.read_text(), "changed")
 
+    def seed_legacy_source(self):
+        parent = Path(__file__).parent
+        for name in installer.MODULES:
+            source = parent / name
+            if name == "gateway.py":
+                source = parent / "fixtures" / "guard-v1-gateway.txt"
+            (self.source / name).write_bytes(source.read_bytes())
+
     def test_pinned_legacy_snapshot_matches_reviewed_sources(self):
-        actual = installer.expected_files(Path(__file__).parent)
+        self.seed_legacy_source()
+        actual = installer.expected_files(self.source)
         self.assertEqual({name: hashlib.sha256(data).hexdigest()
                           for name, data in actual.items()}, installer.LEGACY_SHA256)
 
     def test_compatible_gateway_change_keeps_original_guard_unchanged(self):
-        for name in installer.MODULES:
-            (self.source / name).write_bytes((Path(__file__).parent / name).read_bytes())
+        self.seed_legacy_source()
         installer.stage(self.source, self.destination)
         original = {p.name: (p.stat().st_ino, p.read_bytes()) for p in self.destination.iterdir()}
         (self.source / "gateway.py").write_text("# new rendering dependency\n")
@@ -68,8 +76,7 @@ class StartGuardInstallTests(unittest.TestCase):
             installer.verify(self.destination, expected)
 
     def test_compatibility_refuses_protocol_change_or_modified_legacy_bytes(self):
-        for name in installer.MODULES:
-            (self.source / name).write_bytes((Path(__file__).parent / name).read_bytes())
+        self.seed_legacy_source()
         installer.stage(self.source, self.destination)
         (self.source / "gateway.py").write_text("# new rendering dependency\n")
         expected = installer.expected_files(self.source)
