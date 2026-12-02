@@ -391,11 +391,20 @@ for path in /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-st
   [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing start guard fixture' >&2; exit 1; }
 done
 start_guard_fixture=1
-sudo install -d -m 0700 /etc/otkrytie/start-guard
+# Stage the exact root-only bootstrap through the candidate installer.
+sudo /usr/bin/python3 -I -B - "$source_dir" <<'PYTHON_INSTALL_GUARD'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import start_guard_install as installer
+installer.stage(Path(sys.argv[1]))
+installer.stage(Path(sys.argv[1]))
+PYTHON_INSTALL_GUARD
+# The real isolated launcher must allow an idle start.
+sudo /usr/bin/python3 -I -B /etc/otkrytie/start-guard/launch.py
 # Use a dedicated protected release tree: hosted runners may own /opt.
 sudo install -d -m 0700 "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app"
 sudo ln -s "/etc/otkrytie/start-guard/releases/$OTKRYTIE_CI_VERSION/app" /etc/otkrytie/start-guard/current
-sudo install -m 0600 "$source_dir/"{start_guard.py,update_operation.py,maintenance_gateway.py,gateway.py} /etc/otkrytie/start-guard/
 sudo tee /etc/systemd/system/otkrytie-ci-start-guard.service >/dev/null <<'UNIT'
 [Unit]
 Description=Disposable start guard integration fixture
@@ -414,7 +423,7 @@ ExecStart=/usr/bin/true
 UNIT
 # Isolated Python ignores the script directory by default. The root-owned
 # launcher inserts only its fixed trusted directory, not user PYTHONPATH.
-sudo tee /etc/otkrytie/start-guard/launch.py >/dev/null <<'PYTHON_GUARD'
+sudo tee /etc/otkrytie/start-guard/fixture-launch.py >/dev/null <<'PYTHON_GUARD'
 import sys
 sys.path.insert(0, "/etc/otkrytie/start-guard")
 from pathlib import Path
@@ -422,8 +431,8 @@ import start_guard
 start_guard.ROOT = Path("/etc/otkrytie/start-guard")
 raise SystemExit(start_guard.main())
 PYTHON_GUARD
-sudo chmod 0600 /etc/otkrytie/start-guard/launch.py
-sudo sed -i 's|start-guard/start_guard.py|start-guard/launch.py|' /etc/systemd/system/otkrytie-ci-start-guard.service
+sudo chmod 0600 /etc/otkrytie/start-guard/fixture-launch.py
+sudo sed -i 's|start-guard/start_guard.py|start-guard/fixture-launch.py|' /etc/systemd/system/otkrytie-ci-start-guard.service
 sudo systemctl daemon-reload
 sudo systemctl start otkrytie-ci-start-guard.service
 sudo systemctl is-active --quiet otkrytie-ci-start-guard.service
