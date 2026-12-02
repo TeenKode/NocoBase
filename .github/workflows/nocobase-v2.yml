@@ -10,6 +10,18 @@ concurrency:
   group: v2-smoke-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  verify-published-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify short bootstrap against immutable published preview
+        run: |
+          bash -n v2/install.sh
+          sha256sum v2/install.sh
+          bash v2/install.sh --verify-only
   native-v2:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
