@@ -142,7 +142,7 @@ start_guard_install.stage(source)
 start_guard_install.install_dropin()
 PYTHON_START_GUARD
 systemctl daemon-reload
-condition="$(systemctl show --property=ExecCondition --value otkrytie.service)"
+condition="$(systemctl show --property=ExecConditionEx --value otkrytie.service)"
 python3 - "$here/v2" "$condition" <<'PYTHON_VERIFY_GUARD'
 import sys
 sys.path.insert(0, sys.argv[1])
