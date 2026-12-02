@@ -140,3 +140,6 @@
 
 
 UPD-04 follow-up: implemented explicit `--reconcile-restore` one step per invocation. Strict preflight (verified backup/identity, previous current pointer, blocked HTTP 503 gateway, stopped app service, unit inventory and enabled state; stop verified previous admin units behind blocked gateway, exact start guard); DB switch checks no active sessions; storage renames require matching captured identities; journal transitions are acknowledged separately after physical actions; staging cleanup only when empty. It never starts the app or opens gateway. Final `complete_rollback` handoff is intentionally not implemented. CI for PR #30 and Proxmox acceptance pending.
+
+
+UPD-04 follow-up: CI №101 SUCCESS, #30 merged; candidate adds explicit `--complete-rollback` for completed restore only, strict stopped-unit and outstanding-permit evidence, repeated fsync before storage acknowledgements, guarded old-release startup, previous admin routes, terminal marker and HTTPS reopening. Tests cover success, incomplete evidence, startup failure and post-terminal reopening failure. New CI, real interruption/reboot rehearsal, compatible stable-guard upgrade and Proxmox acceptance remain open. Web apply disabled.
