@@ -158,8 +158,8 @@ for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-upda
     conflicts+=("$path")
   fi
 done
-if (( ${#conflicts[@]} )); then
-  printf 'Existing host diagnostics fixture path: %s\\n' "${conflicts[@]}" >&2
+if [[ -n "${conflicts[*]-}" ]]; then
+  printf 'Existing host diagnostics fixture path: %s\n' "${conflicts[@]}" >&2
   exit 1
 fi
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
