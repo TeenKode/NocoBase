@@ -159,18 +159,23 @@ for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-upda
     conflict_found=1
   fi
 done
+printf 'Preflight path scan completed; conflicts=%s\n' "$conflict_found"
 if (( conflict_found != 0 )); then
   exit 1
 fi
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+printf 'Diagnostics fixture version validated: %s\n' "$OTKRYTIE_CI_VERSION"
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
+printf 'Diagnostics fixture directories created\n'
 sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+printf 'Verification bridge bootstrap files installed\n'
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
 sudo chmod 0644 /etc/otkrytie/VERSION
 sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log,verify}.{service,socket} /etc/systemd/system/
+printf 'Diagnostics systemd units installed\n'
 sudo systemctl daemon-reload
 # The verification bridge uses only inherited/broker AF_UNIX sockets.
 verify_families="$(sudo systemctl show --property=RestrictAddressFamilies --value otkrytie-update-verify.service)"
