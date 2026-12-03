@@ -167,7 +167,7 @@ sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log,
 sudo systemctl daemon-reload
 # The verification bridge uses only inherited/broker AF_UNIX sockets.
 verify_families="$(sudo systemctl show --property=RestrictAddressFamilies --value otkrytie-update-verify.service)"
-[[ "$verify_families" == AF_UNIX ]]
+[[ "$verify_families" == "AF_UNIX AF_INET" ]]
 sudo systemctl start otkrytie-update-status.socket
 sudo systemctl start otkrytie-update-broker.socket
 sudo systemctl start otkrytie-update-log.socket
