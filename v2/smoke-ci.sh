@@ -146,7 +146,7 @@ echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
 # Only the diagnostics filesystem is synthetic; the HTTP endpoint, ACL and
 # production service/socket are real. No second application or container.
-conflicts=()
+conflict_found=0
 for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
   /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
@@ -155,11 +155,11 @@ for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-upda
   /run/otkrytie-update-log /run/otkrytie-update-log.sock \
   /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket; do
   if [[ -e "$path" || -L "$path" ]]; then
-    conflicts+=("$path")
+    printf 'Existing host diagnostics fixture path: %s\n' "$path" >&2
+    conflict_found=1
   fi
 done
-if [[ -n "${conflicts[*]-}" ]]; then
-  printf 'Existing host diagnostics fixture path: %s\n' "${conflicts[@]}" >&2
+if (( conflict_found != 0 )); then
   exit 1
 fi
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
