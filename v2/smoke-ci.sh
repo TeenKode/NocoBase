@@ -146,6 +146,7 @@ echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
 # Only the diagnostics filesystem is synthetic; the HTTP endpoint, ACL and
 # production service/socket are real. No second application or container.
+conflicts=()
 for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
   /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
@@ -153,8 +154,14 @@ for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-upda
   /run/otkrytie-update-verify.sock /etc/systemd/system/otkrytie-update-verify.service /etc/systemd/system/otkrytie-update-verify.socket \
   /run/otkrytie-update-log /run/otkrytie-update-log.sock \
   /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket; do
-  [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
+  if [[ -e "$path" || -L "$path" ]]; then
+    conflicts+=("$path")
+  fi
 done
+if (( ${#conflicts[@]} )); then
+  printf 'Existing host diagnostics fixture path: %s\\n' "${conflicts[@]}" >&2
+  exit 1
+fi
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
 status_fixture=1
