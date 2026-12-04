@@ -1184,15 +1184,27 @@ def update(args):
             raise
 
 
+RECOVERY_OWNER = 0
+
+
 def read_recovery_file(path, limit):
     """Bounded, protected evidence; no symlinks, devices or writable files."""
     protected(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    expected = path.lstat()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                info.st_uid != RECOVERY_OWNER or info.st_mode & 0o022 or
+                (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
             raise ValueError("Invalid recovery evidence")
         data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                after.st_dev, after.st_ino, after.st_uid, after.st_mode, after.st_nlink,
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("Recovery evidence changed during reading")
     if len(data) > limit:
         raise ValueError("Recovery evidence exceeds size limit")
     return data

@@ -17,6 +17,47 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        owner = patch.object(updater, "RECOVERY_OWNER", os.getuid())
+        owner.start()
+        self.addCleanup(owner.stop)
+
+    def test_recovery_read_checks_open_inode_and_changes(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(updater, "protected", side_effect=lambda p: p):
+            path = Path(temp) / "evidence"
+            path.write_bytes(b"original")
+            path.chmod(0o644)
+            self.assertEqual(updater.read_recovery_file(path, 100), b"original")
+            with patch.object(updater, "RECOVERY_OWNER", os.getuid() + 1):
+                with self.assertRaises(ValueError):
+                    updater.read_recovery_file(path, 100)
+            path.chmod(0o666)
+            with self.assertRaises(ValueError):
+                updater.read_recovery_file(path, 100)
+            path.chmod(0o644)
+
+            real_open = updater.os.open
+            def replace_then_open(name, flags, *args, **kwargs):
+                replacement = path.with_name("replacement")
+                replacement.write_bytes(b"replacement")
+                replacement.replace(path)
+                return real_open(name, flags, *args, **kwargs)
+            with patch.object(updater.os, "open", side_effect=replace_then_open):
+                with self.assertRaises(ValueError):
+                    updater.read_recovery_file(path, 100)
+
+            real_fstat = updater.os.fstat
+            calls = 0
+            def modify_then_stat(fd):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    path.write_bytes(b"changed while reading")
+                return real_fstat(fd)
+            with patch.object(updater.os, "fstat", side_effect=modify_then_stat):
+                with self.assertRaisesRegex(ValueError, "changed during reading"):
+                    updater.read_recovery_file(path, 100)
+
     def test_experimental_admin_evidence_roundtrip_and_independent_groups(self):
         from itertools import product
         operation = "a" * 32
