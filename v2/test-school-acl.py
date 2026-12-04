@@ -90,6 +90,9 @@ def check():
             assert record["target"] == os.environ["OTKRYTIE_CI_VERSION"]
             assert record["finished_at"] is not None
             assert set(data["verification"]["record"]) == {"target", "state", "started_at", "finished_at"}
+    if os.environ.get("OTKRYTIE_TEST_VERIFY_HTTPS") == "1":
+        import verify_https_fixture_ci
+        verify_https_fixture_ci.exercise(root, reader)
     status_request(root)
     status_request(reader, expected=403)
     status_request(expected=403)

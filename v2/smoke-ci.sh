@@ -11,11 +11,13 @@ sudo chown "$(id -u):$(id -g)" "$work"
 pid=''
 unit=''
 gateway_unit=''
+verify_gateway_unit=''
 status_fixture=0
 start_guard_fixture=0
 cleanup() {
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
+  if [[ -n "$verify_gateway_unit" ]]; then sudo systemctl stop "$verify_gateway_unit" 2>/dev/null || true; fi
   if (( start_guard_fixture == 1 )); then
     sudo systemctl stop otkrytie-ci-start-guard.service 2>/dev/null || true
     sudo rm -f -- /etc/systemd/system/otkrytie-ci-start-guard.service /run/otkrytie-start-permit.json
@@ -318,7 +320,6 @@ rm -- "$work/initial-login.tmp"
 sudo python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt" --initial-login "$work/initial-login.txt"
 sudo rm -- "$work/initial-login.txt"
 python3 "$source_dir/school-model.py" --host 127.0.0.1 --port 18443 --ca "$work/trusted.crt" --synthetic-ci
-NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/test-school-acl.py"
 openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=localhost' \
   -addext 'subjectAltName=IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
   -keyout "$work/replacement.key" -out "$work/replacement.crt" >/dev/null 2>&1
@@ -347,6 +348,44 @@ grep -F 'id="login"' "$work/status-page"
 sudo systemctl is-active --quiet otkrytie-update-status.service
 echo 'Verified actual systemd status socket and HTTPS route after TLS rotation'
 echo 'Verified TLS replacement, native authentication and persisted API records'
+# CI-only, separate Nginx instance; never installed into the gateway. It uses
+# the rotated certificate and the real socket bridge, without modifying the
+# production-shaped gateway configuration or its maintenance/rollback parser.
+sudo install -d -m 0755 "$work/nginx-verify-run"
+sudo python3 - "$source_dir" "$work" <<'PYTHON_VERIFY_CONFIG'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from gateway import config
+from gateway_tls import read_gateway
+work = Path(sys.argv[2])
+_, _, _, cert = read_gateway(work / "gateway")
+base = config("127.0.0.1", 18444, 13000, work / "gateway", work / "nginx-verify-run",
+              "127.0.0.1", updates_web=True, certificate_directory=cert.parent)
+anchor = "        location / {\n"
+assert base.count(anchor) == 1
+route = """        location = /_otkrytie/updates/verify {
+            client_max_body_size 1k;
+            proxy_set_header X-Otkrytie-Origin https://127.0.0.1:18444;
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 760s;
+            proxy_pass http://unix:/run/otkrytie-update-verify.sock:;
+        }
+"""
+(work / "verify-ci.conf").write_text(base.replace(anchor, route + anchor), encoding="ascii")
+PYTHON_VERIFY_CONFIG
+sudo nginx -e stderr -t -c "$work/verify-ci.conf"
+verify_gateway_unit=otkrytie-v2-gateway-verify-ci.service
+sudo systemd-run --unit="$verify_gateway_unit" --property=ProtectSystem=strict \
+  --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+  --property="ReadWritePaths=$work/nginx-verify-run" \
+  /usr/sbin/nginx -e stderr -c "$work/verify-ci.conf" -g 'daemon off;'
+curl --noproxy '*' --cacert "$work/replacement.crt" --retry 5 --retry-connrefused \
+  --retry-delay 1 --max-time 10 -fsS https://127.0.0.1:18444/ -o /dev/null
+OTKRYTIE_TEST_VERIFY_HTTPS=1 NOCOBASE_TEST_HTTPS_CA="$work/replacement.crt" \
+  python3 "$source_dir/test-school-acl.py"
+sudo systemctl stop "$verify_gateway_unit"
+verify_gateway_unit=''
 # Use the existing native app and HTTPS gateway, not another installation.
 sudo python3 - "$source_dir" "$work" <<'PYTHON_MAINTENANCE'
 from pathlib import Path
