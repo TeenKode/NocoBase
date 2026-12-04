@@ -662,6 +662,54 @@ def legacy_admin_flags(settings):
     return tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
 
 
+# Experimental format only: never consumed by the current recovery path.
+# A future migration must bind these bytes to protected operation evidence and
+# compare them with the actual installed units and socket state before use.
+ADMIN_EVIDENCE_V2_UNITS = {
+    "tls": TLS_UNITS,
+    "status": STATUS_UNITS,
+    "log": LOG_UNITS,
+    "broker": ("otkrytie-update-broker.service", "otkrytie-update-broker.socket"),
+    "verify": ("otkrytie-update-verify.service", "otkrytie-update-verify.socket"),
+}
+
+
+def validate_admin_evidence_v2(value, expected_operation):
+    if (not isinstance(expected_operation, str) or not re.fullmatch(r"[a-f0-9]{32}", expected_operation)
+            or not isinstance(value, dict) or set(value) != {"schema", "operation", "groups"}
+            or type(value["schema"]) is not int or value["schema"] != 2
+            or value["operation"] != expected_operation or not isinstance(value["groups"], dict)
+            or set(value["groups"]) != set(ADMIN_EVIDENCE_V2_UNITS)):
+        raise ValueError("Invalid administrative evidence schema or operation")
+    for group, names in ADMIN_EVIDENCE_V2_UNITS.items():
+        item = value["groups"][group]
+        if (not isinstance(item, dict) or set(item) != {"installed", "socket_enabled", "units"}
+                or type(item["installed"]) is not bool or type(item["socket_enabled"]) is not bool
+                or (item["socket_enabled"] and not item["installed"])
+                or not isinstance(item["units"], dict)
+                or set(item["units"]) != (set(names) if item["installed"] else set())):
+            raise ValueError("Invalid administrative evidence group")
+        if any(not isinstance(digest_value, str) or not re.fullmatch(r"[a-f0-9]{64}", digest_value)
+               for digest_value in item["units"].values()):
+            raise ValueError("Invalid administrative unit digest")
+    return value
+
+
+def encode_admin_evidence_v2(value, expected_operation):
+    validate_admin_evidence_v2(value, expected_operation)
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def decode_admin_evidence_v2(raw, expected_operation):
+    if not isinstance(raw, bytes) or len(raw) > 8192:
+        raise ValueError("Invalid administrative evidence size")
+    try:
+        value = json.loads(raw.decode("ascii"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("Invalid administrative evidence JSON") from exc
+    return validate_admin_evidence_v2(value, expected_operation)
+
+
 def prepare_admin_routes(bundle, staging):
     """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
