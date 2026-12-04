@@ -17,6 +17,58 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_experimental_admin_evidence_roundtrip_and_independent_groups(self):
+        from itertools import product
+        operation = "a" * 32
+        groups = {name: {"installed": False, "socket_enabled": False, "units": {}}
+                  for name in updater.ADMIN_EVIDENCE_V2_UNITS}
+        for broker_state, verify_state in product(("absent", "disabled", "enabled"), repeat=2):
+            with self.subTest(broker=broker_state, verify=verify_state):
+                records = {name: dict(value) for name, value in groups.items()}
+                for selected, state in (("broker", broker_state), ("verify", verify_state)):
+                    if state != "absent":
+                        records[selected] = {"installed": True, "socket_enabled": state == "enabled",
+                                             "units": {name: "b" * 64 for name in updater.ADMIN_EVIDENCE_V2_UNITS[selected]}}
+                value = {"schema": 2, "operation": operation, "groups": records}
+                encoded = updater.encode_admin_evidence_v2(value, operation)
+                self.assertEqual(updater.decode_admin_evidence_v2(encoded, operation), value)
+                self.assertEqual(updater.encode_admin_evidence_v2(value, operation), encoded)
+                with self.assertRaises(ValueError):
+                    updater.decode_admin_evidence_v2(encoded, "c" * 32)
+
+    def test_experimental_admin_evidence_rejects_corruption(self):
+        import copy
+        operation = "a" * 32
+        groups = {name: {"installed": False, "socket_enabled": False, "units": {}}
+                  for name in updater.ADMIN_EVIDENCE_V2_UNITS}
+        value = {"schema": 2, "operation": operation, "groups": groups}
+        invalid = []
+        def changed(fn):
+            item = copy.deepcopy(value)
+            fn(item)
+            invalid.append(item)
+        changed(lambda item: item.update(schema=True))
+        changed(lambda item: item.update(extra=1))
+        changed(lambda item: item["groups"].pop("verify"))
+        changed(lambda item: item["groups"]["broker"].update(installed=1))
+        changed(lambda item: item["groups"]["broker"].update(socket_enabled=True))
+        changed(lambda item: item["groups"]["broker"].update(installed=True, units={}))
+        changed(lambda item: item["groups"]["broker"].update(installed=True,
+            units={name: "A" * 64 for name in updater.ADMIN_EVIDENCE_V2_UNITS["broker"]}))
+        changed(lambda item: item["groups"]["verify"].update(installed=True,
+            units={name: "b" * 64 for name in updater.ADMIN_EVIDENCE_V2_UNITS["broker"]}))
+        for item in invalid:
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                updater.encode_admin_evidence_v2(item, operation)
+        valid = updater.encode_admin_evidence_v2(value, operation)
+        duplicate_top = valid.replace(b'"schema":2', b'"schema":2,"schema":2', 1)
+        duplicate_nested = valid.replace(b'"socket_enabled":false', b'"socket_enabled":false,"socket_enabled":false', 1)
+        self.assertNotEqual(duplicate_top, valid)
+        self.assertNotEqual(duplicate_nested, valid)
+        for raw in (duplicate_top, duplicate_nested, b'\xff', b' ' * 8193, b'[' * 1100):
+            with self.subTest(raw=raw[:30]), self.assertRaises(ValueError):
+                updater.decode_admin_evidence_v2(raw, operation)
+
     def test_legacy_admin_flags_accept_only_known_schemas(self):
         prefix = (443, 13000, Path('/etc/otkrytie'), Path('/run/nginx'), '127.0.0.1')
         for first in (False, True):
