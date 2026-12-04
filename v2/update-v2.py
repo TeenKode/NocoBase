@@ -655,11 +655,18 @@ def gateway_lock():
         os.close(fd)
 
 
+def legacy_admin_flags(settings):
+    """Interpret only the two known gateway schemas, without truncation."""
+    if len(ADMIN_UNITS) != 3 or len(settings) not in (7, 8) or any(type(flag) is not bool for flag in settings[5:]):
+        raise ValueError("Unsupported administrative gateway flags")
+    return tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+
+
 def prepare_admin_routes(bundle, staging):
     """Preflight and preserve old config before any administrative service change."""
     old_config, host, settings, certificate = read_gateway(ETC)
     # Legacy gateways expose two flags; a missing log route is false.
-    old_flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+    old_flags = legacy_admin_flags(settings)
     old_certificate = leaf_der(protected(certificate).read_bytes())
     desired = config(host, *settings[:5], tls_web=True, updates_web=True, log_web=True,
                      certificate_directory=certificate.parent)
@@ -720,6 +727,8 @@ def probe_admin_routes(plan, flags):
     endpoints = (("/_otkrytie/tls", "X-Otkrytie-TLS", 200),
                  ("/_otkrytie/updates", "X-Otkrytie-Updates", 200),
                  ("/_otkrytie/updates/log", "X-Otkrytie-Updates", 405))
+    if len(ADMIN_UNITS) != len(endpoints) or len(flags) != len(endpoints) or any(type(flag) is not bool for flag in flags):
+        raise ValueError("Unsupported administrative route flags")
     for enabled, (path, header, status) in zip(flags, endpoints):
         if enabled:
             wait_for_gateway(plan["host"], plan["port"], plan["certificate"], None,
@@ -1231,7 +1240,7 @@ def inspect_recovery(operation, backup):
 
 
 def verify_previous_admin_inventory(backup, settings):
-    flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+    flags = legacy_admin_flags(settings)
     evidence = json.loads(read_recovery_file(backup / "previous-admin-units.json", 4096),
                           object_pairs_hook=unique_object)
     names = {name for group, enabled in zip(ADMIN_UNITS, flags) if enabled for name in group}
@@ -1554,7 +1563,7 @@ def recover_before_migration(operation, backup):
     normal = read_recovery_file(backup / "previous-gateway.conf", 16384)
     _, host, settings, cert = read_gateway(ETC, rendered=normal.decode("ascii"))
     blocked = render(host, settings, cert.parent, normal.decode("ascii")).encode("ascii")
-    flags = tuple(settings[5:]) + ((False,) if len(settings) == 7 else ())
+    flags = legacy_admin_flags(settings)
     # Evidence is produced before the marker by signed updater preflight.
     # No adoption, deletion or rewriting of units during recovery.
     evidence = json.loads(read_recovery_file(backup / "previous-admin-units.json", 4096),
@@ -1629,6 +1638,7 @@ def recover_terminal(operation, backup):
         raise ValueError("Saved gateway digest differs from operation")
     text = normal.decode("ascii")
     _, host, settings, cert = read_gateway(ETC, rendered=text)
+    flags = legacy_admin_flags(settings)
     blocked = render(host, settings, cert.parent, text).encode("ascii")
     if read_recovery_file(ETC / "gateway.conf", 16384) not in (normal, blocked):
         raise ValueError("Current gateway differs from terminal operation")
@@ -1651,7 +1661,7 @@ def recover_terminal(operation, backup):
     # configuration before probing admin routes, then reopen normally.
     if run("systemctl", "is-active", "--quiet", GATEWAY, check=False).returncode != 0:
         set_gateway(plan, blocked, 503)
-    probe_admin_routes(plan, settings[5:])
+    probe_admin_routes(plan, flags)
     finish_gateway(plan, store, operation, version, committed=committed)
     print("Terminal update recovered; application data unchanged", flush=True)
 
