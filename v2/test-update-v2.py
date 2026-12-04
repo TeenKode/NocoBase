@@ -17,6 +17,52 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_legacy_admin_flags_accept_only_known_schemas(self):
+        prefix = (443, 13000, Path('/etc/otkrytie'), Path('/run/nginx'), '127.0.0.1')
+        for first in (False, True):
+            for second in (False, True):
+                self.assertEqual(updater.legacy_admin_flags(prefix + (first, second)), (first, second, False))
+                for third in (False, True):
+                    self.assertEqual(updater.legacy_admin_flags(prefix + (first, second, third)), (first, second, third))
+        for suffix in ((True,), (True, False, True, False), (True, 1), (True, False, None)):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'gateway flags'):
+                updater.legacy_admin_flags(prefix + suffix)
+
+    def test_invalid_gateway_flags_refused_before_route_or_evidence_write(self):
+        settings = (443, 13000, Path('/etc/otkrytie'), Path('/run/nginx'), '127.0.0.1', True, False, False, True)
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(updater, 'read_gateway', return_value=('', 'example', settings, Path('/unused'))), \
+             patch.object(updater, 'durable_replace') as write, \
+             patch.object(updater, 'read_recovery_file') as read, \
+             patch.object(updater, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'gateway flags'):
+                updater.prepare_admin_routes(Path(temp), Path(temp))
+            with self.assertRaisesRegex(ValueError, 'gateway flags'):
+                updater.verify_previous_admin_inventory(Path(temp), settings)
+            write.assert_not_called()
+            read.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_expanded_admin_groups_and_invalid_probe_flags_fail_before_side_effects(self):
+        settings = (443, 13000, Path('/etc/otkrytie'), Path('/run/nginx'), '127.0.0.1', True, False)
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(updater, 'read_gateway', return_value=('', 'example', settings, Path('/unused'))), \
+             patch.object(updater, 'durable_replace') as write, \
+             patch.object(updater, 'wait_for_gateway') as probe, \
+             patch.object(updater, 'ADMIN_UNITS', updater.ADMIN_UNITS + (('new.service', 'new.socket'),)):
+            with self.assertRaisesRegex(ValueError, 'gateway flags'):
+                updater.prepare_admin_routes(Path(temp), Path(temp))
+            with self.assertRaisesRegex(ValueError, 'route flags'):
+                updater.probe_admin_routes({}, (True, True, True))
+            write.assert_not_called()
+            probe.assert_not_called()
+        with patch.object(updater, 'wait_for_gateway') as probe:
+            for flags in ((True, False), (True, False, True, False), (True, False, 1)):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, 'route flags'):
+                    updater.probe_admin_routes({}, flags)
+            probe.assert_not_called()
+
     def test_rollback_start_readiness_requires_complete_matching_restore(self):
         marker = {"phase": "rolling_back"}
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
