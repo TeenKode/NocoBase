@@ -180,9 +180,9 @@ sudo systemctl daemon-reload
 # The verification bridge uses only inherited/broker AF_UNIX sockets.
 verify_unit_state="$(sudo systemctl show --property=LoadState,FragmentPath --value otkrytie-update-verify.service)"
 verify_families="$(sudo systemctl show --property=RestrictAddressFamilies --value otkrytie-update-verify.service)"
-printf 'Verification unit loaded state/path: %s\\n' "$verify_unit_state"
-printf 'Verification unit effective address families: <%s>\\n' "$verify_families"
-[[ "$verify_families" == "AF_UNIX AF_INET" ]]
+printf 'Verification unit loaded state/path: %s\n' "$verify_unit_state"
+printf 'Verification unit effective address families: <%s>\n' "$verify_families"
+[[ "$verify_families" == "AF_INET AF_UNIX" ]]
 sudo systemctl start otkrytie-update-status.socket
 sudo systemctl start otkrytie-update-broker.socket
 sudo systemctl start otkrytie-update-log.socket
