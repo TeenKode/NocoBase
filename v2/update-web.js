@@ -5,6 +5,7 @@ const message = byId("message");
 const dashboard = byId("dashboard");
 let token = null;
 let busy = false;
+let runSerial = 0;
 let pollTimer = null;
 let sessionEpoch = 0;
 const services = {"otkrytie.service":"NocoBase","otkrytie-gateway.service":"HTTPS-шлюз","postgresql.service":"PostgreSQL"};
@@ -98,15 +99,18 @@ function clearRelease() {
   for (const id of ["release-version","release-checked","release-notes"]) setText(id,"");
 }
 async function checkRelease() {
+  const epoch = sessionEpoch;
   clearRelease();
   setText("release-state","Проверяем GitHub…");
   try {
     const response = await fetch("/_otkrytie/updates/releases", {
       method:"POST",headers:{Authorization:"Bearer "+token},credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(35000)
     });
-    if (response.status === 403) {clear();throw new Error("Требуется действующая роль root. Войдите снова.");}
+    if (epoch !== sessionEpoch) return;
+    if (response.status === 403) {clear();message.textContent="Требуется действующая роль root. Войдите снова.";return;}
     if (!response.ok) throw new Error("Проверка релизов временно недоступна.");
     const data = await response.json();
+    if (epoch !== sessionEpoch) return;
     if (data.schema !== 1) throw new Error("Неизвестный формат сведений о релизе.");
     const labels = {newer:"Найден более новый Preview",no_newer:"Более новых Preview не найдено",no_preview:"Опубликованных Preview нет",installed_unknown:"Установленная версия неизвестна",unavailable:"Не удалось проверить GitHub"};
     setText("release-state",labels[data.state] ?? "Не удалось проверить GitHub");
@@ -117,6 +121,7 @@ async function checkRelease() {
     }
     message.textContent = "Проверка сведений о релизах завершена.";
   } catch(error) {
+    if (epoch !== sessionEpoch) return;
     if (token) setText("release-state","Проверка не выполнена.");
     throw error;
   }
@@ -147,21 +152,25 @@ function schedulePoll() {
       return;
     }
     busy = true;
+    const serial = ++runSerial;
     try { await refresh({quiet:true}); }
     catch (error) {
+      if (serial !== runSerial) return;
       if (token) setText("poll-state","Автообновление недоступно; показаны предыдущие сведения.");
       else message.textContent = error.message || "Войдите снова.";
     }
-    finally {busy = false; schedulePoll();}
+    finally {if (serial === runSerial) {busy = false; schedulePoll();}}
   },15000);
 }
 async function run(task) {
   if (busy) return;
   busy = true;
-  for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) button.disabled = true;
+  const serial = ++runSerial;
+  for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) if (button.id !== "logout") button.disabled = true;
   try { await task(); }
-  catch (error) { message.textContent = error.message || "Запрос не выполнен."; }
+  catch (error) { if (serial === runSerial) message.textContent = error.message || "Запрос не выполнен."; }
   finally {
+    if (serial !== runSerial) return;
     busy = false;
     form.elements.password.value = "";
     for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) button.disabled = false;
@@ -189,7 +198,11 @@ byId("refresh").addEventListener("click", () => run(refresh));
 byId("auto-refresh").addEventListener("change", schedulePoll);
 document.addEventListener("visibilitychange", schedulePoll);
 byId("check-release").addEventListener("click", () => run(checkRelease));
-byId("logout").addEventListener("click", () => {clear();message.textContent="Локальная сессия панели очищена.";});
+byId("logout").addEventListener("click", () => {
+  ++runSerial; busy = false; clear(); form.elements.password.value = "";
+  for (const button of document.querySelectorAll("#login-panel button, #dashboard button")) button.disabled = false;
+  message.textContent="Локальная сессия панели очищена.";
+});
 
 
 // Independent journal session: no dependency on native ACL or dashboard.

@@ -56,6 +56,7 @@ jobs:
           python3 v2/test-update-operation.py
           python3 v2/test-update-auth.py
           python3 v2/test-update-broker.py
+          python3 v2/test-broker-signed-fixture.py
           python3 v2/test-update-log-access.py
           python3 v2/test-update-log-web.py
           python3 v2/test-gateway-tls.py
@@ -75,6 +76,7 @@ jobs:
           python3 v2/test-release-metadata.py
           node --check v2/update-web.js
           node --test v2/test-update-log-ui.cjs
+          node --test v2/test-update-session-ui.cjs
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
