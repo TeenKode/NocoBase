@@ -907,6 +907,93 @@ def issue_log_access(grants, tty, cleanup, operation):
               file=sys.stderr, flush=True)
 
 
+INERT_SYSTEMD_DIRS = tuple(Path(path) for path in (
+    "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system", "/lib/systemd/system"))
+INERT_RUN_DIRECTORY = Path("/run")
+INERT_UNITS = tuple(f"otkrytie-update-{name}.{kind}" for name in ("broker", "verify") for kind in ("service", "socket"))
+
+
+def refuse_inert_service_conflicts():
+    """No existing/loaded service may activate candidate bootstrap code."""
+    for name in INERT_UNITS:
+        for directory in INERT_SYSTEMD_DIRS:
+            for path in (directory / name, directory / (name + ".d")):
+                if path.exists() or path.is_symlink():
+                    raise ValueError("Conflicting inactive systemd unit")
+        result = run("systemctl", "show", name, "--property=LoadState", "--property=ActiveState",
+                     capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise ValueError("Cannot inspect inactive systemd unit")
+        fields = {}
+        for line in result.stdout.splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key not in ("LoadState", "ActiveState") or key in fields:
+                raise ValueError("Invalid systemd unit state")
+            fields[key] = value
+        if fields != {"LoadState": "not-found", "ActiveState": "inactive"}:
+            raise ValueError("Conflicting or unknown systemd unit")
+    for name in ("otkrytie-update-broker.sock", "otkrytie-update-verify.sock"):
+        path = INERT_RUN_DIRECTORY / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("Conflicting inactive socket")
+
+
+INERT_COMPONENTS = {
+    "v2/update_broker.py": "update_broker.py",
+    "v2/update_verify_web.py": "update_verify_web.py",
+    "deploy/otkrytie-update-broker.service": "units/otkrytie-update-broker.service",
+    "deploy/otkrytie-update-broker.socket": "units/otkrytie-update-broker.socket",
+    "deploy/otkrytie-update-verify.service": "units/otkrytie-update-verify.service",
+    "deploy/otkrytie-update-verify.socket": "units/otkrytie-update-verify.socket",
+}
+
+
+def read_inert_components(bundle):
+    """Read a complete verified-bundle inventory before touching the target."""
+    result = {}
+    for source, target in INERT_COMPONENTS.items():
+        path = bundle / source
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 1024 * 1024:
+                raise ValueError("Invalid inactive component")
+            data = stream.read(1024 * 1024 + 1)
+            after = os.fstat(stream.fileno())
+            if (len(data) != info.st_size or
+                    (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise ValueError("Inactive component changed while reading")
+        result[target] = data
+    return result
+
+
+def stage_inert_components(bootstrap, inventory):
+    """Copy curated files into a new release; never register systemd units."""
+    if (set(inventory) != set(INERT_COMPONENTS.values()) or
+            any(not isinstance(data, bytes) or not data for data in inventory.values())):
+        raise ValueError("Incomplete inactive inventory")
+    units = bootstrap / "units"
+    if units.exists() or units.is_symlink():
+        raise ValueError("Inactive unit directory already exists")
+    for target in inventory:
+        path = bootstrap / target
+        if path.exists() or path.is_symlink():
+            raise ValueError("Inactive component destination already exists")
+    units.mkdir(mode=0o755)
+    units.chmod(0o755)
+    for target, data in inventory.items():
+        path = bootstrap / target
+        with path.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(data)
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -918,6 +1005,10 @@ def update(args):
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
         check_compatibility(bundle, active_bootstrap)
+        # Earlier signed targets did not contain these components.
+        inert_inventory = read_inert_components(bundle) if version_key(args.version) >= (0, 1, 4) else None
+        if inert_inventory is not None:
+            refuse_inert_service_conflicts()
         target.mkdir()
         target.chmod(0o755)
         try:
@@ -929,6 +1020,8 @@ def update(args):
                 src = bundle / "v2" / name
                 if src.is_file():
                     shutil.copyfile(src, boot / name)
+            if inert_inventory is not None:
+                stage_inert_components(boot, inert_inventory)
             deps = boot / "dependencies"
             deps.mkdir()
             deps.chmod(0o755)
@@ -972,6 +1065,8 @@ def update(args):
                 record_phase("migrating", previous, args.version, root, operation)
                 # The new application itself can migrate data during startup,
                 # even if school-model.py has not yet run.
+                if inert_inventory is not None:
+                    refuse_inert_service_conflicts()
                 migration_started = True
                 switch_active(target / "app")
                 start_with_permit(issue_start_permit)

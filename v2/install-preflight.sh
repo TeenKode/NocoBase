@@ -3,6 +3,54 @@
 # No cleanup, package installation, database creation or service changes.
 v2_fail() { printf '%s\n' "$*" >&2; return 1; }
 
+# The enclosing installer has already verified signed archive checksums.
+# Check the complete inert inventory before any host mutation.
+v2_check_inert_inventory() {
+  local root="$1" file
+  for file in v2/update_broker.py v2/update_verify_web.py \
+    deploy/otkrytie-update-broker.service deploy/otkrytie-update-broker.socket \
+    deploy/otkrytie-update-verify.service deploy/otkrytie-update-verify.socket; do
+    [[ -d "$root/${file%/*}" && ! -L "$root/${file%/*}" &&
+       -f "$root/$file" && ! -L "$root/$file" && -s "$root/$file" &&
+       "$(stat -c %h -- "$root/$file")" == 1 ]] || {
+      v2_fail 'Incomplete or unsafe inactive verification inventory'; return 1;
+    }
+  done
+}
+
+# Target is a newly created root-owned bootstrap directory; do not register
+# units with systemd or overwrite existing paths.
+v2_stage_inert_inventory() {
+  local source="$1" target="$2" item
+  v2_check_inert_inventory "$source" || return 1
+  [[ -d "$target" && ! -L "$target" && ! -e "$target/units" && ! -L "$target/units" ]] || return 1
+  for item in update_broker.py update_verify_web.py; do
+    [[ ! -e "$target/$item" && ! -L "$target/$item" ]] || return 1
+  done
+  install -m 0644 "$source/v2/"{update_broker.py,update_verify_web.py} "$target/" || return 1
+  install -d -m 0755 "$target/units" || return 1
+  install -m 0644 "$source/deploy/"otkrytie-update-{broker,verify}.{service,socket} "$target/units/"
+}
+
+# Existing or transient systemd units could activate the newly staged code.
+# systemctl resolves the full manager search path (including vendor paths).
+v2_check_inert_conflicts() {
+  local name path state
+  for name in otkrytie-update-{broker,verify}.{service,socket}; do
+    for path in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+      v2_check_paths "$path/$name" "$path/$name.d" || return 1
+    done
+    state="$(systemctl show "$name" --property=LoadState --property=ActiveState)" || {
+      v2_fail 'Cannot inspect inactive verification systemd unit'; return 1;
+    }
+    [[ "$state" == $'LoadState=not-found\nActiveState=inactive' ||
+       "$state" == $'ActiveState=inactive\nLoadState=not-found' ]] || {
+      v2_fail "Conflicting or unknown systemd unit: $name"; return 1;
+    }
+  done
+  v2_check_paths /run/otkrytie-update-broker.sock /run/otkrytie-update-verify.sock
+}
+
 v2_check_platform() {
   [[ $EUID == 0 ]] || { v2_fail 'Run as root'; return 1; }
   local ID='' VERSION_ID=''
@@ -32,7 +80,9 @@ v2_check_clean_host() {
     /run/otkrytie-update-status.sock /run/otkrytie-update-log.sock /run/otkrytie-update-log \
     /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket \
     /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket \
-    /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight || return 1
+    /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
+    /etc/systemd/system/otkrytie-update-verify.service /etc/systemd/system/otkrytie-update-verify.socket \
+    /run/otkrytie-update-verify.sock || return 1
   local name db result
   for name in otkrytie otkrytie-monitor; do
     for db in passwd group; do

@@ -135,7 +135,7 @@ class UpdateTests(unittest.TestCase):
                     run.assert_not_called()
 
 
-    def exercise_reuse(self, changed=None, failure=None):
+    def exercise_reuse(self, changed=None, failure=None, legacy_target=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             sandbox = Path(tmp)
             # Model the production layout: the backup destination must be
@@ -147,7 +147,8 @@ class UpdateTests(unittest.TestCase):
             current = root / "releases/0.1.0/app"
             boot = current.parent / "bootstrap"
             bundle = sandbox / "bundle"
-            candidate = root / "releases/0.1.1/app"
+            target_version = "0.1.1" if legacy_target else "0.1.4"
+            candidate = root / "releases" / target_version / "app"
             backup_dir = (root if changed == "backup" else sandbox) / "backups"
             for path in (etc, data, current / "node_modules/example",
                          boot / "dependencies", bundle / "v2/dependencies", backup_dir):
@@ -162,7 +163,16 @@ class UpdateTests(unittest.TestCase):
                 (bundle / "v2" / relative).write_text(
                     "changed" if changed == relative else "pinned " + relative)
             (bundle / ".node-version").write_text("24.22.3\n")
+            for relative in updater.INERT_COMPONENTS:
+                source = bundle / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(("verified-" + relative).encode())
+            if legacy_target:
+                for relative in updater.INERT_COMPONENTS:
+                    (bundle / relative).unlink()
             (root / "current").symlink_to(current)
+            stack.enter_context(patch.object(updater, "INERT_SYSTEMD_DIRS", (sandbox / "systemd",)))
+            stack.enter_context(patch.object(updater, "INERT_RUN_DIRECTORY", sandbox / "run"))
             for name, value in (("ROOT", root), ("ETC", etc), ("DATA", data), ("HISTORY", history)):
                 stack.enter_context(patch.object(updater, name, value))
             records = stack.enter_context(patch.object(updater, "record"))
@@ -228,13 +238,20 @@ class UpdateTests(unittest.TestCase):
                     kwargs["dir"] = root
                 return original(*args, **kwargs)
             stack.enter_context(patch.object(updater.tempfile, "TemporaryDirectory", side_effect=temporary))
+            show_calls = 0
             def execute(*args, **kwargs):
+                nonlocal show_calls
+                if args[:2] == ("systemctl", "show"):
+                    show_calls += 1
+                    if (failure == "inert_conflict" and show_calls == 1) or (failure == "late_inert_conflict" and show_calls == 5):
+                        return SimpleNamespace(returncode=0, stdout="LoadState=loaded\nActiveState=active\n")
+                    return SimpleNamespace(returncode=0, stdout="LoadState=not-found\nActiveState=inactive\n")
                 if args[0] == "cp":
                     self.assertEqual(args[:3], ("cp", "-a", "--reflink=auto"))
                     shutil.copytree(args[3], args[4], symlinks=True)
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
-            args = SimpleNamespace(version="0.1.1", backup_dir=backup_dir,
+            args = SimpleNamespace(version=target_version, backup_dir=backup_dir,
                                    initial_login=etc / "initial-login.txt", bundle=None,
                                    log_access=failure in ("log_access", "log_revoked"))
             if args.log_access:
@@ -254,7 +271,26 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     return "x"*43
                 grants.create.side_effect = create
-            if changed:
+            if failure in ("inert_missing", "inert_symlink"):
+                component = bundle / "v2/update_broker.py"
+                component.unlink()
+                if failure == "inert_symlink":
+                    component.symlink_to(bundle / "v2/update_verify_web.py")
+                with self.assertRaises((ValueError, OSError)):
+                    updater.update(args)
+                self.assertFalse(candidate.parent.exists())
+                self.assertEqual((root / "current").resolve(), current)
+                self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
+                self.assertFalse(any(call.args[0] in ("cp", "systemctl") for call in run.call_args_list))
+                self.assertIsNone(update_operation.OperationStore(etc).read())
+            elif failure == "inert_conflict":
+                with self.assertRaisesRegex(ValueError, "systemd"):
+                    updater.update(args)
+                self.assertFalse(candidate.parent.exists())
+                self.assertEqual((root / "current").resolve(), current)
+                self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                self.assertFalse(any(call.args[0] == "cp" or call.args[:2] in (("systemctl", "start"), ("systemctl", "stop")) for call in run.call_args_list))
+            elif changed:
                 expected = "отдельный каталог" if changed == "backup" else "миграция"
                 with self.assertRaisesRegex(ValueError, expected):
                     updater.update(args)
@@ -273,14 +309,14 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                 self.assertEqual((root / "current").resolve(), current)
                 self.assertFalse(candidate.parent.exists())
-                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+                self.assertFalse(any(c.args[0] == "systemctl" and c.args[1] != "show" for c in run.call_args_list))
             elif failure == "log_revoked":
                 with self.assertRaisesRegex(ValueError, "revoked session"):
                     updater.update(args)
                 self.assertIsNone(update_operation.OperationStore(etc).read())
                 grants.create.assert_not_called()
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
-                self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+                self.assertFalse(any(c.args[0] == "systemctl" and c.args[1] != "show" for c in run.call_args_list))
             elif failure and failure not in ("progress_log", "log_access"):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
@@ -290,10 +326,18 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     restore.assert_not_called()
+                elif failure == "late_inert_conflict":
+                    self.assertIsNone(marker)
+                    self.assertEqual((root / "current").resolve(), current)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    self.assertFalse((boot / "units").exists())
+                    restore.assert_not_called()
                 elif failure == "migration":
                     self.assertIsNone(marker)
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
+                    self.assertFalse((boot / "update_broker.py").exists())
+                    self.assertFalse((boot / "units").exists())
                     restore.assert_called_once()
                     self.assertEqual([c.args[0] for c in records.call_args_list],
                                      ["started", "isolated", "backed_up", "migrating", "rolling_back", "rolled_back"])
@@ -304,7 +348,7 @@ class UpdateTests(unittest.TestCase):
                 else:
                     self.assertEqual(marker["phase"], "committed")
                     self.assertEqual((root / "current").resolve(), candidate)
-                    self.assertEqual((etc / "VERSION").read_text(), "0.1.1\n")
+                    self.assertEqual((etc / "VERSION").read_text(), target_version + "\n")
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"new blocked")
                     restore.assert_not_called()
             else:
@@ -312,7 +356,17 @@ class UpdateTests(unittest.TestCase):
                 self.assertIsNone(update_operation.OperationStore(etc).read())
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"new normal")
                 self.assertEqual((root / "current").resolve(), candidate)
-                self.assertEqual((etc / "VERSION").read_text(), "0.1.1\n")
+                self.assertEqual((etc / "VERSION").read_text(), target_version + "\n")
+                new_boot = candidate.parent / "bootstrap"
+                if legacy_target:
+                    self.assertFalse((new_boot / "units").exists())
+                    self.assertFalse((new_boot / "update_broker.py").exists())
+                else:
+                    for source, destination in updater.INERT_COMPONENTS.items():
+                        self.assertEqual((new_boot / destination).read_bytes(), (bundle / source).read_bytes())
+                        self.assertEqual((new_boot / destination).stat().st_mode & 0o777, 0o644)
+                    self.assertEqual((new_boot / "units").stat().st_mode & 0o777, 0o755)
+                self.assertFalse((boot / "update_broker.py").exists())
                 copied = candidate / "node_modules/example/index.js"
                 self.assertEqual(copied.read_text(), sentinel.read_text())
                 copied.write_text("candidate change")
@@ -327,8 +381,84 @@ class UpdateTests(unittest.TestCase):
                     grants.revoke.assert_called_once_with(grants.create.call_args.args[0])
                     self.assertIn("x"*43, tty.getvalue())
                 commands = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(commands[:2], ["/opt/otkrytie-node/bin/node", "cp"])
-                self.assertTrue(all(cmd == "systemctl" for cmd in commands[2:]))
+                self.assertEqual(commands[0], "/opt/otkrytie-node/bin/node")
+                self.assertEqual(commands.count("cp"), 1)
+                self.assertTrue(all(cmd in ("systemctl", "cp") for cmd in commands[1:]))
+
+    def test_legacy_target_without_inert_inventory_still_supported(self):
+        self.exercise_reuse(legacy_target=True)
+
+    def test_inert_service_conflicts_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            base = Path(temp)
+            paths = [base / "etc", base / "run-systemd", base / "vendor"]
+            for directory in paths:
+                directory.mkdir()
+            run_dir = base / "run"
+            run_dir.mkdir()
+            stack.enter_context(patch.object(updater, "INERT_SYSTEMD_DIRS", tuple(paths)))
+            stack.enter_context(patch.object(updater, "INERT_RUN_DIRECTORY", run_dir))
+            query = stack.enter_context(patch.object(updater, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="LoadState=not-found\nActiveState=inactive\n")))
+            updater.refuse_inert_service_conflicts()
+            for directory in paths:
+                for filename in ("otkrytie-update-verify.socket", "otkrytie-update-broker.service.d"):
+                    conflict = directory / filename
+                    conflict.symlink_to(directory / "missing")
+                    with self.subTest(conflict=str(conflict)), self.assertRaises(ValueError):
+                        updater.refuse_inert_service_conflicts()
+                    conflict.unlink()
+            conflict = run_dir / "otkrytie-update-verify.sock"
+            conflict.symlink_to(run_dir / "missing")
+            with self.assertRaises(ValueError):
+                updater.refuse_inert_service_conflicts()
+            conflict.unlink()
+            for result in (SimpleNamespace(returncode=1, stdout=""),
+                           SimpleNamespace(returncode=0, stdout="LoadState=loaded\nActiveState=inactive\n"),
+                           SimpleNamespace(returncode=0, stdout="LoadState=not-found\n")):
+                query.return_value = result
+                with self.assertRaises(ValueError):
+                    updater.refuse_inert_service_conflicts()
+
+    def test_inert_inventory_rejects_each_missing_and_symlink_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp)
+            for name in updater.INERT_COMPONENTS:
+                path = bundle / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            for name in updater.INERT_COMPONENTS:
+                path = bundle / name
+                original = path.read_bytes()
+                path.unlink()
+                with self.subTest(name=name, case="missing"), self.assertRaises((ValueError, OSError)):
+                    updater.read_inert_components(bundle)
+                path.symlink_to("not-present")
+                with self.subTest(name=name, case="symlink"), self.assertRaises((ValueError, OSError)):
+                    updater.read_inert_components(bundle)
+                path.unlink()
+                path.write_bytes(original)
+
+    def test_inert_destination_collision_is_refused_before_writing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            boot = Path(temp)
+            existing = boot / "update_broker.py"
+            existing.write_text("foreign")
+            inventory = {target: b"fixture" for target in updater.INERT_COMPONENTS.values()}
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                updater.stage_inert_components(boot, inventory)
+            self.assertEqual(existing.read_text(), "foreign")
+            self.assertFalse((boot / "units").exists())
+
+    def test_conflicts_before_copy_and_before_switch(self):
+        for failure in ("inert_conflict", "late_inert_conflict"):
+            with self.subTest(failure=failure):
+                self.exercise_reuse(failure=failure)
+
+    def test_inert_missing_or_symlink_refused_before_target_and_service_changes(self):
+        for failure in ("inert_missing", "inert_symlink"):
+            with self.subTest(failure=failure):
+                self.exercise_reuse(failure=failure)
 
     def test_backup_seal_failure_prevents_migration(self):
         self.exercise_reuse(failure="seal")

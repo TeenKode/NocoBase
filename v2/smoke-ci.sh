@@ -165,6 +165,9 @@ printf 'Preflight path scan completed; conflicts=%s\n' "$conflict_found"
 if (( conflict_found != 0 )); then
   exit 1
 fi
+# Verify the actual manager's status format for missing inactive units.
+bash -c 'source "$1/install-preflight.sh"; v2_check_inert_conflicts' _ "$source_dir"
+echo 'Systemd conflict guard accepts absent units on hosted runner'
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
 printf 'Diagnostics fixture version validated: %s\n' "$OTKRYTIE_CI_VERSION"
@@ -179,6 +182,11 @@ sudo chmod 0644 /etc/otkrytie/VERSION
 sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log,verify}.{service,socket} /etc/systemd/system/
 printf 'Diagnostics systemd units installed\n'
 sudo systemctl daemon-reload
+# Existing units are now a real conflict, even before socket activation.
+if bash -c 'source "$1/install-preflight.sh"; v2_check_inert_conflicts' _ "$source_dir"; then
+  echo 'Systemd conflict guard accepted installed fixture units' >&2; exit 1
+fi
+echo 'Systemd conflict guard rejects real installed units'
 # The verification bridge uses only inherited/broker AF_UNIX sockets.
 verify_unit_state="$(sudo systemctl show --property=LoadState,FragmentPath --value otkrytie-update-verify.service)"
 verify_families="$(sudo systemctl show --property=RestrictAddressFamilies --value otkrytie-update-verify.service)"
