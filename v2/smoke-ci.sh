@@ -12,9 +12,11 @@ pid=''
 unit=''
 gateway_unit=''
 verify_gateway_unit=''
+broker_fixture_unit=''
 status_fixture=0
 start_guard_fixture=0
 cleanup() {
+  if [[ -n "$broker_fixture_unit" ]]; then sudo systemctl stop "$broker_fixture_unit" 2>/dev/null || true; fi
   if [[ -n "$pid" ]]; then kill -- "-$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$gateway_unit" ]]; then sudo systemctl stop "$gateway_unit" 2>/dev/null || true; fi
   if [[ -n "$verify_gateway_unit" ]]; then sudo systemctl stop "$verify_gateway_unit" 2>/dev/null || true; fi
@@ -265,6 +267,82 @@ assert not (broker.STAGING / ".job-abcdefgh").exists()
 assert state["job"] == "a"*32
 PYTHON_STATE_CHECK
 echo 'Verified broker startup recovery of orphan staging and interrupted state'
+
+# Real process-group interruption, with a CI-only authorization stub and an
+# inert child. The transient service is NOT the production broker unit. Stop
+# both production fixture endpoints before it can touch the same cache.
+sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service
+broker_fixture_unit="otkrytie-ci-broker-interrupt-$$.service"
+sudo systemd-run --unit="$broker_fixture_unit" --property=KillMode=control-group \
+  --property=TimeoutStopSec=10 --property=IPAddressDeny=any \
+  --setenv=OTKRYTIE_CI_BROKER_FIXTURE=1 \
+  /usr/bin/python3 -B "$source_dir/broker-interruption-ci.py"
+fixture_pid="$(sudo systemctl show "$broker_fixture_unit" --property=MainPID --value)"
+fixture_cgroup="$(sudo systemctl show "$broker_fixture_unit" --property=ControlGroup --value)"
+[[ "$fixture_pid" =~ ^[1-9][0-9]*$ && "$fixture_cgroup" == /* ]]
+sudo python3 - "$source_dir" "$fixture_pid" "$fixture_cgroup" >"$work/broker-interrupt.json" <<'PYTHON_RUNNING'
+import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update_broker as broker
+parent, group = int(sys.argv[2]), sys.argv[3]
+for _ in range(100):
+    jobs = list(broker.STAGING.glob('.job-*'))
+    if len(jobs) == 1 and (jobs[0] / 'fixture-ready.json').exists():
+        break
+    time.sleep(.1)
+else:
+    raise AssertionError('Fixture worker did not start')
+ready = json.loads((jobs[0] / 'fixture-ready.json').read_text())
+child = ready['pid']
+assert ready['parent'] == parent and child != parent
+for pid in (parent, child):
+    os.kill(pid, 0)
+    assert Path(f'/proc/{pid}/cgroup').read_text().strip() == '0::' + group
+state = broker.read_state()
+assert state['state'] == 'running' and state['target'] == '0.1.2' and state['finished_at'] is None
+print(json.dumps({'parent': parent, 'child': child, 'group': group,
+                  'job_dir': jobs[0].name, 'state': state}))
+PYTHON_RUNNING
+sudo systemctl stop "$broker_fixture_unit"
+sudo python3 - "$source_dir" "$work/broker-interrupt.json" <<'PYTHON_STOPPED'
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update_broker as broker
+snapshot = json.loads(Path(sys.argv[2]).read_text())
+for _ in range(100):
+    if all(not Path(f'/proc/{snapshot[key]}').exists() for key in ('parent', 'child')):
+        break
+    time.sleep(.1)
+else:
+    raise AssertionError('Fixture parent or worker survived cgroup stop')
+procs = Path('/sys/fs/cgroup' + snapshot['group'] + '/cgroup.procs')
+assert not procs.exists() or not procs.read_text().strip()
+assert broker.read_state() == snapshot['state']
+assert (broker.STAGING / snapshot['job_dir'] / 'fixture-ready.json').is_file()
+PYTHON_STOPPED
+sudo systemctl start otkrytie-update-broker.socket
+sudo systemctl start otkrytie-update-broker.service
+sudo python3 - "$source_dir" "$work/broker-interrupt.json" <<'PYTHON_RECOVERED'
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import update_broker as broker
+snapshot = json.loads(Path(sys.argv[2]).read_text())
+for _ in range(100):
+    state = broker.read_state()
+    if state and state['state'] == 'interrupted':
+        break
+    time.sleep(.1)
+else:
+    raise AssertionError('Broker failed to recover interrupted worker')
+for key in ('schema', 'job', 'target', 'started_at'):
+    assert state[key] == snapshot['state'][key]
+assert state['finished_at'] is not None
+assert not (broker.STAGING / snapshot['job_dir']).exists()
+PYTHON_RECOVERED
+echo 'Verified real cgroup stop of inert worker and broker startup recovery'
 
 # Use a real native root session, but select the installed version. The
 # broker must refuse it before release metadata, downloads or target writes.
