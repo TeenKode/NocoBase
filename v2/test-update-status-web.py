@@ -1,7 +1,10 @@
 """Real HTTP parsing over a local socket pair; no real credentials or system writes."""
 import json
+import os
 import socket
 import struct
+import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -171,6 +174,56 @@ def verify_exchange(method="POST", path=verify_web.ROUTE, headers=VERIFY_HEADERS
 
 
 class VerifyWebTests(unittest.TestCase):
+    def test_http_to_unix_broker_and_revoked_role(self):
+        # A synthetic broker runs as this test user, not root. Preserve the
+        # real socket/peer credential read but map that known UID to root for
+        # this integration test; rejection of non-root peers is tested below.
+        real_unpack = struct.unpack
+
+        def test_peer(format_string, raw):
+            pid, uid, gid = real_unpack(format_string, raw)
+            self.assertEqual(uid, os.getuid())
+            return pid, 0, gid
+
+        for revoked in (False, True):
+            with self.subTest(revoked=revoked), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "broker.sock")
+                received = []
+                errors = []
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(path)
+                    listener.listen(1)
+                    listener.settimeout(3)
+
+                    def broker():
+                        try:
+                            with listener.accept()[0] as connection:
+                                connection.settimeout(3)
+                                with connection.makefile("rb") as stream:
+                                    received.append(json.loads(stream.readline(12289)))
+                                connection.sendall(json.dumps(dict(VERIFY_GOOD, private="hidden")).encode() + b"\n")
+                        except Exception as error:
+                            errors.append(error)
+
+                    worker = threading.Thread(target=broker, daemon=True)
+                    worker.start()
+                    checks = [None, ValueError("revoked")] if revoked else [None, None]
+                    with patch.object(verify_web, "BROKER_PATH", path), \
+                         patch.object(verify_web.struct, "unpack", side_effect=test_peer), \
+                         patch.object(verify_web, "require_root", side_effect=checks) as auth:
+                        response = verify_exchange()
+                    worker.join(timeout=4)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(errors, [])
+                    self.assertEqual(received, [{"action": "verify", "version": "0.1.2",
+                                                 "session": "synthetic-token"}])
+                    self.assertEqual(auth.call_count, 2)
+                    if revoked:
+                        self.assertEqual(response[0], 403)
+                        self.assertNotIn("verified_compatible", json.dumps(response[1]))
+                    else:
+                        self.assertEqual(response, (200, VERIFY_GOOD))
+
     def test_fixed_verify_route_and_fresh_acl(self):
         with patch.object(verify_web, "require_root") as auth, \
              patch.object(verify_web, "verify_via_broker", return_value=VERIFY_GOOD) as verify:
