@@ -143,7 +143,16 @@ class GatewayTlsTests(unittest.TestCase):
                     self.assertEqual(settings[5:], expected_flags)
                     self.assertEqual(gateway.config(host, *settings, certificate_directory=cert.parent), original)
                     blocked = maintenance.render(host, settings, cert.parent, actual)
-                    self.assertEqual(blocked.split("        location / {")[0], original.split("        location / {")[0])
+                    prefix = original.split("        location / {\n", 1)[0]
+                    expected_blocked = prefix + (
+                        '        location / {\n'
+                        '            add_header Retry-After 60 always;\n'
+                        '            add_header Cache-Control "no-store" always;\n'
+                        '            default_type text/plain;\n'
+                        '            return 503 "Otkrytie maintenance. Retry later.";\n'
+                        '        }\n    }\n}\n'
+                    )
+                    self.assertEqual(blocked, expected_blocked)
                     self.assertIn('return 503 "Otkrytie maintenance.', blocked)
                     self.assertNotIn("proxy_pass http://127.0.0.1:", blocked)
                     self.assertEqual(blocked.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), status_routes)
@@ -176,6 +185,34 @@ class GatewayTlsTests(unittest.TestCase):
                         tls.read_gateway(directory, rendered=changed)
                     with self.assertRaises(ValueError):
                         maintenance.render(host, settings, cert.parent, changed)
+
+    def test_unknown_verify_route_refused_without_changing_tls_or_gateway(self):
+        # Model a future verify route as an unknown signed configuration.
+        # A legacy TLS updater must never silently remove it during rotation.
+        fixtures = Path(__file__).with_name("fixtures") / "gateway-legacy"
+        verify = ('        location = /_otkrytie/updates/verify {\n'
+                  '            proxy_pass http://unix:/run/otkrytie-update-verify.sock:;\n'
+                  '        }\n')
+        for name in ("no-admin", "diagnostics", "diagnostics-log"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                directory = Path(temp)
+                original = (fixtures / (name + ".conf")).read_text().replace("@CONFIG_DIR@", str(directory)).replace("@RUN_DIR@", "/run/test")
+                unknown = original.replace("        location / {\n", verify + "        location / {\n", 1)
+                config_path = directory / "gateway.conf"
+                config_path.write_text(unknown)
+                for item in ("tls.crt", "tls.key"):
+                    (directory / item).write_bytes((self.root / item.replace("tls", "old")).read_bytes())
+                before = {item.name: item.read_bytes() for item in directory.iterdir()}
+                _, host, settings, cert = tls.read_gateway(directory, rendered=original)
+                with self.assertRaises(ValueError):
+                    tls.read_gateway(directory)
+                with self.assertRaises(ValueError):
+                    maintenance.render(host, settings, cert.parent, unknown)
+                reload = Mock()
+                with self.assertRaises(ValueError):
+                    tls.replace_tls(directory, self.certificate, self.key, self.certificate, None, reload)
+                reload.assert_not_called()
+                self.assertEqual({item.name: item.read_bytes() for item in directory.iterdir()}, before)
 
     def test_probe_failure_restores_configuration(self):
         command = tls.command
