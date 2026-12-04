@@ -126,6 +126,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/v2-preview-bundle"
           bash v2/build-preview-bundle.sh "$RUNNER_TEMP/v2-preview-bundle"
+      - name: Verify inert synthetic broker delivery fixture
+        run: |
+          python3 v2/test-inactive-bundle-ci.py "$RUNNER_TEMP/v2-preview-bundle/otkrytie-$(cat VERSION)-preview.tar.gz"
       - name: Verify actual bundle with disposable Ed25519 test key
         run: |
           set -euo pipefail
