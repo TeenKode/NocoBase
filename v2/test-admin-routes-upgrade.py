@@ -1,6 +1,8 @@
 """Native unit-level gateway transition regressions; no actual services modified."""
 from contextlib import ExitStack
 import importlib.util
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -111,6 +113,63 @@ class AdminTransitionTests(unittest.TestCase):
         self.assertFalse(any(c.args[:3] == ("systemctl", "disable", "--now")
                              for c in self.run.call_args_list))
         self.assertEqual(self.config.read_text(), self.before)
+
+    def prepare_inventory_fixture(self, flags):
+        """Create legacy evidence independently from the production planner."""
+        for path in self.units.iterdir():
+            path.unlink()
+        evidence = {}
+        for group, enabled in zip(updater.ADMIN_UNITS, flags, strict=True):
+            if enabled:
+                for name in group:
+                    content = ("legacy-" + name).encode("ascii")
+                    (self.units / name).write_bytes(content)
+                    evidence[name] = hashlib.sha256(content).hexdigest()
+        (self.stage / "previous-admin-units.json").write_text(json.dumps(evidence))
+        return evidence
+
+    def test_previous_inventory_accepts_legacy_flag_shapes(self):
+        cases = [((False, False), (False, False, False)),
+                 ((True, False), (True, False, False)),
+                 ((True, True), (True, True, False)),
+                 ((True, True, True), (True, True, True))]
+        for gateway_flags, expected in cases:
+            with self.subTest(gateway_flags=gateway_flags):
+                self.prepare_inventory_fixture(expected)
+                self.run.reset_mock()
+                settings = (443, 13000, self.etc, Path("/run/test"), "127.0.0.1", *gateway_flags)
+                self.assertEqual(updater.verify_previous_admin_inventory(self.stage, settings), expected)
+                actual = [call.args for call in self.run.call_args_list]
+                self.assertEqual(actual, [("systemctl", "is-enabled", "--quiet", group[1])
+                                          for group, enabled in zip(updater.ADMIN_UNITS, expected, strict=True) if enabled])
+
+    def test_previous_inventory_refuses_missing_extra_duplicate_or_changed_evidence(self):
+        flags = (True, True, False)
+        settings = (443, 13000, self.etc, Path("/run/test"), "127.0.0.1", *flags)
+        path = self.stage / "previous-admin-units.json"
+        for kind in ("missing", "extra", "duplicate", "changed_unit", "unexpected_disabled"):
+            with self.subTest(kind=kind):
+                evidence = self.prepare_inventory_fixture(flags)
+                first = updater.TLS_UNITS[0]
+                if kind == "missing":
+                    del evidence[first]
+                    path.write_text(json.dumps(evidence))
+                elif kind == "extra":
+                    evidence["extra.service"] = "0" * 64
+                    path.write_text(json.dumps(evidence))
+                elif kind == "duplicate":
+                    encoded = json.dumps(evidence)
+                    path.write_text(encoded[:-1] + ", " + json.dumps(first) + ': "' + "0" * 64 + '"}')
+                elif kind == "changed_unit":
+                    (self.units / first).write_bytes(b"changed")
+                else:
+                    (self.units / updater.LOG_UNITS[0]).write_bytes(b"foreign")
+                with self.assertRaises(ValueError):
+                    updater.verify_previous_admin_inventory(self.stage, settings)
+                self.assertEqual(self.config.read_text(), self.before)
+                self.reload.assert_not_called()
+                self.assertFalse(any(call.args[:2] == ("systemctl", "start") or call.args[:2] == ("systemctl", "stop")
+                                     for call in self.run.call_args_list))
 
     def test_partial_activation_can_rollback(self):
         plan = updater.prepare_admin_routes(self.bundle, self.stage)
