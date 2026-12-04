@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import gateway
 import gateway_tls as tls
+import maintenance_gateway as maintenance
 
 
 class GatewayTlsTests(unittest.TestCase):
@@ -116,6 +117,65 @@ class GatewayTlsTests(unittest.TestCase):
         self.assertEqual(actual.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), 5)
         self.assertIn("proxy_set_header X-Otkrytie-Origin https://school.example.test:18443;", actual)
         self.assertEqual(cert.read_bytes(), self.certificate.read_bytes())
+
+    def test_legacy_snapshot_rotation_maintenance_and_rollback(self):
+        # Fixed snapshots ensure compatibility is tested against prior wire
+        # configurations, rather than only re-rendering with the current code.
+        fixtures = Path(__file__).with_name("fixtures") / "gateway-legacy"
+        cases = (("no-admin", (False, False), 0, False),
+                 ("tls-only", (True, False), 0, False),
+                 ("diagnostics-no-tls", (False, True), 5, False),
+                 ("diagnostics-log-no-tls", (False, True, True), 5, True),
+                 ("diagnostics", (True, True), 5, False),
+                 ("diagnostics-log", (True, True, True), 5, True))
+        command = tls.command
+        for name, expected_flags, status_routes, has_log in cases:
+            for fail_rotation in (False, True):
+                with self.subTest(name=name, fail_rotation=fail_rotation), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                    directory = Path(temp)
+                    conf = directory / "gateway.conf"
+                    original = (fixtures / (name + ".conf")).read_text().replace("@CONFIG_DIR@", str(directory)).replace("@RUN_DIR@", "/run/test")
+                    conf.write_text(original)
+                    for item in ("tls.crt", "tls.key"):
+                        (directory / item).write_bytes((self.root / item.replace("tls", "old")).read_bytes())
+                    actual, host, settings, cert = tls.read_gateway(directory)
+                    self.assertEqual(actual, original)
+                    self.assertEqual(settings[5:], expected_flags)
+                    self.assertEqual(gateway.config(host, *settings, certificate_directory=cert.parent), original)
+                    blocked = maintenance.render(host, settings, cert.parent, actual)
+                    self.assertEqual(blocked.split("        location / {")[0], original.split("        location / {")[0])
+                    self.assertIn('return 503 "Otkrytie maintenance.', blocked)
+                    self.assertNotIn("proxy_pass http://127.0.0.1:", blocked)
+                    self.assertEqual(blocked.count("proxy_pass http://unix:/run/otkrytie-update-status.sock:;"), status_routes)
+                    self.assertEqual("location = /_otkrytie/updates/log {" in blocked, has_log)
+                    reload = Mock()
+                    probes = [None, ValueError("new health failed"), None] if fail_rotation else None
+                    with patch.object(tls, "command", side_effect=lambda *args, **kw: (
+                            b"" if args[0] == "nginx" else command(*args, **kw)
+                    )), patch.object(tls, "wait_for_gateway", side_effect=probes):
+                        if fail_rotation:
+                            with self.assertRaisesRegex(ValueError, "new health failed"):
+                                tls.replace_tls(directory, self.certificate, self.key, self.certificate, None, reload)
+                            self.assertEqual(conf.read_text(), original)
+                            self.assertEqual(reload.call_count, 2)
+                            self.assertEqual(list(directory.glob("tls-*")), [])
+                        else:
+                            tls.replace_tls(directory, self.certificate, self.key, self.certificate, None, reload)
+                            self.assertEqual(reload.call_count, 1)
+                            rotated, host, settings, cert = tls.read_gateway(directory)
+                            self.assertEqual(settings[5:], expected_flags)
+                            self.assertEqual(rotated, original.replace(str(directory) + "/tls.crt", str(cert))
+                                                           .replace(str(directory) + "/tls.key", str(cert.with_name("tls.key"))))
+                            self.assertEqual(cert.read_bytes(), self.certificate.read_bytes())
+                            blocked_rotated = maintenance.render(host, settings, cert.parent, rotated)
+                            self.assertEqual(blocked_rotated.split("        location / {")[0], rotated.split("        location / {")[0])
+                            self.assertNotIn("proxy_pass http://127.0.0.1:", blocked_rotated)
+                    # Manual changes must not become a new accepted legacy template.
+                    changed = conf.read_text() + "# altered\n"
+                    with self.assertRaises(ValueError):
+                        tls.read_gateway(directory, rendered=changed)
+                    with self.assertRaises(ValueError):
+                        maintenance.render(host, settings, cert.parent, changed)
 
     def test_probe_failure_restores_configuration(self):
         command = tls.command
