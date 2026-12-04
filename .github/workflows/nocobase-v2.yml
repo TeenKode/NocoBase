@@ -56,6 +56,7 @@ jobs:
           python3 v2/test-update-operation.py
           python3 v2/test-update-auth.py
           python3 v2/test-update-broker.py
+          python3 v2/test-inactive-bundle-inventory.py
           python3 v2/test-broker-signed-fixture.py
           python3 v2/test-update-log-access.py
           python3 v2/test-update-log-web.py
@@ -129,6 +130,9 @@ jobs:
       - name: Verify inert synthetic broker delivery fixture
         run: |
           python3 v2/test-inactive-bundle-ci.py "$RUNNER_TEMP/v2-preview-bundle/otkrytie-$(cat VERSION)-preview.tar.gz"
+      - name: Verify inactive verification components in actual acceptance archive
+        run: |
+          python3 v2/check-inactive-bundle-inventory.py "$RUNNER_TEMP/v2-preview-bundle/otkrytie-$(cat VERSION)-preview.tar.gz"
       - name: Verify actual bundle with disposable Ed25519 test key
         run: |
           set -euo pipefail
