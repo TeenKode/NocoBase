@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,6 +41,7 @@ class AdminTransitionTests(unittest.TestCase):
         self.stack.enter_context(patch.object(updater, "ETC", self.etc))
         self.stack.enter_context(patch.object(updater, "UNITS", self.units))
         self.stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
+        self.stack.enter_context(patch.object(updater, "RECOVERY_OWNER", os.getuid()))
         self.stack.enter_context(patch.object(updater, "leaf_der", return_value=b"pinned"))
         self.run = self.stack.enter_context(patch.object(updater, "run"))
         self.reload = self.stack.enter_context(patch.object(updater, "reload_service"))
