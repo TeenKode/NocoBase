@@ -31,12 +31,14 @@ for file in VERSION .node-version SHA256SUMS; do
 done
 (cd "$here" && sha256sum --strict -c SHA256SUMS >/dev/null)
 source "$here/v2/install-preflight.sh"
+v2_check_inert_inventory "$here"
 source "$here/scripts/native-install-helpers.sh"
 source "$here/v2/prepare-system.sh"
 v2_check_platform
 exec 9>/run/lock/otkrytie-install.lock
 flock -n 9
 v2_check_clean_host
+v2_check_inert_conflicts
 credentials="$(python3 "$here/v2/initial_login.py")"
 admin_user="${credentials%%$'\n'*}"
 admin="${credentials#*$'\n'}"
@@ -100,6 +102,8 @@ install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
 install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,start_guard.py,start_guard_install.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
+# Copy verified files as inert data, without installing systemd units.
+v2_stage_inert_inventory "$here" /opt/otkrytie/bootstrap
 install -d -m 0755 "$app_root/bootstrap"
 cp -a /opt/otkrytie/bootstrap/. "$app_root/bootstrap/"
 install -m 0644 "$here/v2/dependencies/"{package.json,yarn.lock,SHA256SUMS} /opt/otkrytie/bootstrap/dependencies/
