@@ -203,3 +203,10 @@ CI №105 SUCCESS, #32 merged; all eight native interruption cases verified. The
 ## UPD-03: bind verification to preview asset evidence
 
 CI-only broker now checks downloaded ZIP size and SHA-256 against the selected public asset, independently of the existing installed-key Ed25519 verification, and selects the latest preview again before success. Changed asset/version or missing metadata refuses verification. Private root-owned regular download only, no links; dangling storage.failed symlink also blocks preflight. Internal digest is not exposed in the status projection. Tests cover matching/mismatched assets, changed metadata, permissions, links and rollback evidence. Verification remains advisory: no persisted apply permit, browser adapter, production broker delivery or apply action. New CI pending.
+
+
+## UPD-03: dedicated verification HTTP bridge (CI-only)
+
+Prepared a separate socket-activated HTTP service for POST /_otkrytie/updates/verify. Exact path, Origin matching trusted proxy header, empty body, one exact preview version header, live native root ACL before and after the broker request. Fixed root-only broker socket, bounded response/deadline and sanitized result projection; no apply or user-controlled paths. Long verification does not occupy the status service. Added unit HTTP/protocol tests and native socket activation/unauthorized refusal tests; HTTPS Nginx route, UI interaction, production delivery, long-running authorized verification and apply admission remain separate. New CI pending; no production installation or publication.
+
+CI №109 SUCCESS, PR #34 merged. HTTP bridge additionally validates SO_PEERCRED UID 0 before sending the session to the broker and rejects malformed response state types. Native smoke now includes real root authentication with the installed version (must refuse without downloading), proving traversal of both dedicated services and persistence of a new verification result. This is not successful authorized download verification, HTTPS integration, production deployment or apply. CI of the bridge pending.

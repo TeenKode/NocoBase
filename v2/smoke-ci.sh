@@ -23,10 +23,11 @@ cleanup() {
     sudo systemctl daemon-reload
   fi
   if (( status_fixture == 1 )); then
+    sudo systemctl stop otkrytie-update-verify.socket otkrytie-update-verify.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-log.socket otkrytie-update-log.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-broker.socket otkrytie-update-broker.service 2>/dev/null || true
     sudo systemctl stop otkrytie-update-status.socket otkrytie-update-status.service 2>/dev/null || true
-    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker,log}.{socket,service}
+    sudo rm -f -- /etc/systemd/system/otkrytie-update-{status,broker,log,verify}.{socket,service}
     sudo rm -rf -- /var/cache/otkrytie-update-preflight /run/otkrytie-update-log /var/lib/otkrytie-updates
     sudo systemctl daemon-reload
     # These fixed paths were checked absent on this disposable runner.
@@ -145,27 +146,55 @@ echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
 # Only the diagnostics filesystem is synthetic; the HTTP endpoint, ACL and
 # production service/socket are real. No second application or container.
+conflict_found=0
 for path in /opt/otkrytie /etc/otkrytie /var/lib/otkrytie /var/lib/otkrytie-updates \
   /etc/systemd/system/otkrytie-update-status.service /etc/systemd/system/otkrytie-update-status.socket \
   /run/otkrytie-update-status.sock /run/otkrytie-update-broker.sock /var/cache/otkrytie-update-preflight \
   /etc/systemd/system/otkrytie-update-broker.service /etc/systemd/system/otkrytie-update-broker.socket \
+  /run/otkrytie-update-verify.sock /etc/systemd/system/otkrytie-update-verify.service /etc/systemd/system/otkrytie-update-verify.socket \
   /run/otkrytie-update-log /run/otkrytie-update-log.sock \
   /etc/systemd/system/otkrytie-update-log.service /etc/systemd/system/otkrytie-update-log.socket; do
-  [[ ! -e "$path" && ! -L "$path" ]] || { echo 'Existing host diagnostics fixture path' >&2; exit 1; }
+  if [[ -e "$path" || -L "$path" ]]; then
+    printf 'Existing host diagnostics fixture path: %s\n' "$path" >&2
+    conflict_found=1
+  fi
 done
+printf 'Preflight path scan completed; conflicts=%s\n' "$conflict_found"
+if (( conflict_found != 0 )); then
+  exit 1
+fi
 export OTKRYTIE_CI_VERSION="$(cat "$source_dir/../VERSION")"
 [[ "$OTKRYTIE_CI_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+printf 'Diagnostics fixture version validated: %s\n' "$OTKRYTIE_CI_VERSION"
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+printf 'Diagnostics fixture directories created\n'
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+printf 'Verification bridge bootstrap files installed\n'
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null
 sudo chmod 0644 /etc/otkrytie/VERSION
-sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log}.{service,socket} /etc/systemd/system/
+sudo install -m 0644 "$source_dir/../deploy/"otkrytie-update-{status,broker,log,verify}.{service,socket} /etc/systemd/system/
+printf 'Diagnostics systemd units installed\n'
 sudo systemctl daemon-reload
+# The verification bridge uses only inherited/broker AF_UNIX sockets.
+verify_unit_state="$(sudo systemctl show --property=LoadState,FragmentPath --value otkrytie-update-verify.service)"
+verify_families="$(sudo systemctl show --property=RestrictAddressFamilies --value otkrytie-update-verify.service)"
+printf 'Verification unit loaded state/path: %s\n' "$verify_unit_state"
+printf 'Verification unit effective address families: <%s>\n' "$verify_families"
+[[ "$verify_families" == "AF_INET AF_UNIX" ]]
 sudo systemctl start otkrytie-update-status.socket
 sudo systemctl start otkrytie-update-broker.socket
 sudo systemctl start otkrytie-update-log.socket
+sudo systemctl start otkrytie-update-verify.socket
+[[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-verify.sock)" == '660 root www-data' ]]
+# Dedicated bridge activation without network downloads or apply.
+code="$(sudo -u www-data curl --unix-socket /run/otkrytie-update-verify.sock --max-time 15 -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://school.example' -H 'X-Otkrytie-Origin: https://school.example' -H 'X-Otkrytie-Version: 0.1.2' -H 'Authorization: Bearer invalid' http://localhost/_otkrytie/updates/verify)"
+[[ "$code" == 403 ]]
+sudo systemctl is-active --quiet otkrytie-update-verify.service
+code="$(sudo -u www-data curl --unix-socket /run/otkrytie-update-verify.sock --max-time 15 -sS -o /dev/null -w '%{http_code}' -X POST http://localhost/_otkrytie/updates/apply)"
+[[ "$code" == 404 ]]
+echo 'Verified separate verification HTTP socket, unauthorized refusal and absent apply route'
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-log.sock)" == '660 root www-data' ]]
 sudo test -S /run/otkrytie-update-status.sock
 [[ "$(sudo stat -c '%a %U %G' /run/otkrytie-update-status.sock)" == '660 root www-data' ]]
@@ -226,6 +255,45 @@ assert not (broker.STAGING / ".job-abcdefgh").exists()
 assert state["job"] == "a"*32
 PYTHON_STATE_CHECK
 echo 'Verified broker startup recovery of orphan staging and interrupted state'
+
+# Use a real native root session, but select the installed version. The
+# broker must refuse it before release metadata, downloads or target writes.
+sudo --preserve-env=INIT_ROOT_USERNAME,INIT_ROOT_PASSWORD,OTKRYTIE_CI_VERSION python3 - "$source_dir" <<'PYTHON_VERIFY_AUTHORIZED'
+import http.client
+import json
+import os
+import socket
+import sys
+sys.path.insert(0, sys.argv[1])
+from update_auth import authenticate
+import update_broker as broker
+
+class LocalHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect("/run/otkrytie-update-verify.sock")
+
+target = os.environ["OTKRYTIE_CI_VERSION"]
+session = authenticate(os.environ["INIT_ROOT_USERNAME"], os.environ["INIT_ROOT_PASSWORD"])
+client = LocalHTTP("localhost", timeout=30)
+try:
+    client.request("POST", "/_otkrytie/updates/verify", headers={
+        "Origin": "https://school.example", "X-Otkrytie-Origin": "https://school.example",
+        "Authorization": "Bearer " + session, "X-Otkrytie-Version": target})
+    response = client.getresponse()
+    assert response.status == 200
+    result = json.loads(response.read(4096))
+    assert result == {"schema":1, "state":"verification_refused", "target":target,
+                      "signature_verified":False, "compatibility":"unknown", "apply_enabled":False}
+finally:
+    client.close()
+state = broker.read_state()
+assert state["job"] != "a"*32 and state["target"] == target
+assert state["state"] == "verification_refused" and state["finished_at"] is not None
+PYTHON_VERIFY_AUTHORIZED
+echo 'Verified live native root ACL across HTTP bridge and broker, installed-version refusal without download'
+
 sudo install -d -m 0700 "$work/gateway"
 sudo install -d -m 0755 "$work/nginx-run"
 sudo python3 "$source_dir/gateway.py" --host 127.0.0.1 --port 18443 --upstream 13000 \
