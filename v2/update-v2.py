@@ -1086,23 +1086,8 @@ def update(args):
         inert_inventory = read_inert_components(bundle) if version_key(args.version) >= (0, 1, 4) else None
         if inert_inventory is not None:
             refuse_inert_service_conflicts()
-        target.mkdir()
-        target.chmod(0o755)
+        target_created = False
         try:
-            run("cp", "-a", "--reflink=auto", str(current), str(target / "app"))
-            boot = target / "bootstrap"
-            boot.mkdir()
-            boot.chmod(0o755)
-            for name in BOOTSTRAP_FILES:
-                src = bundle / "v2" / name
-                if src.is_file():
-                    shutil.copyfile(src, boot / name)
-            if inert_inventory is not None:
-                stage_inert_components(boot, inert_inventory)
-            deps = boot / "dependencies"
-            deps.mkdir()
-            deps.chmod(0o755)
-            shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
             root = Path(tempfile.mkdtemp(prefix=f"before-{previous}-", dir=backup_root))
             admin = prepare_admin_routes(bundle, root)
             # Confirm the current password and native root ACL while the old
@@ -1120,6 +1105,26 @@ def update(args):
             operation = begin_linked_operation(store, root, backup_root, previous, args.version,
                                                admin["old"], admin["candidate"])
             record("started", previous, args.version, root, operation)
+            # Publish the recoverable prepared marker before creating the
+            # target. A hard interruption at any point while staging leaves
+            # the previous release recoverable, even with a partial target.
+            target.mkdir()
+            target_created = True
+            target.chmod(0o755)
+            run("cp", "-a", "--reflink=auto", str(current), str(target / "app"))
+            boot = target / "bootstrap"
+            boot.mkdir()
+            boot.chmod(0o755)
+            for name in BOOTSTRAP_FILES:
+                src = bundle / "v2" / name
+                if src.is_file():
+                    shutil.copyfile(src, boot / name)
+            if inert_inventory is not None:
+                stage_inert_components(boot, inert_inventory)
+            deps = boot / "dependencies"
+            deps.mkdir()
+            deps.chmod(0o755)
+            shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
             if log_access is not None:
                 issue_log_access(*log_access, cleanup, operation)
             admin_touched = False
@@ -1196,7 +1201,7 @@ def update(args):
             finish_gateway(admin, store, operation, args.version, committed=True)
         except BaseException:
             # Keep evidence/candidate while any operation marker remains.
-            if store.read() is None and (ROOT / "current").resolve() != target / "app":
+            if target_created and store.read() is None and (ROOT / "current").resolve() != target / "app":
                 shutil.rmtree(target)
             raise
 
