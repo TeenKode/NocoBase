@@ -1,6 +1,8 @@
 import hashlib
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -86,6 +88,59 @@ class StartGuardInstallTests(unittest.TestCase):
         (self.destination / "gateway.py").write_bytes(b"unknown")
         with self.assertRaises(ValueError):
             installer.verify_compatible(self.destination, expected)
+
+    def test_installed_guard_refuses_future_marker_without_consuming_permit(self):
+        # Execute the pinned installed modules in an isolated interpreter,
+        # not the modules imported by the test runner. No system services or
+        # host installation paths are touched.
+        self.seed_legacy_source()
+        installer.stage(self.source, self.destination)
+        installed = {p.name: (p.stat().st_ino, p.read_bytes()) for p in self.destination.iterdir()}
+        (self.source / "update_operation.py").write_text("# future marker protocol\n")
+        with self.assertRaises(ValueError):
+            installer.stage(self.source, self.destination)
+        self.assertEqual(installed, {p.name: (p.stat().st_ino, p.read_bytes())
+                                     for p in self.destination.iterdir()})
+        code = r'''
+import json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import start_guard as guard
+import update_operation as operation
+base = Path(sys.argv[2])
+guard.ETC, guard.ROOT, guard.RUN = (base / name for name in ("etc", "root", "run"))
+guard.OWNER = operation.OWNER = os.getuid()
+guard.protected_directory = lambda path: path.resolve(strict=True)
+for path in (guard.ETC, guard.ROOT, guard.RUN):
+    path.mkdir(mode=0o700)
+old = guard.ROOT / "releases/0.1.0/app"
+new = guard.ROOT / "releases/0.1.2/app"
+old.mkdir(parents=True)
+new.mkdir(parents=True)
+(guard.ROOT / "current").symlink_to(new)
+store = operation.OperationStore(guard.ETC)
+op = store.begin("0.1.0", "0.1.2", b"old", b"new")
+for old_phase, new_phase in (("prepared", "isolated"), ("isolated", "backed_up"), ("backed_up", "migrating")):
+    store.advance(op, old_phase, new_phase)
+guard.issue()
+permit = (guard.RUN / guard.PERMIT).read_bytes()
+original = store.path.read_bytes()
+record = json.loads(original)
+record.update(schema=2, admin_evidence_sha256="a" * 64)
+store.path.write_text(json.dumps(record))
+future = store.path.read_bytes()
+with patch.object(guard.os, "geteuid", return_value=0):
+    assert guard.main() == 1
+assert store.path.read_bytes() == future
+assert (guard.RUN / guard.PERMIT).read_bytes() == permit
+store.path.write_bytes(original)
+with patch.object(guard.os, "geteuid", return_value=0):
+    assert guard.main() == 0
+assert not (guard.RUN / guard.PERMIT).exists()
+'''
+        subprocess.run([sys.executable, "-I", "-B", "-c", code,
+                        str(self.destination), str(self.root)], check=True, timeout=15)
 
     def test_symlink_and_unexpected_inventory_refused(self):
         self.destination.symlink_to(self.source, target_is_directory=True)
