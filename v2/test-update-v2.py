@@ -17,6 +17,38 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_publish_staged_release_never_replaces_existing_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage, target = root / "stage", root / "target"
+            stage.mkdir()
+            (stage / "payload").write_text("verified")
+            target.mkdir()
+            with self.assertRaises(FileExistsError):
+                updater.publish_staged_release(stage, target)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertEqual((stage / "payload").read_text(), "verified")
+            target.rmdir()
+            target.symlink_to(root / "missing")
+            with self.assertRaises(FileExistsError):
+                updater.publish_staged_release(stage, target)
+            self.assertTrue(target.is_symlink())
+            target.unlink()
+            updater.publish_staged_release(stage, target)
+            self.assertEqual((target / "payload").read_text(), "verified")
+            self.assertFalse(stage.exists())
+
+    def test_publish_sync_failure_retains_published_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage, target = root / "stage", root / "target"
+            stage.mkdir()
+            (stage / "payload").write_text("verified")
+            with patch.object(updater, "sync_directory", side_effect=OSError("sync failed")):
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    updater.publish_staged_release(stage, target)
+            self.assertFalse(stage.exists())
+            self.assertEqual((target / "payload").read_text(), "verified")
     def test_linked_operation_durable_order_and_ambiguous_marker_write(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
@@ -463,6 +495,13 @@ class UpdateTests(unittest.TestCase):
                     shutil.copytree(args[3], args[4], symlinks=True)
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
+            if failure == "publish_sync_ambiguous":
+                actual_sync = updater.sync_directory
+                def fail_after_publish(path):
+                    if path == candidate.parent.parent and candidate.parent.is_dir():
+                        raise OSError("synthetic publish directory sync failure")
+                    return actual_sync(path)
+                stack.enter_context(patch.object(updater, "sync_directory", side_effect=fail_after_publish))
             args = SimpleNamespace(version=target_version, backup_dir=backup_dir,
                                    initial_login=etc / "initial-login.txt", bundle=None,
                                    log_access=failure in ("log_access", "log_revoked"))
@@ -533,16 +572,21 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
-                if failure in ("begin_ambiguous", "staging_interrupted", "foreign_target", "foreign_symlink"):
+                if failure in ("begin_ambiguous", "staging_interrupted", "foreign_target", "foreign_symlink", "publish_sync_ambiguous"):
                     self.assertEqual(marker["phase"], "prepared")
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     if failure == "begin_ambiguous":
                         self.assertFalse(candidate.parent.exists())
                     elif failure == "staging_interrupted":
-                        self.assertEqual((candidate / "partial").read_text(), "retain")
+                        stage = root / "releases" / (".otkrytie-stage-" + marker["operation"])
+                        self.assertFalse(candidate.parent.exists())
+                        self.assertEqual((stage / "app/partial").read_text(), "retain")
                     elif failure == "foreign_target":
                         self.assertEqual((candidate.parent / "foreign").read_text(), "preserve")
+                    elif failure == "publish_sync_ambiguous":
+                        self.assertTrue(candidate.is_dir())
+                        self.assertFalse((root / "releases" / (".otkrytie-stage-" + marker["operation"])).exists())
                     else:
                         self.assertTrue(candidate.parent.is_symlink())
                     saved = list(backup_dir.glob("before-*/operation-id"))
@@ -620,7 +664,7 @@ class UpdateTests(unittest.TestCase):
         self.exercise_reuse(failure="begin_ambiguous")
 
     def test_prepared_marker_precedes_staging_and_preserves_foreign_target(self):
-        for failure in ("staging_interrupted", "foreign_target", "foreign_symlink"):
+        for failure in ("staging_interrupted", "foreign_target", "foreign_symlink", "publish_sync_ambiguous"):
             with self.subTest(failure=failure):
                 self.exercise_reuse(failure=failure)
 
@@ -1411,7 +1455,7 @@ class UpdateTests(unittest.TestCase):
         from gateway import config
         from maintenance_gateway import render
         import json
-        for scenario in ("success", "prepared_after_write", "prepared_partial_target", "foreign_unit", "failed_start", "migration"):
+        for scenario in ("success", "prepared_after_write", "prepared_partial_target", "prepared_partial_stage", "foreign_unit", "failed_start", "migration"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 base = Path(tmp)
                 etc, root, backup, units = (base / name for name in ("etc", "app", "backup", "units"))
@@ -1426,7 +1470,7 @@ class UpdateTests(unittest.TestCase):
                 old = config("127.0.0.1", *settings).encode("ascii")
                 new = config("127.0.0.1", *(settings[:5] + (True, True, True))).encode("ascii")
                 blocked = render("127.0.0.1", settings, etc, old.decode()).encode("ascii")
-                (etc / "gateway.conf").write_bytes(old if scenario in ("prepared_after_write", "prepared_partial_target") else blocked)
+                (etc / "gateway.conf").write_bytes(old if scenario in ("prepared_after_write", "prepared_partial_target", "prepared_partial_stage") else blocked)
                 (backup / "previous-gateway.conf").write_bytes(old)
                 (backup / "gateway-candidate.conf").write_bytes(new)
                 evidence = {}
@@ -1450,7 +1494,7 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
                 stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
                 store = update_operation.OperationStore(etc)
-                if scenario in ("prepared_after_write", "prepared_partial_target"):
+                if scenario in ("prepared_after_write", "prepared_partial_target", "prepared_partial_stage"):
                     real_write = store.write
                     def write_then_fail(record):
                         real_write(record)
@@ -1461,6 +1505,10 @@ class UpdateTests(unittest.TestCase):
                     ident = store.read()["operation"]
                     if scenario == "prepared_partial_target":
                         partial = root / "releases/0.1.1/app/partial"
+                        partial.parent.mkdir(parents=True)
+                        partial.write_text("retain")
+                    if scenario == "prepared_partial_stage":
+                        partial = root / "releases" / (".otkrytie-stage-" + ident) / "app/partial"
                         partial.parent.mkdir(parents=True)
                         partial.write_text("retain")
                     self.assertEqual(updater.inspect_recovery(ident, backup)["assessment"],
@@ -1476,7 +1524,7 @@ class UpdateTests(unittest.TestCase):
                     (units / updater.LOG_UNITS[0]).write_text("foreign")
                 if scenario == "failed_start":
                     ready.side_effect = ValueError("startup failed")
-                if scenario in ("success", "prepared_after_write", "prepared_partial_target"):
+                if scenario in ("success", "prepared_after_write", "prepared_partial_target", "prepared_partial_stage"):
                     updater.recover_before_migration(ident, backup)
                     self.assertIsNone(store.read())
                     self.assertEqual((etc / "gateway.conf").read_bytes(), old)
@@ -1485,6 +1533,9 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "целевого выпуска уже существует"):
                             updater.preflight_target("0.1.1")
                         self.assertEqual(partial.read_text(), "retain")
+                    if scenario == "prepared_partial_stage":
+                        self.assertEqual(partial.read_text(), "retain")
+                        self.assertEqual(updater.preflight_target("0.1.1")[-1], root / "releases/0.1.1")
                 else:
                     with self.assertRaises(ValueError):
                         updater.recover_before_migration(ident, backup)
@@ -1498,6 +1549,66 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
                 restore.assert_not_called()
                 switch.assert_not_called()
+
+                if scenario == "prepared_partial_stage":
+                    # Exercise an actual second updater run after recovery.
+                    # Services and authentication remain fixture boundaries.
+                    bundle = base / "bundle"
+                    boot = active.parent / "bootstrap"
+                    for directory in (boot / "dependencies", bundle / "v2/dependencies"):
+                        directory.mkdir(parents=True)
+                    for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
+                        (boot / relative).write_text("pinned " + relative)
+                        (bundle / "v2" / relative).write_text("pinned " + relative)
+                    (bundle / ".node-version").write_text("24.22.3\n")
+                    target = root / "releases/0.1.1/app"
+                    plan = {"old": old, "candidate": new, "blocked_old": blocked,
+                            "blocked_new": b"new blocked", "host": "127.0.0.1",
+                            "port": 443, "certificate": b"pinned"}
+                    copied_ops = []
+                    def execute(*args, **kwargs):
+                        if args[0] == "cp":
+                            current_marker = store.read()
+                            copied_ops.append(current_marker["operation"])
+                            self.assertNotEqual(current_marker["operation"], ident)
+                            shutil.copytree(args[3], args[4], symlinks=True)
+                        return SimpleNamespace(stdout="v24.22.3\n", returncode=0)
+                    def gateway(plan, contents, status):
+                        (etc / "gateway.conf").write_bytes(contents)
+                    def activate(plan, *, maintenance=False):
+                        self.assertTrue(maintenance)
+                        (etc / "gateway.conf").write_bytes(plan["blocked_new"])
+                    def switch_current(app):
+                        (root / "current").unlink()
+                        (root / "current").symlink_to(app)
+                    original_temp = tempfile.TemporaryDirectory
+                    def temporary(*args, **kwargs):
+                        if kwargs.get("dir") == "/root":
+                            kwargs["dir"] = root
+                        return original_temp(*args, **kwargs)
+                    with ExitStack() as retry:
+                        for name, value in (("staged_bundle", Mock(return_value=bundle)),
+                                            ("load_local", Mock()),
+                                            ("session_from_login", Mock(return_value="synthetic.token")),
+                                            ("prepare_admin_routes", Mock(return_value=plan)),
+                                            ("ensure_start_guard", Mock()),
+                                            ("issue_start_permit", Mock()),
+                                            ("quiesce_admin_routes", Mock()),
+                                            ("backup", Mock()), ("seal_backup", Mock()),
+                                            ("run", Mock(side_effect=execute)),
+                                            ("set_gateway", Mock(side_effect=gateway)),
+                                            ("activate_admin_routes", Mock(side_effect=activate)),
+                                            ("switch_active", Mock(side_effect=switch_current))):
+                            retry.enter_context(patch.object(updater, name, value))
+                        retry.enter_context(patch.object(updater.tempfile, "TemporaryDirectory", side_effect=temporary))
+                        updater.update(SimpleNamespace(version="0.1.1", backup_dir=backup,
+                                                       initial_login=etc / "initial-login.txt", bundle=None,
+                                                       log_access=False))
+                    self.assertEqual(len(copied_ops), 1)
+                    self.assertEqual(partial.read_text(), "retain")
+                    self.assertTrue(target.is_dir())
+                    self.assertEqual((root / "current").resolve(), target)
+                    self.assertIsNone(store.read())
 
     def test_terminal_recovery_never_restores_data(self):
         for app_active in (True, False):
