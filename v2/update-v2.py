@@ -16,6 +16,7 @@ import sys
 import stat
 import tempfile
 import tarfile
+import uuid
 
 from update_auth import session_from_login, require_root
 from update_log_access import GrantStore
@@ -1051,6 +1052,25 @@ def stage_inert_components(bootstrap, inventory):
             stream.write(data)
 
 
+def begin_linked_operation(store, backup, backup_root, previous, target, old_config, new_config):
+    """Publish durable backup identity before a schema-1 marker can exist.
+
+    Both updater locks must be held. Orphan backup directories are retained;
+    after an ambiguous marker write its presence must be inspected, never
+    deleted merely because the write raised.
+    """
+    store.require_idle()
+    record = {"schema": 1, "operation": uuid.uuid4().hex,
+              "previous": previous, "target": target, "phase": "prepared",
+              "old_config_sha256": digest(old_config), "new_config_sha256": digest(new_config)}
+    validate_operation(record)
+    durable_replace(backup / "operation-id", (record["operation"] + "\n").encode("ascii"))
+    sync_directory(backup_root)
+    store.require_idle()
+    store.write(record)
+    return record["operation"]
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -1097,11 +1117,8 @@ def update(args):
             # Install and verify the effective systemd guard while the old app
             # is healthy and before a durable marker can block its next start.
             ensure_start_guard(bundle)
-            operation = store.begin(previous, args.version, admin["old"], admin["candidate"])
-            # Link the protected backup directory to the operation before
-            # changing any gateway or application state.
-            durable_replace(root / "operation-id", (operation + "\n").encode("ascii"))
-            sync_directory(backup_root)
+            operation = begin_linked_operation(store, root, backup_root, previous, args.version,
+                                               admin["old"], admin["candidate"])
             record("started", previous, args.version, root, operation)
             if log_access is not None:
                 issue_log_access(*log_access, cleanup, operation)
