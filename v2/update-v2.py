@@ -1,5 +1,7 @@
 """Install an explicitly selected signed V2 release, with backup and rollback."""
 import argparse
+import ctypes
+import errno
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import fcntl
@@ -1071,6 +1073,21 @@ def begin_linked_operation(store, backup, backup_root, previous, target, old_con
     return record["operation"]
 
 
+def publish_staged_release(staging, target):
+    """Atomically publish a same-filesystem release without replacing any path."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, "renameat2 unavailable") from exc
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(staging), -100, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
+    sync_directory(target.parent)
+
+
 def update(args):
     previous, store, current, active_bootstrap, target = preflight_target(args.version)
     backup_root = protected(args.backup_dir)
@@ -1108,11 +1125,12 @@ def update(args):
             # Publish the recoverable prepared marker before creating the
             # target. A hard interruption at any point while staging leaves
             # the previous release recoverable, even with a partial target.
-            target.mkdir()
-            target_created = True
-            target.chmod(0o755)
-            run("cp", "-a", "--reflink=auto", str(current), str(target / "app"))
-            boot = target / "bootstrap"
+            staging = target.parent / (".otkrytie-stage-" + operation)
+            staging.mkdir(mode=0o755)
+            staging.chmod(0o755)
+            sync_directory(target.parent)
+            run("cp", "-a", "--reflink=auto", str(current), str(staging / "app"))
+            boot = staging / "bootstrap"
             boot.mkdir()
             boot.chmod(0o755)
             for name in BOOTSTRAP_FILES:
@@ -1125,6 +1143,9 @@ def update(args):
             deps.mkdir()
             deps.chmod(0o755)
             shutil.copyfile(bundle / "v2/dependencies/SHA256SUMS", deps / "SHA256SUMS")
+            publish_staged_release(staging, target)
+            target_created = True
+            boot = target / "bootstrap"
             if log_access is not None:
                 issue_log_access(*log_access, cleanup, operation)
             admin_touched = False
