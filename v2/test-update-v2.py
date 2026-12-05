@@ -17,6 +17,81 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_staging_inspection_is_bounded_read_only_and_does_not_follow_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            releases = root / "releases"
+            releases.mkdir()
+            name = ".otkrytie-stage-" + "a" * 32
+            (releases / name).mkdir()
+            (releases / name / "secret").write_text("untouched")
+            (releases / ".otkrytie-stage-foreign").symlink_to(root / "missing")
+            (releases / "0.1.0").mkdir()
+            with patch.object(updater, "ROOT", root), patch.object(updater, "STAGING_OWNER", os.getuid()), \
+                 patch.object(updater, "protected", side_effect=lambda p: p):
+                before = updater.inspect_staging()
+                self.assertEqual(before["ownership"], "unverified")
+                self.assertEqual(before["entries"], [
+                    {"name": name, "type": "directory", "name_valid": True},
+                    {"name": ".otkrytie-stage-foreign", "type": "symlink", "name_valid": False}])
+                self.assertFalse(before["truncated"])
+                self.assertEqual((releases / name / "secret").read_text(), "untouched")
+                self.assertTrue((releases / ".otkrytie-stage-foreign").is_symlink())
+                releases.chmod(0o777)
+                with self.assertRaises(ValueError):
+                    updater.inspect_staging()
+                releases.chmod(0o755)
+                with patch.object(updater, "STAGING_OWNER", os.getuid() + 1):
+                    with self.assertRaises(ValueError):
+                        updater.inspect_staging()
+
+    def test_staging_warning_does_not_follow_or_remove(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            name = root / ".otkrytie-stage-foreign"
+            name.symlink_to(root / "missing")
+            output = io.StringIO()
+            with patch("sys.stderr", output):
+                updater.warn_staging_remnants(root)
+            self.assertIn("1 объектов", output.getvalue())
+            self.assertIn("происхождение", output.getvalue())
+            self.assertTrue(name.is_symlink())
+
+    def test_staging_inspection_caps_results(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            releases = root / "releases"
+            releases.mkdir()
+            for index in range(1001):
+                (releases / (".otkrytie-stage-" + str(index))).touch()
+            with patch.object(updater, "ROOT", root), patch.object(updater, "STAGING_OWNER", os.getuid()), \
+                 patch.object(updater, "protected", side_effect=lambda p: p):
+                report = updater.inspect_staging()
+            self.assertEqual(len(report["entries"]), 1000)
+            self.assertTrue(report["truncated"])
+
+    def test_staging_cli_is_read_only_and_requires_root(self):
+        from contextlib import nullcontext
+        with patch.object(updater, "install_lock", side_effect=nullcontext), \
+             patch.object(updater, "gateway_lock", side_effect=nullcontext), \
+             patch.object(updater, "inspect_staging", return_value={"ownership": "unverified"}) as inspect, \
+             patch.object(updater, "update") as update, patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch.object(updater.os, "geteuid", return_value=0), patch.object(updater.os, "umask"), \
+             patch("sys.argv", ["update-v2.py", "--inspect-staging"]):
+            updater.main()
+            self.assertIn("unverified", output.getvalue())
+            inspect.assert_called_once()
+            update.assert_not_called()
+        with patch.object(updater.os, "geteuid", return_value=1000), \
+             patch("sys.argv", ["update-v2.py", "--inspect-staging"]), \
+             patch("sys.stderr", new_callable=io.StringIO), \
+             self.assertRaises(SystemExit):
+            updater.main()
+        with patch("sys.argv", ["update-v2.py", "--inspect-staging", "--backup-dir", "/tmp"]), \
+             patch("sys.stderr", new_callable=io.StringIO), \
+             self.assertRaises(SystemExit):
+            updater.main()
+
     def test_publish_staged_release_never_replaces_existing_target(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

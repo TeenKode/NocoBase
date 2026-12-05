@@ -899,6 +899,63 @@ def staged_bundle(stage, version, source):
     return bundle
 
 
+def warn_staging_remnants(releases):
+    """Report possible leftovers without following, classifying or removing them."""
+    try:
+        count = 0
+        with os.scandir(releases) as entries:
+            for entry in entries:
+                if entry.name.startswith(".otkrytie-stage-"):
+                    count += 1
+                    if count == 1000:
+                        break
+        if count:
+            available = os.statvfs(releases)
+            free_bytes = available.f_bavail * available.f_frsize
+            suffix = "+" if count == 1000 else ""
+            print(f"Внимание: найдено {count}{suffix} объектов с префиксом "
+                  f".otkrytie-stage-; свободно {free_bytes} байт. "
+                  "Проверьте их вручную; происхождение и безопасность удаления не определены.",
+                  file=sys.stderr, flush=True)
+    except OSError:
+        print("Внимание: не удалось проверить остатки staging или свободное место.",
+              file=sys.stderr, flush=True)
+
+
+STAGING_OWNER = 0
+
+
+def inspect_staging():
+    """Inventory names only. A matching name never proves ownership or safe deletion."""
+    releases = protected(ROOT / "releases")
+    expected = releases.lstat()
+    fd = os.open(releases, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != STAGING_OWNER or info.st_mode & 0o022
+                or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
+            raise ValueError("Незащищённый каталог выпусков")
+        entries = []
+        truncated = False
+        with os.scandir(fd) as scan:
+            for entry in scan:
+                if not entry.name.startswith(".otkrytie-stage-"):
+                    continue
+                if len(entries) == 1000:
+                    truncated = True
+                    break
+                mode = entry.stat(follow_symlinks=False).st_mode
+                kind = ("directory" if stat.S_ISDIR(mode) else "symlink" if stat.S_ISLNK(mode)
+                        else "file" if stat.S_ISREG(mode) else "other")
+                entries.append({"name": entry.name, "type": kind,
+                                "name_valid": bool(re.fullmatch(r"[.]otkrytie-stage-[a-f0-9]{32}", entry.name))})
+        capacity = os.fstatvfs(fd)
+        return {"schema": 1, "ownership": "unverified", "entries": sorted(entries, key=lambda x: x["name"]),
+                "truncated": truncated, "free_bytes": capacity.f_bavail * capacity.f_frsize}
+    finally:
+        os.close(fd)
+
+
 def preflight_target(version):
     previous = protected(ETC / "VERSION").read_text().strip()
     if version_key(version) <= version_key(previous):
@@ -911,6 +968,7 @@ def preflight_target(version):
     active_bootstrap = current.parent / "bootstrap"
     if not active_bootstrap.exists():
         active_bootstrap = ROOT / "bootstrap"
+    warn_staging_remnants(ROOT / "releases")
     target = ROOT / "releases" / version
     if target.exists() or target.is_symlink():
         raise ValueError("Каталог целевого выпуска уже существует")
@@ -1778,16 +1836,19 @@ def main():
     recovery.add_argument("--recover-before-migration", metavar="OPERATION_ID", help="Explicit recovery of old release before migration only")
     recovery.add_argument("--reconcile-restore", metavar="OPERATION_ID", help="Perform exactly one evidence-checked restore reconciliation step")
     recovery.add_argument("--complete-rollback", metavar="OPERATION_ID", help="Start the previous release after completed restore reconciliation")
-    parser.add_argument("--backup-dir", required=True, type=Path)
+    recovery.add_argument("--inspect-staging", action="store_true", help="Read-only unverified staging inventory")
+    parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--bundle", type=Path, help="Local signed ZIP, instead of GitHub Releases")
     parser.add_argument("--log-access", action="store_true", help="Show a temporary read-only log key in the controlling terminal")
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
     args = parser.parse_args()
-    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore or args.complete_rollback
+    recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore or args.complete_rollback or args.inspect_staging
     if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
         parser.error("Choose a version to update or exactly one recovery command")
+    if (args.inspect_staging and args.backup_dir is not None) or (not args.inspect_staging and args.backup_dir is None):
+        parser.error("--backup-dir is required except for --inspect-staging")
     if os.geteuid() != 0:
         parser.exit(2, "Обновление требует root\n")
     # An interactive signed launcher also inherits the controlling terminal.
@@ -1798,7 +1859,9 @@ def main():
     os.umask(0o077)
     try:
         with install_lock(), gateway_lock():
-            if args.inspect_recovery:
+            if args.inspect_staging:
+                print(json.dumps(inspect_staging(), ensure_ascii=True, indent=2))
+            elif args.inspect_recovery:
                 print(json.dumps(inspect_recovery(args.inspect_recovery, args.backup_dir),
                                  ensure_ascii=False, indent=2))
             elif args.recover_before_migration:
