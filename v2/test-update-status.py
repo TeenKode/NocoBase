@@ -22,6 +22,52 @@ def encode(rows):
 
 
 class StatusTests(unittest.TestCase):
+    def test_staging_summary_is_bounded_and_contains_no_names(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, \
+             patch.object(status, "ROOT", Path(temp)), \
+             patch.object(status, "OWNER", os.getuid()):
+            # Hosted runners may have root-owned ancestors before their
+            # workspace, unlike the per-user fixture. Model those ancestors
+            # as trusted, while keeping real uid/mode on the fixture itself.
+            ancestors = set(Path(temp).parents) - {Path("/")}
+            actual_fstat = os.fstat
+            def fixture_fstat(fd):
+                info = actual_fstat(fd)
+                name = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                if name in ancestors:
+                    return SimpleNamespace(st_uid=os.getuid(), st_mode=info.st_mode)
+                return info
+            with patch.object(status.os, "fstat", side_effect=fixture_fstat):
+                releases = Path(temp) / "releases"
+                releases.mkdir(mode=0o700)
+                self.assertEqual(status.staging_status(), {"state": "none"})
+                sensitive = ".otkrytie-stage-private-id"
+                (releases / sensitive).symlink_to("/untrusted/nonexistent")
+                result = status.staging_status()
+                self.assertEqual(result, {"state": "present"})
+                self.assertNotIn(sensitive, json.dumps(result))
+                self.assertTrue((releases / sensitive).is_symlink())
+                (releases / sensitive).unlink()
+                for name in ("ordinary-a", "ordinary-b"):
+                    (releases / name).touch()
+                with patch.object(status, "STAGING_SCAN_LIMIT", 1):
+                    self.assertEqual(status.staging_status(), {"state": "unavailable"})
+                releases.chmod(0o777)
+                self.assertEqual(status.staging_status(), {"state": "unavailable"})
+                releases.chmod(0o700)
+                def wrong_owner(fd):
+                    info = fixture_fstat(fd)
+                    if Path(os.readlink(f"/proc/self/fd/{fd}")) == releases:
+                        return SimpleNamespace(st_uid=os.getuid() + 1, st_mode=info.st_mode)
+                    return info
+                with patch.object(status.os, "fstat", side_effect=wrong_owner):
+                    self.assertEqual(status.staging_status(), {"state": "unavailable"})
+                with patch.object(status.os, "scandir", side_effect=OSError("/secret")):
+                    self.assertEqual(status.staging_status(), {"state": "unavailable"})
+                releases.rename(Path(temp) / "real")
+                releases.symlink_to(Path(temp) / "real")
+                self.assertEqual(status.staging_status(), {"state": "unavailable"})
+
     def test_history_whitelists_and_orders(self):
         first = row()
         second = dict(first, time="2026-12-02T11:00:00+00:00", event="started")

@@ -73,10 +73,13 @@ def check():
                 code, body = error.code, error.read(65537)
         assert code == expected, f"Host status HTTP {code}, expected {expected}"
         assert len(body) <= 65536
+        if code != 200:
+            assert b'"staging"' not in body, "Denied role received staging summary"
         if code == 200:
             import json
             data = json.loads(body)
             assert data["schema"] == 1
+            assert data["staging"] in ({"state": "none"}, {"state": "present"}, {"state": "unavailable"})
             assert data["installed_version"] == os.environ["OTKRYTIE_CI_VERSION"]
             assert data["runtime_consistent"] is True
             assert data["apply_enabled"] is False and data["stable_enabled"] is False

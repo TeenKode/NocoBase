@@ -77,6 +77,8 @@ function render(data) {
     const disk = data.disk?.[key];
     pair(diskList,label,disk ? bytes(disk.available_bytes)+" свободно из "+bytes(disk.total_bytes) : "Не определено");
   }
+  const stagingStates = {present:"Обнаружены неподтверждённые объекты; требуется проверка администратора",none:"Не обнаружены",unavailable:"Состояние недоступно"};
+  pair(diskList, "Остатки подготовки обновлений", stagingStates[data.staging?.state] ?? "Состояние недоступно");
   const rows = byId("history");
   rows.replaceChildren();
   const history = data.history;
