@@ -99,3 +99,19 @@ test('current release and current access denial are still handled', async () => 
   assert.match(f.el('message').textContent, /роль root/);
   assert.equal(vm.runInContext('token', f.context), null);
 });
+
+test('status renders only a safe staging summary and handles unavailable or old servers', () => {
+  const f = fixture();
+  vm.runInContext('globalThis.rows = []; pair = (parent, label, value) => rows.push([label, value]);', f.context);
+  for (const [input, expected] of [
+    [{state: 'present'}, 'Обнаружены неподтверждённые объекты; требуется проверка администратора'],
+    [{state: 'none'}, 'Не обнаружены'],
+    [{state: 'unavailable'}, 'Состояние недоступно'],
+    [undefined, 'Состояние недоступно'],
+  ]) {
+    f.context.input = input;
+    vm.runInContext('rows.length = 0; render({staging: input, history: {state: "absent"}})', f.context);
+    const row = vm.runInContext('rows.find(row => row[0] === "Остатки подготовки обновлений")', f.context);
+    assert.equal(row[1], expected);
+  }
+});

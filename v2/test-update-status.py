@@ -22,6 +22,33 @@ def encode(rows):
 
 
 class StatusTests(unittest.TestCase):
+    def test_staging_summary_is_bounded_and_contains_no_names(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, \
+             patch.object(status, "ROOT", Path(temp)), \
+             patch.object(status, "OWNER", os.getuid()):
+            releases = Path(temp) / "releases"
+            releases.mkdir(mode=0o700)
+            self.assertEqual(status.staging_status(), {"state": "none"})
+            sensitive = ".otkrytie-stage-private-id"
+            (releases / sensitive).symlink_to("/untrusted/nonexistent")
+            result = status.staging_status()
+            self.assertEqual(result, {"state": "present"})
+            self.assertNotIn(sensitive, json.dumps(result))
+            self.assertTrue((releases / sensitive).is_symlink())
+            (releases / sensitive).unlink()
+            for name in ("ordinary-a", "ordinary-b"):
+                (releases / name).touch()
+            with patch.object(status, "STAGING_SCAN_LIMIT", 1):
+                self.assertEqual(status.staging_status(), {"state": "unavailable"})
+            releases.chmod(0o777)
+            self.assertEqual(status.staging_status(), {"state": "unavailable"})
+            releases.chmod(0o700)
+            with patch.object(status.os, "scandir", side_effect=OSError("/secret")):
+                self.assertEqual(status.staging_status(), {"state": "unavailable"})
+            releases.rename(Path(temp) / "real")
+            releases.symlink_to(Path(temp) / "real")
+            self.assertEqual(status.staging_status(), {"state": "unavailable"})
+
     def test_history_whitelists_and_orders(self):
         first = row()
         second = dict(first, time="2026-12-02T11:00:00+00:00", event="started")

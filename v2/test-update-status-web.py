@@ -50,6 +50,24 @@ GOOD = [
 
 
 class WebStatusTests(unittest.TestCase):
+    def test_staging_summary_requires_root_and_valid_origin(self):
+        with patch.object(web, "root_authorized", side_effect=[True, False, False]) as auth, \
+             patch.object(web, "snapshot", return_value={"staging": {"state": "present"}}) as snapshot:
+            code, _, data = exchange()
+            self.assertEqual(code, 200)
+            self.assertEqual(data["staging"], {"state": "present"})
+            # Reader and guest/revoked tokens receive no diagnostic projection.
+            for _ in range(2):
+                code, _, data = exchange()
+                self.assertEqual(code, 403)
+                self.assertNotIn("staging", data)
+            self.assertEqual(auth.call_count, 3)
+            snapshot.assert_called_once()
+        with patch.object(web, "root_authorized") as auth, patch.object(web, "snapshot") as snapshot:
+            self.assertEqual(exchange(headers=GOOD[1:])[0], 403)
+            auth.assert_not_called()
+            snapshot.assert_not_called()
+
     def test_authorized_status_and_no_store(self):
         with patch.object(web, "root_authorized", return_value=True) as auth, \
              patch.object(web, "snapshot", return_value={"installed_version": "0.1.0"}) as snapshot:

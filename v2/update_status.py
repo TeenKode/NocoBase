@@ -23,6 +23,7 @@ VERIFICATION_STATES = frozenset({"running", "interrupted", "timeout", "denied", 
 OWNER = 0
 HISTORY_BYTES = 65536
 HISTORY_LIMIT = 30
+STAGING_SCAN_LIMIT = 10000
 SERVICES = ("otkrytie.service", "otkrytie-gateway.service", "postgresql.service")
 SERVICE_STATES = {"active", "inactive", "failed", "activating", "deactivating",
                   "reloading", "maintenance", "refreshing"}
@@ -185,6 +186,39 @@ def disk_status(path):
         return None
 
 
+def staging_status():
+    """Report only whether unverified staging-like names exist, not their names.
+
+    Open each fixed path component without following symlinks; never inspect
+    the entries themselves. Bound the scan so status requests remain short.
+    """
+    path = ROOT / "releases"
+    if not path.is_absolute() or ".." in path.parts:
+        return {"state": "unavailable"}
+    fd = None
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        for component in path.parts[1:]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != OWNER or info.st_mode & 0o022:
+                raise ValueError("Unprotected release directory")
+        with os.scandir(fd) as entries:
+            for index, entry in enumerate(entries):
+                if index >= STAGING_SCAN_LIMIT:
+                    return {"state": "unavailable"}
+                if entry.name.startswith(".otkrytie-stage-"):
+                    return {"state": "present"}
+        return {"state": "none"}
+    except (OSError, ValueError):
+        return {"state": "unavailable"}
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def snapshot():
     """A whitelisted public schema; only an authorized handler may expose it."""
     try:
@@ -211,4 +245,5 @@ def snapshot():
         "history": history_status(),
         "operation": operation_status(),
         "verification": verification_status(),
+        "staging": staging_status(),
     }
