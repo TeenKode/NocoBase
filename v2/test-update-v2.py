@@ -385,11 +385,19 @@ class UpdateTests(unittest.TestCase):
                     "blocked_old": b"old blocked", "blocked_new": b"new blocked",
                     "host": "127.0.0.1", "port": 443, "certificate": b"synthetic"}
             stack.enter_context(patch.object(updater, "prepare_admin_routes", return_value=plan))
-            if failure == "begin_ambiguous":
+            if failure in ("begin_ambiguous", "foreign_target", "foreign_symlink"):
                 real_begin = updater.begin_linked_operation
                 def publish_then_fail(*args):
-                    real_begin(*args)
-                    raise OSError("synthetic marker directory sync failure")
+                    operation = real_begin(*args)
+                    self.assertFalse(candidate.parent.exists())
+                    if failure == "begin_ambiguous":
+                        raise OSError("synthetic marker directory sync failure")
+                    if failure == "foreign_target":
+                        candidate.parent.mkdir()
+                        (candidate.parent / "foreign").write_text("preserve")
+                    else:
+                        candidate.parent.symlink_to(sandbox / "foreign-destination")
+                    return operation
                 stack.enter_context(patch.object(updater, "begin_linked_operation", side_effect=publish_then_fail))
             def backup_check(directory):
                 self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
@@ -446,6 +454,12 @@ class UpdateTests(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="LoadState=not-found\nActiveState=inactive\n")
                 if args[0] == "cp":
                     self.assertEqual(args[:3], ("cp", "-a", "--reflink=auto"))
+                    marker = update_operation.OperationStore(etc).read()
+                    self.assertEqual(marker["phase"], "prepared")
+                    if failure == "staging_interrupted":
+                        Path(args[4]).mkdir()
+                        (Path(args[4]) / "partial").write_text("retain")
+                        raise OSError("synthetic interrupted copy")
                     shutil.copytree(args[3], args[4], symlinks=True)
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
@@ -519,11 +533,18 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises((ValueError, OSError)):
                     updater.update(args)
                 marker = update_operation.OperationStore(etc).read()
-                if failure == "begin_ambiguous":
+                if failure in ("begin_ambiguous", "staging_interrupted", "foreign_target", "foreign_symlink"):
                     self.assertEqual(marker["phase"], "prepared")
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
-                    self.assertTrue(candidate.parent.exists())
+                    if failure == "begin_ambiguous":
+                        self.assertFalse(candidate.parent.exists())
+                    elif failure == "staging_interrupted":
+                        self.assertEqual((candidate / "partial").read_text(), "retain")
+                    elif failure == "foreign_target":
+                        self.assertEqual((candidate.parent / "foreign").read_text(), "preserve")
+                    else:
+                        self.assertTrue(candidate.parent.is_symlink())
                     saved = list(backup_dir.glob("before-*/operation-id"))
                     self.assertEqual(len(saved), 1)
                     self.assertEqual(saved[0].read_text(), marker["operation"] + "\n")
@@ -597,6 +618,11 @@ class UpdateTests(unittest.TestCase):
 
     def test_ambiguous_prepared_marker_retains_candidate_and_backup(self):
         self.exercise_reuse(failure="begin_ambiguous")
+
+    def test_prepared_marker_precedes_staging_and_preserves_foreign_target(self):
+        for failure in ("staging_interrupted", "foreign_target", "foreign_symlink"):
+            with self.subTest(failure=failure):
+                self.exercise_reuse(failure=failure)
 
     def test_inert_service_conflicts_fail_closed(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
@@ -1385,7 +1411,7 @@ class UpdateTests(unittest.TestCase):
         from gateway import config
         from maintenance_gateway import render
         import json
-        for scenario in ("success", "prepared_after_write", "foreign_unit", "failed_start", "migration"):
+        for scenario in ("success", "prepared_after_write", "prepared_partial_target", "foreign_unit", "failed_start", "migration"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 base = Path(tmp)
                 etc, root, backup, units = (base / name for name in ("etc", "app", "backup", "units"))
@@ -1400,7 +1426,7 @@ class UpdateTests(unittest.TestCase):
                 old = config("127.0.0.1", *settings).encode("ascii")
                 new = config("127.0.0.1", *(settings[:5] + (True, True, True))).encode("ascii")
                 blocked = render("127.0.0.1", settings, etc, old.decode()).encode("ascii")
-                (etc / "gateway.conf").write_bytes(old if scenario == "prepared_after_write" else blocked)
+                (etc / "gateway.conf").write_bytes(old if scenario in ("prepared_after_write", "prepared_partial_target") else blocked)
                 (backup / "previous-gateway.conf").write_bytes(old)
                 (backup / "gateway-candidate.conf").write_bytes(new)
                 evidence = {}
@@ -1424,7 +1450,7 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
                 stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
                 store = update_operation.OperationStore(etc)
-                if scenario == "prepared_after_write":
+                if scenario in ("prepared_after_write", "prepared_partial_target"):
                     real_write = store.write
                     def write_then_fail(record):
                         real_write(record)
@@ -1433,6 +1459,10 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaises(OSError):
                             updater.begin_linked_operation(store, backup, base, "0.1.0", "0.1.1", old, new)
                     ident = store.read()["operation"]
+                    if scenario == "prepared_partial_target":
+                        partial = root / "releases/0.1.1/app/partial"
+                        partial.parent.mkdir(parents=True)
+                        partial.write_text("retain")
                     self.assertEqual(updater.inspect_recovery(ident, backup)["assessment"],
                                      "pre_migration_review_candidate")
                 else:
@@ -1446,10 +1476,15 @@ class UpdateTests(unittest.TestCase):
                     (units / updater.LOG_UNITS[0]).write_text("foreign")
                 if scenario == "failed_start":
                     ready.side_effect = ValueError("startup failed")
-                if scenario in ("success", "prepared_after_write"):
+                if scenario in ("success", "prepared_after_write", "prepared_partial_target"):
                     updater.recover_before_migration(ident, backup)
                     self.assertIsNone(store.read())
                     self.assertEqual((etc / "gateway.conf").read_bytes(), old)
+                    if scenario == "prepared_partial_target":
+                        self.assertEqual(partial.read_text(), "retain")
+                        with self.assertRaisesRegex(ValueError, "целевого выпуска уже существует"):
+                            updater.preflight_target("0.1.1")
+                        self.assertEqual(partial.read_text(), "retain")
                 else:
                     with self.assertRaises(ValueError):
                         updater.recover_before_migration(ident, backup)
