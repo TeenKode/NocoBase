@@ -219,7 +219,7 @@ class VerifyWebTests(unittest.TestCase):
                                 connection.settimeout(3)
                                 with connection.makefile("rb") as stream:
                                     received.append(json.loads(stream.readline(12289)))
-                                connection.sendall(json.dumps(dict(VERIFY_GOOD, private="hidden")).encode() + b"\n")
+                                connection.sendall(json.dumps(VERIFY_GOOD).encode() + b"\n")
                         except Exception as error:
                             errors.append(error)
 
@@ -278,19 +278,31 @@ class VerifyWebTests(unittest.TestCase):
             verify.assert_not_called()
 
     def test_broker_protocol_projection(self):
-        for data, valid in [(dict(VERIFY_GOOD, secret="private"), True),
-                            (dict(VERIFY_GOOD, target="0.1.3"), False),
-                            (dict(VERIFY_GOOD, apply_enabled=True), False),
-                            (dict(VERIFY_GOOD, signature_verified=False), False),
-                            (dict(VERIFY_GOOD, schema=True), False),
-                            (dict(VERIFY_GOOD, state="unknown"), False),
-                            (dict(VERIFY_GOOD, state=[]), False)]:
+        refused = dict(VERIFY_GOOD, state="verification_refused",
+                       signature_verified=False, compatibility="unknown")
+        denied = dict(refused, state="denied", target=None)
+        timeout = dict(refused, state="timeout")
+        for data, expected in [(VERIFY_GOOD, VERIFY_GOOD),
+                               (refused, refused), (denied, denied), (timeout, timeout),
+                               (dict(VERIFY_GOOD, secret="private"), None),
+                               (dict(VERIFY_GOOD, signature_verified=1), None),
+                               (dict(refused, signature_verified=True), None),
+                               (dict(refused, compatibility="compatible"), None),
+                               (dict(denied, target="0.1.2"), None),
+                               (dict(refused, signature_verified=0), None),
+                               ({key: value for key, value in denied.items() if key != "target"}, None),
+                               (dict(VERIFY_GOOD, target="0.1.3"), None),
+                               (dict(VERIFY_GOOD, apply_enabled=True), None),
+                               (dict(VERIFY_GOOD, signature_verified=False), None),
+                               (dict(VERIFY_GOOD, schema=True), None),
+                               (dict(VERIFY_GOOD, state="unknown"), None),
+                               (dict(VERIFY_GOOD, state=[]), None)]:
             with self.subTest(data=data), patch.object(verify_web.socket, "socket") as factory:
                 client = factory.return_value.__enter__.return_value
                 client.getsockopt.return_value = struct.pack("3i", 1, 0, 0)
                 client.recv.side_effect = [json.dumps(data).encode()+b"\n", b""]
-                if valid:
-                    self.assertEqual(verify_web.verify_via_broker("0.1.2", "synthetic-token"), VERIFY_GOOD)
+                if expected is not None:
+                    self.assertEqual(verify_web.verify_via_broker("0.1.2", "synthetic-token"), expected)
                 else:
                     with self.assertRaises(ValueError):
                         verify_web.verify_via_broker("0.1.2", "synthetic-token")

@@ -56,17 +56,16 @@ def verify_via_broker(target, token):
             or not isinstance(result.get("state"), str) or result["state"] not in STATES):
         raise ValueError("Invalid broker response")
     state = result["state"]
-    if state not in ("denied", "invalid_request") and result.get("target") != target:
-        raise ValueError("Broker target mismatch")
-    if state == "verified_compatible" and (
-            result.get("signature_verified") is not True
-            or result.get("compatibility") != "compatible"):
+    expected = {"schema": 1, "state": state,
+                "target": None if state in ("denied", "invalid_request") else target,
+                "signature_verified": state == "verified_compatible",
+                "compatibility": "compatible" if state == "verified_compatible" else "unknown",
+                "apply_enabled": False}
+    # Both endpoints ship together. Reject incomplete or contradictory evidence
+    # instead of normalizing it into a seemingly valid verification result.
+    if type(result.get("signature_verified")) is not bool or result != expected:
         raise ValueError("Invalid verification evidence")
-    return {"schema": 1, "state": state,
-            "target": None if state in ("denied", "invalid_request") else target,
-            "signature_verified": state == "verified_compatible",
-            "compatibility": "compatible" if state == "verified_compatible" else "unknown",
-            "apply_enabled": False}
+    return expected
 
 
 class Handler(StatusHandler):

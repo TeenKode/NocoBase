@@ -42,6 +42,13 @@ def check():
         "password": password, "roles": [role],
     }, token=root, expected=(200, 201))
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
+    import backup_acl_ci
+    backup_acl_ci.exercise(call, root, reader)
+    import school_acl_inventory_ci
+    model_spec = importlib.util.spec_from_file_location("school_model_ci", Path(__file__).with_name("school-model.py"))
+    model = importlib.util.module_from_spec(model_spec)
+    model_spec.loader.exec_module(model)
+    school_acl_inventory_ci.exercise(call, root, reader, model.REGISTRIES)
     assert status_web.root_authorized("Bearer " + root), "Native root denied"
     assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
     try:
