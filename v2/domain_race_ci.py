@@ -5,7 +5,9 @@ from threading import Barrier
 
 DICTIONARIES = ('schoolRoleKinds', 'schoolRelationKinds',
                 'schoolEducationFormKinds', 'schoolEmploymentKinds')
-ACCEPTED_OR_REJECTED = (200, 201, 400, 409, 422)
+SUCCESS = (200, 201)
+REJECTED = (400, 409, 422)
+ACCEPTED_OR_REJECTED = SUCCESS + REJECTED
 
 
 def exercise(call, root):
@@ -21,14 +23,20 @@ def exercise(call, root):
             start.wait()
             return call(name + ':create', token=root,
                         values={'title': title, 'code': code},
-                        expected=ACCEPTED_OR_REJECTED)
+                        expected=ACCEPTED_OR_REJECTED, with_status=True)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(attempt, 'Synthetic race A')
             second = pool.submit(attempt, 'Synthetic race B')
             results = [first.result(timeout=35), second.result(timeout=35)]
-        winners = [row for row in results if row is not None]
-        if len(winners) != 1 or not isinstance(winners[0], dict):
-            raise AssertionError('Expected one successful native creation')
+        if any(not isinstance(result, tuple) or len(result) != 2
+               or type(result[0]) is not int or result[0] not in ACCEPTED_OR_REJECTED
+               for result in results):
+            raise AssertionError('Missing exact native response status')
+        winners = [row for status, row in results if status in SUCCESS]
+        losers = [row for status, row in results if status in REJECTED]
+        if (len(winners) != 1 or not isinstance(winners[0], dict)
+                or len(losers) != 1 or losers[0] is not None):
+            raise AssertionError('Expected one successful native creation and one HTTP rejection')
         winner = winners[0]
         record_id = winner.get('id')
         if (isinstance(record_id, bool) or not isinstance(record_id, (str, int))
