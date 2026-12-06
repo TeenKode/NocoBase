@@ -13,7 +13,8 @@ class ConstraintFixtureTests(unittest.TestCase):
     def test_migration_uses_fixed_tables_and_transaction(self):
         self.assertTrue(c.MIGRATION.startswith('BEGIN;'))
         self.assertTrue(c.MIGRATION.endswith('COMMIT;'))
-        self.assertEqual(c.MIGRATION.count('ADD CONSTRAINT ck_school_period'), 21)
+        self.assertNotIn('ADD CONSTRAINT ck_school_period', c.MIGRATION)
+        self.assertEqual(len(c.TABLES), 21)
         self.assertIn('EXCLUDE USING gist', c.MIGRATION)
         self.assertIn('SET LOCAL ROLE otkrytie_v2_ci', c.MIGRATION)
         self.assertNotIn('DROP', c.MIGRATION)

@@ -1,0 +1,64 @@
+"""Native PostgreSQL period migration candidate; not invoked by installer.
+
+The caller must connect to the intended isolated database as its schema owner.
+CI may switch to the fixed synthetic role. No user-supplied SQL identifiers.
+"""
+from domain_period_inventory import PERIOD, PERIOD_TABLES
+
+
+def migration_sql(*, ci_role=False):
+    if type(ci_role) is not bool:
+        raise ValueError('Invalid synthetic role switch')
+    tables = ', '.join("'" + name + "'" for name in sorted(PERIOD_TABLES))
+    role = 'SET LOCAL ROLE otkrytie_v2_ci;\n' if ci_role else ''
+    return f'''BEGIN;
+SET LOCAL lock_timeout = '10s';
+SET LOCAL statement_timeout = '120s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+{role}CREATE TEMP TABLE otkrytie_period_check_ref (
+    "startsOn" date, "endsBefore" date,
+    CONSTRAINT ck_school_period {PERIOD}
+) ON COMMIT DROP;
+DO $period_migration$
+DECLARE
+    table_name text;
+    table_oid oid;
+    reference_definition text;
+    actual_type "char";
+    actual_validated boolean;
+    actual_definition text;
+BEGIN
+    SELECT pg_get_constraintdef(oid, false) INTO STRICT reference_definition
+      FROM pg_constraint
+     WHERE conrelid='pg_temp.otkrytie_period_check_ref'::regclass
+       AND conname='ck_school_period';
+    FOREACH table_name IN ARRAY ARRAY[{tables}]::text[] LOOP
+        EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', table_name);
+        SELECT c.oid INTO STRICT table_oid
+          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname='public' AND c.relname=table_name AND c.relkind='r';
+        IF (SELECT count(*) FROM pg_attribute
+             WHERE attrelid=table_oid AND attnum>0 AND NOT attisdropped
+               AND attname IN ('startsOn','endsBefore')
+               AND atttypid='pg_catalog.date'::regtype) <> 2 THEN
+            RAISE EXCEPTION 'Unexpected school period column types: %', table_name;
+        END IF;
+        SELECT contype, convalidated, pg_get_constraintdef(oid, false)
+          INTO actual_type, actual_validated, actual_definition
+          FROM pg_constraint WHERE conrelid=table_oid AND conname='ck_school_period';
+        IF NOT FOUND THEN
+            EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT ck_school_period %s',
+                           table_name, reference_definition);
+            SELECT contype, convalidated, pg_get_constraintdef(oid, false)
+              INTO STRICT actual_type, actual_validated, actual_definition
+              FROM pg_constraint WHERE conrelid=table_oid AND conname='ck_school_period';
+        END IF;
+        IF actual_type IS DISTINCT FROM 'c' OR actual_validated IS DISTINCT FROM true
+           OR actual_definition IS DISTINCT FROM reference_definition THEN
+            RAISE EXCEPTION 'Unknown or unvalidated constraint "ck_school_period" on %', table_name;
+        END IF;
+    END LOOP;
+END;
+$period_migration$;
+COMMIT;
+'''
