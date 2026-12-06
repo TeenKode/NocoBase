@@ -101,6 +101,16 @@ REGISTRIES = [
     ("schoolSiteExternalIds", "Внешние идентификаторы площадок",
      [("externalId", "Внешний ID", "input"), ("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
      [("source", "Источник", "schoolIdentifierSources"), ("site", "Площадка", "schoolSites")]),
+    ("schoolSupportKinds", "Виды социальной поддержки", [("code", "Код", "input")], []),
+    ("schoolMealKinds", "Виды обеспечения питанием", [("code", "Код", "input")], []),
+    ("schoolEligibilityPeriods", "Периоды права на поддержку",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Человек", "schoolPeople"), ("supportKind", "Мера поддержки", "schoolSupportKinds"),
+      ("department", "Подразделение", "departments")]),
+    ("schoolMealCoveragePeriods", "Периоды обеспечения питанием",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Человек", "schoolPeople"), ("mealKind", "Вид питания", "schoolMealKinds"),
+      ("department", "Подразделение", "departments")]),
 ]
 
 
@@ -111,7 +121,8 @@ def collection(name, title, scalars, relations):
     fields += [{"name": key, "title": label, "interface": "m2o", "target": target,
                 "targetTitleField": "title", "onDelete": "RESTRICT"}
                for key, label, target in relations]
-    if name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds"):
+    if name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds",
+                "schoolSupportKinds", "schoolMealKinds"):
         code = next(field for field in fields if field["name"] == "code")
         code.update(allowNull=False, unique=True,
                     validators=[{"key": "r_school_code_required", "name": "required"}])

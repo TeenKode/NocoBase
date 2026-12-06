@@ -282,6 +282,38 @@
       "qualityRule": "Источник, ID, площадка и период",
       "sensitivity": "internal",
       "access": "root-only"
+    },
+    "schoolSupportKinds": {
+      "module": "SOC",
+      "proposedOwner": "social-support",
+      "authoritativeSource": "Утверждённый перечень мер поддержки",
+      "qualityRule": "Уникальный код; без медицинских данных и документов",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolMealKinds": {
+      "module": "SOC",
+      "proposedOwner": "meal-services",
+      "authoritativeSource": "Утверждённый перечень видов обеспечения питанием",
+      "qualityRule": "Уникальный код; без медицинских сведений",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEligibilityPeriods": {
+      "module": "SOC",
+      "proposedOwner": "social-support",
+      "authoritativeSource": "Подтверждённый факт права на меру поддержки",
+      "qualityRule": "Человек, мера, подразделение, период; не хранить диагнозы или копии оснований",
+      "sensitivity": "restricted-personal",
+      "access": "root-only"
+    },
+    "schoolMealCoveragePeriods": {
+      "module": "SOC",
+      "proposedOwner": "meal-services",
+      "authoritativeSource": "Подтверждённый реестр обеспечения питанием",
+      "qualityRule": "Человек, вид питания, подразделение и период; не считать фактическим посещением или выдачей порции",
+      "sensitivity": "personal",
+      "access": "root-only"
     }
   }
 }

@@ -2,7 +2,8 @@
 import json
 from decimal import Decimal
 
-DICTIONARIES = ('schoolRoleKinds', 'schoolRelationKinds', 'schoolEducationFormKinds', 'schoolEmploymentKinds')
+DICTIONARIES = ('schoolRoleKinds', 'schoolRelationKinds', 'schoolEducationFormKinds', 'schoolEmploymentKinds',
+                'schoolSupportKinds', 'schoolMealKinds')
 REJECTED = (400, 409, 422)
 
 

@@ -9,7 +9,7 @@ PERIOD_TABLES = (
     'schoolProfessionalDevelopment', 'schoolPreschoolEnrollments', 'schoolReportPeriods',
     'schoolOrganizationDepartments', 'schoolScopeDepartments', 'schoolScopeSites',
     'schoolLicenses', 'schoolPersonExternalIds', 'schoolOrganizationExternalIds',
-    'schoolSiteExternalIds',
+    'schoolSiteExternalIds', 'schoolEligibilityPeriods', 'schoolMealCoveragePeriods',
 )
 PERIOD = 'CHECK ("startsOn" IS NULL OR "endsBefore" IS NULL OR "startsOn" < "endsBefore")'
 
