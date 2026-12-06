@@ -44,6 +44,8 @@ def check():
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
     import core_registry_ci
     core_registry_ci.exercise(call, root)
+    import domain_registry_ci
+    domain_registry_ci.exercise(call, root)
     import backup_acl_ci
     backup_acl_ci.exercise(call, root, reader)
     import school_acl_inventory_ci

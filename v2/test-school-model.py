@@ -50,6 +50,17 @@ class ModelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 school.verify_collection(definition, bad)
 
+    def test_dated_domain_types_and_distinct_representation(self):
+        definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
+        self.assertEqual(len(definitions), 35)
+        def field(collection, name):
+            return next(f for f in definitions[collection]["fields"] if f["name"] == name)
+        self.assertEqual(field("schoolRepresentationPeriods", "representative")["target"], "schoolPeople")
+        self.assertEqual(field("schoolPersonRelations", "relationKind")["target"], "schoolRelationKinds")
+        self.assertEqual(field("schoolAssignments", "employmentPeriod")["target"], "schoolEmploymentPeriods")
+        rate = field("schoolWorkloadFacts", "rate")
+        self.assertEqual((rate["type"], rate["precision"], rate["scale"]), ("decimal", 10, 4))
+
     def test_configure_stops_before_navigation_on_invalid_evidence(self):
         api = Mock()
         api.call.return_value = {"data": {}}
