@@ -261,13 +261,22 @@ def run_worker(raw):
                 if worker.returncode != 0 or len(output) > 4096:
                     return result("verification_refused", target)
                 payload = json.loads(output, object_pairs_hook=unique_object)
-                if (not isinstance(payload, dict) or payload.get("state") not in
-                        ("denied", "busy", "invalid_request", "verification_refused",
-                         "insufficient_staging_space", "verified_compatible")):
+                if not isinstance(payload, dict):
                     raise ValueError("Invalid worker result")
-                # Reconstruct the fixed schema instead of forwarding worker text.
-                state = payload["state"]
-                return result(state, target if state not in ("denied", "invalid_request") else None)
+                state = payload.get("state")
+                if not isinstance(state, str) or state not in (
+                        "denied", "busy", "invalid_request", "verification_refused",
+                        "insufficient_staging_space", "verified_compatible"):
+                    raise ValueError("Invalid worker state")
+                expected = result(state, target if state not in ("denied", "invalid_request") else None)
+                # Do not manufacture successful signature/compatibility evidence
+                # from a state string alone. Reject drift across the IPC boundary.
+                if (type(payload.get("schema")) is not int
+                        or type(payload.get("signature_verified")) is not bool
+                        or payload.get("apply_enabled") is not False
+                        or payload != expected):
+                    raise ValueError("Invalid worker evidence")
+                return expected
     except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
         return result("verification_refused", target)
 

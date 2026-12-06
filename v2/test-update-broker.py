@@ -71,6 +71,34 @@ class BrokerTests(unittest.TestCase):
             with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
                 self.assertEqual(broker.read_state()["state"], "timeout")
 
+    def test_worker_requires_exact_evidence_before_reporting_success(self):
+        good = broker.result("verified_compatible", "0.1.2")
+        refused = broker.result("verification_refused", "0.1.2")
+        denied = broker.result("denied")
+        cases = [(good, good), (denied, denied),
+                 ({"state": "verified_compatible"}, refused),
+                 (dict(good, schema=True), refused),
+                 (dict(good, target="0.1.3"), refused),
+                 (dict(good, signature_verified=False), refused),
+                 (dict(good, signature_verified=1), refused),
+                 (dict(good, compatibility="unknown"), refused),
+                 (dict(good, apply_enabled=0), refused),
+                 (dict(good, unexpected="private"), refused),
+                 (dict(denied, target="0.1.2"), refused)]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(broker, "STAGING", root), patch.object(broker, "OWNER", os.getuid()):
+                for payload, expected in cases:
+                    with self.subTest(payload=payload):
+                        worker = Mock()
+                        worker.__enter__ = Mock(return_value=worker)
+                        worker.__exit__ = Mock(return_value=False)
+                        worker.returncode = 0
+                        worker.communicate.return_value = (json.dumps(payload).encode(), None)
+                        with patch.object(broker.subprocess, "Popen", return_value=worker):
+                            self.assertEqual(broker.run_worker(request()), expected)
+                        self.assertEqual(list(root.iterdir()), [])
+
     def test_bad_protocol_does_not_start_worker(self):
         with patch.object(broker.subprocess, "Popen") as popen:
             self.assertEqual(broker.run_bounded(request(action="apply"))["state"], "invalid_request")
