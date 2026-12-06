@@ -346,6 +346,8 @@ assert json.loads((out / "package.json").read_text())["version"] == "0.0.2"
 assert not (pathlib.Path(os.environ["STORAGE_PATH"]) / "plugins" / name).exists()
 print("CF-03: native local plugin import/replacement and malformed-archive refusal verified")
 PYTHON_CORE_PLUGIN
+# Separate disposable copy; never activate experimental plugins in the source fixture.
+python3 "$source_dir/plugin_activation_ci.py" "$work"
 start_server
 python3 "$source_dir/test-native-api.py" --verify-restart
 echo 'V2 restart and persisted department checks passed'
