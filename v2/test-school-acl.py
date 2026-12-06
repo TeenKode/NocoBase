@@ -48,8 +48,6 @@ def check():
     domain_registry_ci.exercise(call, root)
     import domain_validation_ci
     domain_validation_ci.exercise(call, root)
-    import domain_ui_ci
-    domain_ui_ci.exercise(call, root, reader)
     import backup_acl_ci
     backup_acl_ci.exercise(call, root, reader)
     import school_acl_inventory_ci
@@ -57,6 +55,8 @@ def check():
     model = importlib.util.module_from_spec(model_spec)
     model_spec.loader.exec_module(model)
     school_acl_inventory_ci.exercise(call, root, reader, model.REGISTRIES)
+    import domain_ui_ci
+    domain_ui_ci.exercise(call, root, reader)
     assert status_web.root_authorized("Bearer " + root), "Native root denied"
     assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
     try:
