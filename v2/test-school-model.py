@@ -60,6 +60,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(field("schoolAssignments", "employmentPeriod")["target"], "schoolEmploymentPeriods")
         rate = field("schoolWorkloadFacts", "rate")
         self.assertEqual((rate["type"], rate["precision"], rate["scale"]), ("decimal", 10, 4))
+        self.assertEqual([r["name"] for r in rate["validators"]], ["min", "precision"])
+        self.assertEqual(field("schoolWorkloadFacts", "minutesPerWeek")["validators"][0]["args"], {"limit": 0})
+        for name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds"):
+            code = field(name, "code")
+            self.assertIs(code["allowNull"], False)
+            self.assertIs(code["unique"], True)
+            self.assertEqual(code["validators"][0]["name"], "required")
 
     def test_configure_stops_before_navigation_on_invalid_evidence(self):
         api = Mock()

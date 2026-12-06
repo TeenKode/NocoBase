@@ -111,10 +111,18 @@ def collection(name, title, scalars, relations):
     fields += [{"name": key, "title": label, "interface": "m2o", "target": target,
                 "targetTitleField": "title", "onDelete": "RESTRICT"}
                for key, label, target in relations]
+    if name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds"):
+        code = next(field for field in fields if field["name"] == "code")
+        code.update(allowNull=False, unique=True,
+                    validators=[{"key": "r_school_code_required", "name": "required"}])
     if name == "schoolWorkloadFacts":
         rate = next(field for field in fields if field["name"] == "rate")
         rate.update(type="decimal", precision=10, scale=4,
-                    uiSchema={"x-component-props": {"step": "0.0001", "stringMode": True}})
+                    uiSchema={"x-component-props": {"step": "0.0001", "stringMode": True}},
+                    validators=[{"key": "r_school_rate_min", "name": "min", "args": {"limit": 0}},
+                                {"key": "r_school_rate_precision", "name": "precision", "args": {"limit": 4}}])
+        minutes = next(field for field in fields if field["name"] == "minutesPerWeek")
+        minutes.update(validators=[{"key": "r_school_minutes_min", "name": "min", "args": {"limit": 0}}])
     return {"name": name, "title": title, "template": "general", "titleField": "title", "fields": fields}
 
 
