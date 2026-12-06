@@ -11,10 +11,28 @@ def exercise(call, root):
         query = {'filter': json.dumps(filters)} if filters else None
         return call(name + ':list', token=root, query=query)
 
+    def registry_snapshot(name):
+        # These disposable fixtures must fit on one page. Fail closed rather
+        # than miss a side effect on an unobserved page or trust HTTP status.
+        rows = call(name + ':list', token=root, query={'pageSize': 200})
+        if not isinstance(rows, list) or len(rows) >= 200:
+            raise ValueError('Incomplete native validation fixture')
+        result = {}
+        for row in rows:
+            record_id = row.get('id') if isinstance(row, dict) else None
+            if (isinstance(record_id, bool) or not isinstance(record_id, (str, int))
+                    or not str(record_id) or str(record_id) in result):
+                raise ValueError('Unexpected native validation record identity')
+            result[str(record_id)] = row
+        return result
+
     def reject(name, values, record=None):
+        before = registry_snapshot(name)
         action = ':update' if record is not None else ':create'
         query = {'filterByTk': str(record['id'])} if record is not None else None
         call(name + action, token=root, query=query, values=values, expected=REJECTED)
+        if registry_snapshot(name) != before:
+            raise AssertionError(f'Rejected native {name}{action} changed registry')
 
     for name in DICTIONARIES:
         code = 'ci-native-unique'
