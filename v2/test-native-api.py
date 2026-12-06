@@ -21,7 +21,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
                                     urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA)))
 
-def call(action, *, token=None, values=None, query=None, expected=(200,), post=False):
+def call(action, *, token=None, values=None, query=None, expected=(200,), post=False, with_status=False):
     url = BASE + action
     if query:
         url += "?" + urllib.parse.urlencode(query)
@@ -40,11 +40,8 @@ def call(action, *, token=None, values=None, query=None, expected=(200,), post=F
         status, body = error.code, error.read()
     if status not in expected:
         raise AssertionError(f"{action}: status {status}, expected {expected}")
-    if status >= 400:
-        return None
-    if not body:
-        return None
-    return json.loads(body).get("data")
+    data = None if status >= 400 or not body else json.loads(body).get("data")
+    return (status, data) if with_status else data
 
 def key(record):
     value = record["id"]
