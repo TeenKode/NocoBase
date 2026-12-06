@@ -78,6 +78,9 @@ jobs:
           python3 v2/test-domain-registry-ci.py
           python3 v2/test-domain-validation-ci.py
           python3 v2/test-domain-race-ci.py
+          python3 v2/test-domain-constraints-ci.py
+          python3 v2/test-domain-period-inventory.py
+          python3 v2/test-domain-governance-ci.py
           python3 v2/test-update-v2.py
           python3 v2/test-start-guard.py
           python3 v2/test-start-guard-install.py
