@@ -269,7 +269,7 @@
     },
     "schoolOrganizationExternalIds": {
       "module": "CORE",
-      "proposedOwner": "administration",
+      "proposedOwner": "data-steward",
       "authoritativeSource": "Авторитетный внешний реестр организаций",
       "qualityRule": "Источник, ID, юрлицо и период",
       "sensitivity": "internal",
@@ -277,7 +277,7 @@
     },
     "schoolSiteExternalIds": {
       "module": "CORE",
-      "proposedOwner": "administration",
+      "proposedOwner": "data-steward",
       "authoritativeSource": "Авторитетный внешний реестр площадок",
       "qualityRule": "Источник, ID, площадка и период",
       "sensitivity": "internal",
