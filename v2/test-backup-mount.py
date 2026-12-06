@@ -71,6 +71,12 @@ class BackupMountTests(unittest.TestCase):
                     with self.subTest(flag=flag, free=free), patch.object(
                             mount.os, "fstatvfs", return_value=SimpleNamespace(
                                 f_flag=flag, f_bavail=free, f_frsize=4096)):
+                        # Reading an existing archive must remain possible
+                        # when a full or read-only backup filesystem refuses writes.
+                        with mount.open_backup_mount(target, local_data=Path(tmp)) as read_fd:
+                            self.assertTrue(is_target(read_fd))
+                        with self.assertRaises(OSError):
+                            real_fstat(read_fd)
                         if accepted:
                             with mount.admit_mount(target, required_bytes=4096, local_data=Path(tmp)) as fd:
                                 self.assertTrue(is_target(fd))

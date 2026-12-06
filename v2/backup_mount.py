@@ -33,10 +33,9 @@ def checked_directory(fd, *, private=False):
 
 
 @contextmanager
-def admit_mount(path, *, required_bytes, local_data=Path("/var/lib/otkrytie")):
-    """Yield a pinned, checked directory fd; no claim of off-host independence."""
-    if (type(required_bytes) is not int or required_bytes <= 0
-            or not isinstance(path, (str, Path))):
+def open_backup_mount(path, *, local_data=Path("/var/lib/otkrytie")):
+    """Pin a distinct protected mount, including full or read-only media."""
+    if not isinstance(path, (str, Path)):
         raise ValueError("Invalid backup configuration")
     path = Path(path)
     if not path.is_absolute() or path == Path("/") or ".." in path.parts:
@@ -64,11 +63,6 @@ def admit_mount(path, *, required_bytes, local_data=Path("/var/lib/otkrytie")):
                 raise ValueError("Backup target is not a distinct mounted filesystem")
         finally:
             os.close(local_fd)
-        capacity = os.fstatvfs(fd)
-        if capacity.f_flag & os.ST_RDONLY:
-            raise ValueError("Backup mount is read-only")
-        if capacity.f_bavail * capacity.f_frsize < required_bytes:
-            raise ValueError("Insufficient backup space")
         # Confirm that the path still resolves to the same mount and inode.
         # A future writer must additionally recheck before publication and
         # never reopen its output directory by absolute path.
@@ -83,3 +77,17 @@ def admit_mount(path, *, required_bytes, local_data=Path("/var/lib/otkrytie")):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def admit_mount(path, *, required_bytes, local_data=Path("/var/lib/otkrytie")):
+    """Pin a writable mount with available space for a new archive."""
+    if type(required_bytes) is not int or required_bytes <= 0:
+        raise ValueError("Invalid backup configuration")
+    with open_backup_mount(path, local_data=local_data) as fd:
+        capacity = os.fstatvfs(fd)
+        if capacity.f_flag & os.ST_RDONLY:
+            raise ValueError("Backup mount is read-only")
+        if capacity.f_bavail * capacity.f_frsize < required_bytes:
+            raise ValueError("Insufficient backup space")
+        yield fd
