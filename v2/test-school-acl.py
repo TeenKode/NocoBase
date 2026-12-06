@@ -42,6 +42,8 @@ def check():
         "password": password, "roles": [role],
     }, token=root, expected=(200, 201))
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
+    import core_registry_ci
+    core_registry_ci.exercise(call, root)
     import backup_acl_ci
     backup_acl_ci.exercise(call, root, reader)
     import school_acl_inventory_ci
