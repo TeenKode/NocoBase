@@ -91,3 +91,28 @@ def publish_archive(source_fd, path, *, size, sha256):
         os.fsync(directory)
         check_mount(path, directory)
         return final
+
+
+def verify_archive(directory, *, size, sha256):
+    """Check a previously published archive on a pinned, admitted directory.
+
+    No writes, cleanup, or restore authorization. A residual second hardlink
+    after interruption is deliberately refused for explicit operator review.
+    The expected size and digest must come from trusted independent evidence.
+    """
+    if (type(size) is not int or size <= 0 or not isinstance(sha256, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", sha256)):
+        raise ValueError("Invalid archive evidence")
+    checked_directory(directory, private=True)
+    name = sha256 + ".nbdata"
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                 os.O_CLOEXEC, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        before = source_info(stream.fileno(), size)
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
+            raise ValueError("Published archive integrity mismatch")
+        after = source_info(stream.fileno(), size)
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if identity(before) != identity(after) or identity(after) != identity(current):
+            raise ValueError("Published archive changed during verification")
+    return True
