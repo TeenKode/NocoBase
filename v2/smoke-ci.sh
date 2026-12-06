@@ -83,6 +83,107 @@ start_server() {
 start_server
 echo 'V2 native startup and loopback listener passed'
 python3 "$source_dir/test-native-api.py"
+# CF-02: use the real Community Backup Manager API, not a replacement backup
+# implementation. All data and credentials below belong to this disposable
+# fixture. No dump, token, archive or raw CLI error is exported to CI artifacts.
+python3 - "$source_dir/test-native-api.py" "$work" <<'PYTHON_CORE_BACKUP'
+import json
+import os
+import pathlib
+import re
+import runpy
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+
+api = runpy.run_path(sys.argv[1])
+call, opener = api["call"], api["opener"]
+assert api["BASE"] == "http://127.0.0.1:13000/api/"
+work = pathlib.Path(sys.argv[2]).resolve()
+assert work.parent == pathlib.Path("/opt") and work.name.startswith("otkrytie-v2-ci.")
+assert os.geteuid() != 0
+token = call("auth:signIn", values={"account": os.environ["INIT_ROOT_USERNAME"],
+                                    "password": os.environ["INIT_ROOT_PASSWORD"]})["token"]
+call("backup:list", expected=(401, 403))
+call("backup:create", post=True, expected=(401, 403))
+created = call("backup:create", token=token, post=True, expected=(200, 201))
+name = created["name"]
+assert isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,160}\.nbdata", name)
+assert created["inProgress"] is True
+deadline = time.monotonic() + 180
+while time.monotonic() < deadline:
+    state = call("backup:status", token=token, query={"name": name}).get(name)
+    assert isinstance(state, dict) and type(state.get("inProgress")) is bool
+    # Failure and completion share inProgress=false. Reject error messages.
+    assert not state.get("message"), "Native backup reported an error"
+    if state["inProgress"] is False:
+        break
+    time.sleep(1)
+else:
+    raise AssertionError("Native backup did not complete")
+call("backup:status", query={"name": name}, expected=(401, 403))
+call("backup:download", query={"name": name}, expected=(401, 403))
+request = urllib.request.Request(api["BASE"] + "backup:download?" + urllib.parse.urlencode({"name": name}),
+                                 headers={"Authorization": "Bearer " + token, "X-Authenticator": "basic"})
+archive = work / "core-first-backup.nbdata"
+dump = work / "core-first-backup.pg"
+limit = 128 * 1024 * 1024
+with opener.open(request, timeout=30) as response, archive.open("xb") as out:
+    assert response.status == 200
+    payload = response.read(limit + 1)
+    assert 0 < len(payload) <= limit
+    out.write(payload)
+# Verify ZIP CRC and bounded content before extracting a single known member.
+with zipfile.ZipFile(archive) as z:
+    names = z.namelist()
+    assert len(names) == len(set(names))
+    assert "_metadata.json" in names and "data" in names
+    assert sum(x.file_size for x in z.infolist()) <= 256 * 1024 * 1024
+    assert z.testzip() is None
+    metadata = json.loads(z.read("_metadata.json"))
+    assert metadata["version"] == "2.2.53"
+    assert metadata["database"]["dialect"] == "postgres"
+    assert metadata["enableFilesBackup"] is True
+    with z.open("data") as src, dump.open("xb") as dst:
+        while chunk := src.read(1024 * 1024):
+            dst.write(chunk)
+with dump.open("rb") as src:
+    assert src.read(5) == b"PGDMP"
+# The plugin produces a standard PostgreSQL custom dump. Rehearse it in a
+# different new database, never restore over the running source fixture.
+def pg(args, *, input_file=None, capture=False):
+    result = subprocess.run(["sudo", "-u", "postgres", *args], stdin=input_file,
+                            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=180, check=False)
+    assert result.returncode == 0, f"Native backup rehearsal {args[0]} failed ({result.returncode})"
+    return result.stdout
+
+target = "otkrytie_v2_cf_backup"
+pg(["createdb", "-T", "template0", "-E", "UTF8", target])
+try:
+    with dump.open("rb") as src:
+        pg(["pg_restore", "--exit-on-error", "--single-transaction", "--no-owner",
+            "--no-privileges", "-d", target], input_file=src)
+    sql = """SELECT count(*), md5(coalesce(string_agg(row_to_json(d)::text, '|' ORDER BY id), ''))
+             FROM public.departments d"""
+    source = pg(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie_v2_ci", "-c", sql], capture=True)
+    restored = pg(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", target, "-c", sql], capture=True)
+    assert source == restored and int(source.split(b"|", 1)[0]) >= 2
+    # The native ACL tables are restored as data too. This is a row equality
+    # check, not proof of restored application-level authorization.
+    for table in ("roles", "users"):
+        query = f"SELECT count(*), md5(coalesce(string_agg(row_to_json(t)::text, '|' ORDER BY row_to_json(t)::text), '')) FROM public.{table} t"
+        assert pg(["psql", "-XAt", "-d", "otkrytie_v2_ci", "-c", query], capture=True) == pg(
+            ["psql", "-XAt", "-d", target, "-c", query], capture=True)
+finally:
+    pg(["dropdb", target])
+    dump.unlink()
+    archive.unlink()
+print("CF-02: native Backup Manager API, guest denial, ZIP integrity and separate PostgreSQL restore verified")
+PYTHON_CORE_BACKUP
 # Restart with the same external runtime configuration and database.
 kill -- "-$pid"
 wait "$pid" || true
@@ -91,6 +192,86 @@ for attempt in $(seq 1 30); do
   [[ -z "$(ss -H -ltn 'sport = :13000')" ]] && break
   sleep 1
 done
+# CF-01: the pinned cli-v1 implements --skip-code-update as runAppCommand
+# ('upgrade'), unlike nb app upgrade which manages the runtime itself.
+# Exercise the official in-place migration command while the app is stopped.
+# This is a same-version rehearsal; cross-version migrations remain unproven.
+[[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+before_contract=$(sha256sum package.json yarn.lock)
+node -e 'for (const name of ["@nocobase/cli-v1","@nocobase/cli"]) { if (require(name+"/package.json").version !== "2.2.53") process.exit(1); }'
+if ! env -u INIT_ROOT_PASSWORD -u DB_PASSWORD timeout --kill-after=10s 240s \
+    node "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" upgrade --skip-code-update \
+    >"$work/core-first-upgrade.log" 2>&1; then
+  echo 'CF-01: official pinned migration command failed' >&2
+  exit 1
+fi
+[[ "$(sha256sum package.json yarn.lock)" == "$before_contract" ]]
+[[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+echo 'CF-01: pinned official same-version migration completed without a listener or lockfile change'
+
+# CF-03: import and replace a synthetic local tgz using the actual pinned nb
+# command. An isolated storage root and HOME prevent touching the active app
+# plugin registry or CLI auth store. No package is enabled by this experiment.
+python3 - "$work" <<'PYTHON_CORE_PLUGIN'
+import hashlib
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tarfile
+
+work = pathlib.Path(sys.argv[1]).resolve()
+assert work.parent == pathlib.Path("/opt") and work.name.startswith("otkrytie-v2-ci.")
+assert os.geteuid() != 0
+assert pathlib.Path.cwd() == work / "app"
+root = work / "core-first-plugin"
+root.mkdir(mode=0o700)
+home = root / "home"
+home.mkdir(mode=0o700)
+storage = root / "storage"
+storage.mkdir(mode=0o700)
+cli = pathlib.Path.cwd() / "node_modules/@nocobase/cli/bin/run.js"
+assert cli.is_file()
+env = {"PATH": os.environ["PATH"], "HOME": str(home), "CI": "true",
+       "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache")}
+name = "@otkrytie/plugin-ci-core-first"
+out = storage / "plugins" / name
+
+def make_archive(version):
+    archive = root / (version + ".tgz")
+    manifest = {"name": name, "version": version, "license": "Apache-2.0",
+                "main": "dist/server/index.js", "nocobase": {"editionLevel": 0}}
+    members = {"package/package.json": json.dumps(manifest).encode(),
+               "package/dist/server/index.js": b"module.exports = {};\n"}
+    with tarfile.open(archive, "w:gz") as tar:
+        for path, payload in members.items():
+            entry = tarfile.TarInfo(path)
+            entry.size = len(payload)
+            entry.mode = 0o644
+            tar.addfile(entry, io.BytesIO(payload))
+    return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+def invoke(archive):
+    return subprocess.run(["node", str(cli), "plugin", "import", "--storage-path", str(storage), str(archive)],
+                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=60, check=False).returncode
+
+for version in ("0.0.1", "0.0.2"):
+    archive, digest = make_archive(version)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+    assert invoke(archive) == 0, "Native local plugin import failed"
+    assert json.loads((out / "package.json").read_text())["version"] == version
+    assert (out / "dist/server/index.js").read_bytes() == b"module.exports = {};\n"
+# Invalid archive must fail without replacing the previously imported version.
+bad = root / "broken.tgz"
+bad.write_bytes(b"not a gzip archive")
+assert invoke(bad) != 0
+assert json.loads((out / "package.json").read_text())["version"] == "0.0.2"
+assert not (pathlib.Path(os.environ["STORAGE_PATH"]) / "plugins" / name).exists()
+print("CF-03: native local plugin import/replacement and malformed-archive refusal verified")
+PYTHON_CORE_PLUGIN
 start_server
 python3 "$source_dir/test-native-api.py" --verify-restart
 echo 'V2 restart and persisted department checks passed'
