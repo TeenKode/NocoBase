@@ -7,7 +7,8 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from domain_period_inventory import PERIOD_TABLES, migration_statements, validate_inventory
+from domain_period_inventory import PERIOD_TABLES, validate_inventory
+import period_migration_ci
 
 SOURCE = 'otkrytie_v2_ci'
 TARGET_PATTERN = re.compile(r'otkrytie_constraints_[0-9a-f]{16}')
@@ -16,7 +17,6 @@ TABLES = PERIOD_TABLES
 MIGRATION = '\n'.join([
     'BEGIN;', "SET LOCAL lock_timeout = '10s';", 'SET LOCAL ROLE otkrytie_v2_ci;',
     'CREATE EXTENSION IF NOT EXISTS btree_gist;',
-    *migration_statements(),
     'ALTER TABLE public."schoolRepresentationPeriods" ADD CONSTRAINT ck_school_distinct_people CHECK ("personId" <> "representativeId");',
     'ALTER TABLE public."schoolWorkloadFacts" ADD CONSTRAINT ck_school_workload_nonnegative CHECK (rate >= 0 AND "minutesPerWeek" >= 0);',
     'ALTER TABLE public."schoolPersonExternalIds" ADD CONSTRAINT ex_school_external_period EXCLUDE USING gist ("sourceId" WITH =, "externalId" WITH =, daterange("startsOn", "endsBefore", \'[)\') WITH &&) WHERE ("sourceId" IS NOT NULL AND "externalId" IS NOT NULL AND "startsOn" IS NOT NULL);',
@@ -169,6 +169,7 @@ def exercise():
     db = target_name('otkrytie_constraints_' + uuid.uuid4().hex[:16])
     admin('createdb', '--template=' + SOURCE, '--owner=' + SOURCE, db)
     try:
+        period_migration_ci.exercise(lambda sql, expected=None: run_pg(db, sql, expected=expected))
         run_pg(db, MIGRATION)
         verify_period_constraints(db)
         run_pg(db, '''SET ROLE otkrytie_v2_ci; UPDATE public."schoolRepresentationPeriods" SET "representativeId"="personId" WHERE title='Отдельное представительство';''', expected=('23514', 'ck_school_distinct_people'))
