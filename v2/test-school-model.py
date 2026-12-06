@@ -1,4 +1,6 @@
 import importlib.util
+import copy
+from unittest.mock import Mock
 from pathlib import Path
 import unittest
 
@@ -21,6 +23,39 @@ class ModelTests(unittest.TestCase):
                     self.assertIn(field["target"], existing)
                     self.assertEqual(field["onDelete"], "RESTRICT")
             existing.add(name)
+
+    def test_native_verification_contract(self):
+        definition = school.collection(*school.REGISTRIES[1])
+        fields = [{"name": "id", "interface": "snowflakeId", "type": "snowflakeId"}]
+        fields += [{"name": f["name"], "interface": f["interface"], "type": "string"}
+                   for f in definition["fields"]]
+        response = {"data": {"verify": {"valid": True, "issues": [],
+                     "data": {"name": definition["name"], "template": "general", "fields": fields}}}}
+        school.verify_collection(definition, response)
+        for mutate in (
+            lambda x: x.clear(),
+            lambda x: x["data"].pop("verify"),
+            lambda x: x["data"]["verify"].update(valid=1),
+            lambda x: x["data"]["verify"].update(issues=["invalid"]),
+            lambda x: x["data"]["verify"]["data"].update(name="other"),
+            lambda x: x["data"]["verify"]["data"].update(template="tree"),
+            lambda x: x["data"]["verify"]["data"]["fields"].pop(0),
+            lambda x: x["data"]["verify"]["data"]["fields"].pop(),
+            lambda x: x["data"]["verify"]["data"]["fields"].append(fields[0]),
+            lambda x: x["data"]["verify"]["data"]["fields"][-1].update(interface="input"),
+            lambda x: x["data"]["verify"]["data"]["fields"][-1].update(type=None),
+        ):
+            bad = copy.deepcopy(response)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                school.verify_collection(definition, bad)
+
+    def test_configure_stops_before_navigation_on_invalid_evidence(self):
+        api = Mock()
+        api.call.return_value = {"data": {}}
+        with self.assertRaises(ValueError):
+            school.configure(api)
+        api.call.assert_called_once_with("collections:apply", school.collection(*school.REGISTRIES[0]))
 
     def test_site_reader_has_separate_navigation_group(self):
         payload = school.page("schoolSites", "Корпуса", ["title"], None)

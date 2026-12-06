@@ -85,6 +85,34 @@ def collection(name, title, scalars, relations):
     return {"name": name, "title": title, "template": "general", "titleField": "title", "fields": fields}
 
 
+def verify_collection(definition, response):
+    """Require the pinned native modeling API's explicit verification result."""
+    failure = "Native modeling verification failed: " + definition["name"]
+    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+        raise ValueError(failure)
+    evidence = response["data"].get("verify")
+    if (not isinstance(evidence, dict) or evidence.get("valid") is not True
+            or evidence.get("issues") != [] or not isinstance(evidence.get("data"), dict)):
+        raise ValueError(failure)
+    actual = evidence["data"]
+    if (actual.get("name") != definition["name"] or actual.get("template") != definition["template"]
+            or not isinstance(actual.get("fields"), list)):
+        raise ValueError(failure)
+    fields = {}
+    for item in actual["fields"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                or not item["name"] or item["name"] in fields
+                or not isinstance(item.get("type"), str) or not item["type"]):
+            raise ValueError(failure)
+        fields[item["name"]] = item
+    if "id" not in fields:
+        raise ValueError(failure)
+    for field in definition["fields"]:
+        item = fields.get(field["name"], {})
+        if item.get("interface") != field["interface"]:
+            raise ValueError(failure)
+
+
 def page(name, title, fields, portal):
     group = "Справочники" if name == SITES else "Школьные реестры"
     navigation = {"group": {"title": group, "icon": "FolderOpenOutlined"},
@@ -174,7 +202,8 @@ def configure_reader(api, group_id, page_id):
 def configure(api):
     for entry in REGISTRIES:
         print(f"Штатная коллекция: {entry[1]}", flush=True)
-        api.call("collections:apply", collection(*entry))
+        definition = collection(*entry)
+        verify_collection(definition, api.call("collections:apply", definition))
     targets = api.call("flowSurfaces:listNavigationTargets", {})
     catalog = targets.get("data", targets)
     if catalog["capabilities"]["multiPortal"]:
