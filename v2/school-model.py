@@ -21,12 +21,20 @@ REGISTRIES = [
     ("schoolReportingScopes", "Отчётные периметры", [("code", "Код", "input")],
      [("organization", "Юридическое лицо", "schoolOrganizations")]),
     ("schoolPeople", "Люди", [], []),
+    ("schoolRoleKinds", "Виды ролей людей", [("code", "Код", "input")], []),
+    ("schoolRelationKinds", "Виды родства и связей", [("code", "Код", "input")], []),
     ("schoolPersonRoles", "Роли людей", [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
-     [("person", "Человек", "schoolPeople"), ("department", "Подразделение", "departments")]),
+     [("person", "Человек", "schoolPeople"), ("department", "Подразделение", "departments"),
+      ("roleKind", "Вид роли", "schoolRoleKinds")]),
     ("schoolPersonRelations", "Связи людей",
      [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly"),
       ("legalRepresentation", "Законное представительство подтверждено", "checkbox")],
-     [("person", "Человек", "schoolPeople"), ("relatedPerson", "Связанное лицо", "schoolPeople")]),
+     [("person", "Человек", "schoolPeople"), ("relatedPerson", "Связанное лицо", "schoolPeople"),
+      ("relationKind", "Вид связи", "schoolRelationKinds")]),
+    ("schoolRepresentationPeriods", "Периоды законного представительства",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly"),
+      ("basisReference", "Ссылка на основание", "input")],
+     [("person", "Представляемое лицо", "schoolPeople"), ("representative", "Представитель", "schoolPeople")]),
     ("schoolAcademicYears", "Учебные годы", [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")], []),
     ("schoolEducationPrograms", "Образовательные программы", [], []),
     ("schoolClasses", "Классы", [],
@@ -35,11 +43,32 @@ REGISTRIES = [
     ("schoolEnrollments", "Зачисления и переводы",
      [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
      [("person", "Ученик", "schoolPeople"), ("classGroup", "Класс", "schoolClasses")]),
+    ("schoolEducationFormKinds", "Формы обучения", [("code", "Код", "input")], []),
+    ("schoolEducationArrangements", "Периоды форм обучения",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("enrollment", "Период зачисления", "schoolEnrollments"), ("formKind", "Форма обучения", "schoolEducationFormKinds")]),
+    ("schoolGraduationResults", "Выпуск",
+     [("graduatedOn", "Дата выпуска", "dateOnly")],
+     [("person", "Ученик", "schoolPeople"), ("program", "Программа", "schoolEducationPrograms")]),
     ("schoolPositions", "Должности", [], []),
+    ("schoolEmploymentKinds", "Виды занятости", [("code", "Код", "input")], []),
+    ("schoolEmploymentPeriods", "Трудовые периоды",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
+     [("person", "Сотрудник", "schoolPeople"), ("organization", "Работодатель", "schoolOrganizations"),
+      ("employmentKind", "Вид занятости", "schoolEmploymentKinds")]),
     ("schoolAssignments", "Кадровые назначения",
      [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
      [("person", "Сотрудник", "schoolPeople"), ("position", "Должность", "schoolPositions"),
-      ("department", "Подразделение", "departments")]),
+      ("department", "Подразделение", "departments"), ("employmentPeriod", "Трудовой период", "schoolEmploymentPeriods")]),
+    ("schoolWorkloadFacts", "Периоды нагрузки",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly"),
+      ("rate", "Доля ставки", "number"), ("minutesPerWeek", "Минут в неделю", "integer")],
+     [("assignment", "Назначение", "schoolAssignments")]),
+    ("schoolQualifications", "Квалификация сотрудников",
+     [("awardedOn", "Дата получения", "dateOnly")], [("person", "Сотрудник", "schoolPeople")]),
+    ("schoolProfessionalDevelopment", "Повышение квалификации",
+     [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly"), ("hours", "Часы", "integer")],
+     [("person", "Сотрудник", "schoolPeople")]),
     ("schoolPreschoolGroups", "Дошкольные группы", [],
      [("year", "Учебный год", "schoolAcademicYears"), ("department", "Подразделение", "departments")]),
     ("schoolPreschoolEnrollments", "Зачисления воспитанников",
@@ -82,6 +111,10 @@ def collection(name, title, scalars, relations):
     fields += [{"name": key, "title": label, "interface": "m2o", "target": target,
                 "targetTitleField": "title", "onDelete": "RESTRICT"}
                for key, label, target in relations]
+    if name == "schoolWorkloadFacts":
+        rate = next(field for field in fields if field["name"] == "rate")
+        rate.update(type="decimal", precision=10, scale=4,
+                    uiSchema={"x-component-props": {"step": "0.0001", "stringMode": True}})
     return {"name": name, "title": title, "template": "general", "titleField": "title", "fields": fields}
 
 
@@ -109,7 +142,8 @@ def verify_collection(definition, response):
         raise ValueError(failure)
     for field in definition["fields"]:
         item = fields.get(field["name"], {})
-        if item.get("interface") != field["interface"]:
+        if (item.get("interface") != field["interface"]
+                or ("type" in field and item.get("type") != field["type"])):
             raise ValueError(failure)
 
 
