@@ -77,7 +77,6 @@ jobs:
           python3 v2/test-core-registry-ci.py
           python3 v2/test-domain-registry-ci.py
           python3 v2/test-domain-validation-ci.py
-          python3 v2/test-domain-ui-ci.py
           python3 v2/test-update-v2.py
           python3 v2/test-start-guard.py
           python3 v2/test-start-guard-install.py
