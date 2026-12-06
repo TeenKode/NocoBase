@@ -199,15 +199,81 @@ done
 [[ -z "$(ss -H -ltn 'sport = :13000')" ]]
 before_contract=$(sha256sum package.json yarn.lock)
 node -e 'for (const name of ["@nocobase/cli-v1","@nocobase/cli"]) { if (require(name+"/package.json").version !== "2.2.53") process.exit(1); }'
-if ! env -u INIT_ROOT_PASSWORD -u DB_PASSWORD timeout --kill-after=10s 240s \
-    node "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" upgrade --skip-code-update \
-    >"$work/core-first-upgrade.log" 2>&1; then
+# Do not expose the application while upstream upgrade can reactivate excluded
+# plugins (observed in CI #164). All migration and repair subprocesses use the
+# same non-root loopback-only systemd sandbox on the disposable runner.
+core_first_offline() {
+  sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
+    --working-directory="$PWD" --property=IPAddressDeny=any --property=IPAddressAllow=localhost \
+    --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
+    --property=RuntimeMaxSec=600 --property=UMask=0077 \
+    /usr/bin/env -i "PATH=$PATH" "HOME=$STORAGE_PATH" "APP_ENV_PATH=$APP_ENV_PATH" \
+    "STORAGE_PATH=$STORAGE_PATH" APP_ENV=production APP_HOST=127.0.0.1 APP_PORT=13000 CI=true "$@"
+}
+# Verify enforcement, not just the presence of unit properties. Use a listener
+# on a non-loopback address of this runner; no external network probe.
+python3 - <<'PYTHON_CORE_NETWORK'
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+
+addresses = json.loads(subprocess.check_output(["ip", "-j", "-4", "address", "show", "scope", "global"]))
+host = next(a["local"] for dev in addresses for a in dev.get("addr_info", [])
+            if a.get("family") == "inet" and not ipaddress.ip_address(a["local"]).is_loopback)
+with socket.socket() as listener:
+    listener.bind((host, 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    with socket.create_connection((host, port), timeout=3):
+        connection, _ = listener.accept()
+        connection.close()
+    probe = """import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3):
+        sys.exit(1)
+except OSError:
+    sys.exit(0)
+"""
+    result = subprocess.run(["sudo", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                             "--uid=" + str(os.getuid()), "--gid=" + str(os.getgid()),
+                             "--property=IPAddressDeny=any", "--property=IPAddressAllow=localhost",
+                             "--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=",
+                             "--property=RuntimeMaxSec=15", "/usr/bin/python3", "-c", probe, host, str(port)],
+                            check=False, timeout=30)
+    assert result.returncode == 0, "Non-loopback network restriction failed"
+print("CF-01: non-loopback TCP denied by transient service")
+PYTHON_CORE_NETWORK
+if ! core_first_offline "$(command -v node)" "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" \
+    upgrade --skip-code-update >"$work/core-first-upgrade.log" 2>&1; then
   echo 'CF-01: official pinned migration command failed' >&2
   exit 1
 fi
 [[ "$(sha256sum package.json yarn.lock)" == "$before_contract" ]]
 [[ -z "$(ss -H -ltn 'sport = :13000')" ]]
 echo 'CF-01: pinned official same-version migration completed without a listener or lockfile change'
+# Read-only inventory is mandatory. Only the known pinned-version drift may
+# proceed to repair; unexpected failures must abort, not start the server.
+if profile_result=$(core_first_offline "$(command -v python3)" "$source_dir/configure-plugins.py" --app "$PWD" 2>&1); then
+  echo 'CF-01: profile already matches after upgrade'
+else
+  if ! grep -Fxq 'Plugin state mismatch: missing active=; unexpectedly active=@nocobase/plugin-ai, @nocobase/plugin-mcp-server' <<<"$profile_result"; then
+    echo 'CF-01: unexpected plugin profile failure after migration' >&2
+    exit 1
+  fi
+  # Only this throwaway synthetic database: reuse the existing initialization
+  # implementation to exercise native pm disable. Do not introduce a
+  # production repair mode or change the meaning of --fresh-install.
+  core_first_offline "$(command -v python3)" "$source_dir/configure-plugins.py" \
+    --app "$PWD" --fresh-install >"$work/core-first-profile-repair.log" 2>&1
+  echo 'CF-01: known preset drift repaired using native pm'
+fi
+core_first_offline "$(command -v python3)" "$source_dir/configure-plugins.py" \
+  --app "$PWD" >"$work/core-first-profile-verify.log" 2>&1
+[[ "$(sha256sum package.json yarn.lock)" == "$before_contract" ]]
+[[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+echo 'CF-01: allowed profile verified before restart'
 
 # CF-03: import and replace a synthetic local tgz using the actual pinned nb
 # command. An isolated storage root and HOME prevent touching the active app
