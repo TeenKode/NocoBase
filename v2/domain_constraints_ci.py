@@ -6,16 +6,17 @@ import signal
 import subprocess
 import time
 import uuid
+from pathlib import Path
+from domain_period_inventory import PERIOD_TABLES, migration_statements, validate_inventory
 
 SOURCE = 'otkrytie_v2_ci'
 TARGET_PATTERN = re.compile(r'otkrytie_constraints_[0-9a-f]{16}')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
-TABLES = ('schoolEnrollments', 'schoolRepresentationPeriods', 'schoolWorkloadFacts', 'schoolPersonExternalIds')
-PERIOD = 'CHECK ("startsOn" IS NULL OR "endsBefore" IS NULL OR "startsOn" < "endsBefore")'
+TABLES = PERIOD_TABLES
 MIGRATION = '\n'.join([
     'BEGIN;', "SET LOCAL lock_timeout = '10s';", 'SET LOCAL ROLE otkrytie_v2_ci;',
     'CREATE EXTENSION IF NOT EXISTS btree_gist;',
-    *(f'ALTER TABLE public."{name}" ADD CONSTRAINT ck_school_period {PERIOD};' for name in TABLES),
+    *migration_statements(),
     'ALTER TABLE public."schoolRepresentationPeriods" ADD CONSTRAINT ck_school_distinct_people CHECK ("personId" <> "representativeId");',
     'ALTER TABLE public."schoolWorkloadFacts" ADD CONSTRAINT ck_school_workload_nonnegative CHECK (rate >= 0 AND "minutesPerWeek" >= 0);',
     'ALTER TABLE public."schoolPersonExternalIds" ADD CONSTRAINT ex_school_external_period EXCLUDE USING gist ("sourceId" WITH =, "externalId" WITH =, daterange("startsOn", "endsBefore", \'[)\') WITH &&) WHERE ("sourceId" IS NOT NULL AND "externalId" IS NOT NULL AND "startsOn" IS NOT NULL);',
@@ -130,6 +131,7 @@ def concurrent_overlap(db):
 def exercise():
     if os.geteuid() != 0 or (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
         raise ValueError('Disposable hosted runner only')
+    validate_inventory(Path(__file__).with_name('school-model.py'))
     sessions = admin('psql', '-XqAt', '-d', 'postgres', '-c', "SELECT count(*) FROM pg_stat_activity WHERE datname='otkrytie_v2_ci'")
     if sessions != b'0':
         raise ValueError('Source fixture still has clients')
