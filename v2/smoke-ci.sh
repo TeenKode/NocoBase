@@ -99,6 +99,9 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent))
+import backup_attachment_ci
+
 api = runpy.run_path(sys.argv[1])
 call, opener = api["call"], api["opener"]
 assert api["BASE"] == "http://127.0.0.1:13000/api/"
@@ -107,6 +110,7 @@ assert work.parent == pathlib.Path("/opt") and work.name.startswith("otkrytie-v2
 assert os.geteuid() != 0
 token = call("auth:signIn", values={"account": os.environ["INIT_ROOT_USERNAME"],
                                     "password": os.environ["INIT_ROOT_PASSWORD"]})["token"]
+attachment_name = backup_attachment_ci.upload(opener, api["BASE"], token)
 call("backup:list", expected=(401, 403))
 call("backup:create", post=True, expected=(401, 403))
 created = call("backup:create", token=token, post=True, expected=(200, 201))
@@ -147,6 +151,8 @@ with zipfile.ZipFile(archive) as z:
     assert metadata["version"] == "2.2.53"
     assert metadata["database"]["dialect"] == "postgres"
     assert metadata["enableFilesBackup"] is True
+    assert backup_attachment_ci.verify(z, attachment_name)
+    print("CF-02: native uploaded attachment SHA-256 verified in backup archive")
     with z.open("data") as src, dump.open("xb") as dst:
         while chunk := src.read(1024 * 1024):
             dst.write(chunk)
@@ -174,7 +180,7 @@ try:
     assert source == restored and int(source.split(b"|", 1)[0]) >= 2
     # The native ACL tables are restored as data too. This is a row equality
     # check, not proof of restored application-level authorization.
-    for table in ("roles", "users"):
+    for table in ("roles", "users", "attachments"):
         query = f"SELECT count(*), md5(coalesce(string_agg(row_to_json(t)::text, '|' ORDER BY row_to_json(t)::text), '')) FROM public.{table} t"
         assert pg(["psql", "-XAt", "-d", "otkrytie_v2_ci", "-c", query], capture=True) == pg(
             ["psql", "-XAt", "-d", target, "-c", query], capture=True)
