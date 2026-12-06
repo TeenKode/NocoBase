@@ -101,6 +101,7 @@ import zipfile
 
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent))
 import backup_attachment_ci
+import backup_modes_ci
 
 api = runpy.run_path(sys.argv[1])
 call, opener = api["call"], api["opener"]
@@ -189,6 +190,7 @@ finally:
     dump.unlink()
     archive.unlink()
 print("CF-02: native Backup Manager API, guest denial, ZIP integrity and separate PostgreSQL restore verified")
+backup_modes_ci.exercise(call, opener, api["BASE"], token)
 PYTHON_CORE_BACKUP
 # Restart with the same external runtime configuration and database.
 kill -- "-$pid"

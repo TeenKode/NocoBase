@@ -70,6 +70,7 @@ jobs:
           python3 v2/test-school-model.py
           python3 v2/test-backup-acl-ci.py
           python3 v2/test-backup-attachment-ci.py
+          python3 v2/test-backup-modes-ci.py
           python3 v2/test-update-v2.py
           python3 v2/test-start-guard.py
           python3 v2/test-start-guard-install.py
