@@ -102,6 +102,7 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent))
 import backup_attachment_ci
 import backup_modes_ci
+import native_restore_ci
 
 api = runpy.run_path(sys.argv[1])
 call, opener = api["call"], api["opener"]
@@ -185,10 +186,11 @@ try:
         query = f"SELECT count(*), md5(coalesce(string_agg(row_to_json(t)::text, '|' ORDER BY row_to_json(t)::text), '')) FROM public.{table} t"
         assert pg(["psql", "-XAt", "-d", "otkrytie_v2_ci", "-c", query], capture=True) == pg(
             ["psql", "-XAt", "-d", target, "-c", query], capture=True)
+    native_restore_ci.save_evidence(work, attachment_name, lambda query: pg(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", target, "-c", query], capture=True))
 finally:
     pg(["dropdb", target])
     dump.unlink()
-    archive.unlink()
+    # Keep the exact verified archive only inside the disposable work directory for CF-02 restore.
 print("CF-02: native Backup Manager API, guest denial, ZIP integrity and separate PostgreSQL restore verified")
 backup_modes_ci.exercise(call, opener, api["BASE"], token)
 PYTHON_CORE_BACKUP

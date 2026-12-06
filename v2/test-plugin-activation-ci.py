@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 import plugin_activation_ci as fixture
 
 
@@ -51,6 +52,16 @@ class FixtureTests(unittest.TestCase):
         with patch.object(fixture, "run") as run:
             with self.assertRaises(ValueError): fixture.pg("postgres", "SELECT 1")
             run.assert_not_called()
+
+    def test_observe_cli_failure_without_inventing_success(self):
+        for code in (0, 1):
+            result = SimpleNamespace(returncode=code, stdout=b"fixture")
+            with patch.object(fixture.subprocess, "run", return_value=result):
+                self.assertIs(fixture.run(["fake"], expected=None), result)
+                if code:
+                    with self.assertRaises(RuntimeError): fixture.run(["fake"])
+                else:
+                    self.assertEqual(fixture.run(["fake"], capture=True), b"fixture")
 
     def test_real_host_refused(self):
         with patch.dict(fixture.os.environ, {"GITHUB_ACTIONS":"false"}), patch.object(fixture,"run") as run:
