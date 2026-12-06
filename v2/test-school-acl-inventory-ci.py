@@ -33,7 +33,7 @@ class InventoryTests(unittest.TestCase):
         call = Mock(return_value=None)
         with self.assertRaises(ValueError):
             inventory.exercise(call, 'root', 'reader', [('schoolSites',)])
-        call.assert_called_once_with('schoolSites:list', token='root')
+        call.assert_called_once_with('schoolSites:list', token='root', query={'pageSize': 200})
 
     def test_unexpected_permission_propagates(self):
         def call(action, **kwargs):
@@ -57,6 +57,36 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'identity'):
             inventory.exercise(call, 'root', 'reader', [('schoolSites',)])
         call.assert_called_once()
+
+    def test_denied_create_in_empty_collection_detected(self):
+        for bad_token in (None, 'reader'):
+            rows = []
+            def call(action, **kwargs):
+                if kwargs['token'] == 'root':
+                    return [dict(row) for row in rows]
+                if action == 'schoolSites:create' and kwargs['token'] == bad_token:
+                    rows.append({'id': 'unexpected'})
+            with self.subTest(token=bad_token), self.assertRaisesRegex(ValueError, 'Denied create changed'):
+                inventory.exercise(call, 'root', 'reader', [('schoolSites',)])
+
+    def test_denied_mutation_of_other_record_detected(self):
+        rows = [{'id': '42'}, {'id': '43', 'title': 'Before'}]
+        def call(action, **kwargs):
+            if kwargs['token'] == 'root':
+                if action.endswith(':list'):
+                    return [dict(row) for row in rows]
+                return dict(rows[0])
+            if action.endswith(':update'):
+                rows[1]['title'] = 'After'
+        with self.assertRaisesRegex(ValueError, 'changed native collection'):
+            inventory.exercise(call, 'root', 'reader', [('schoolSites',)])
+
+    def test_duplicate_and_full_page_refused(self):
+        for rows in ([{'id': '42'}, {'id': '42'}], [{'id': str(i)} for i in range(200)]):
+            call = Mock(return_value=rows)
+            with self.assertRaises(ValueError):
+                inventory.exercise(call, 'root', 'reader', [('schoolSites',)])
+            call.assert_called_once()
 
 
 if __name__ == '__main__': unittest.main()
