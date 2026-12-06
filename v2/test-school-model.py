@@ -52,7 +52,7 @@ class ModelTests(unittest.TestCase):
 
     def test_dated_domain_types_and_distinct_representation(self):
         definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
-        self.assertEqual(len(definitions), 35)
+        self.assertEqual(len(definitions), 39)
         def field(collection, name):
             return next(f for f in definitions[collection]["fields"] if f["name"] == name)
         self.assertEqual(field("schoolRepresentationPeriods", "representative")["target"], "schoolPeople")
@@ -62,11 +62,27 @@ class ModelTests(unittest.TestCase):
         self.assertEqual((rate["type"], rate["precision"], rate["scale"]), ("decimal", 10, 4))
         self.assertEqual([r["name"] for r in rate["validators"]], ["min", "precision"])
         self.assertEqual(field("schoolWorkloadFacts", "minutesPerWeek")["validators"][0]["args"], {"limit": 0})
-        for name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds"):
+        for name in ("schoolRoleKinds", "schoolRelationKinds", "schoolEducationFormKinds", "schoolEmploymentKinds",
+                     "schoolSupportKinds", "schoolMealKinds"):
             code = field(name, "code")
             self.assertIs(code["allowNull"], False)
             self.assertIs(code["unique"], True)
             self.assertEqual(code["validators"][0]["name"], "required")
+
+    def test_support_schema_is_minimal_and_separate(self):
+        definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
+        for name, relation, target in (
+            ("schoolEligibilityPeriods", "supportKind", "schoolSupportKinds"),
+            ("schoolMealCoveragePeriods", "mealKind", "schoolMealKinds"),
+        ):
+            fields = {f["name"]: f for f in definitions[name]["fields"]}
+            self.assertEqual(set(fields), {"title", "startsOn", "endsBefore", "person", "department", relation})
+            self.assertEqual(fields["person"]["target"], "schoolPeople")
+            self.assertEqual(fields["department"]["target"], "departments")
+            self.assertEqual(fields[relation]["target"], target)
+            self.assertEqual(fields["startsOn"]["interface"], "dateOnly")
+            self.assertEqual(fields["endsBefore"]["interface"], "dateOnly")
+            self.assertTrue(all(fields[k]["onDelete"] == "RESTRICT" for k in ("person", "department", relation)))
 
     def test_configure_stops_before_navigation_on_invalid_evidence(self):
         api = Mock()

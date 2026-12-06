@@ -7,8 +7,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent
 FIELDS = {'module', 'proposedOwner', 'authoritativeSource', 'qualityRule', 'sensitivity', 'access'}
-MODULES = {'CORE', 'EDU', 'HR', 'PRE', 'REPORT'}
-OWNERS = {'administration', 'data-steward', 'education', 'hr', 'preschool', 'reporting'}
+MODULES = {'CORE', 'EDU', 'HR', 'PRE', 'REPORT', 'SOC'}
+OWNERS = {'administration', 'data-steward', 'education', 'hr', 'preschool', 'reporting', 'social-support', 'meal-services'}
 SENSITIVITY = {'internal', 'personal', 'restricted-personal'}
 
 

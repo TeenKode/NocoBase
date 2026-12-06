@@ -17,10 +17,10 @@ class PeriodInventoryTests(unittest.TestCase):
             return inventory.validate_inventory(path)
 
     def test_all_periods_covered(self):
-        self.assertEqual(self.validate(self.fixture()), 19)
+        self.assertEqual(self.validate(self.fixture()), 21)
         sql = inventory.migration_statements()
-        self.assertEqual(len(sql), 19)
-        self.assertEqual(len(set(sql)), 19)
+        self.assertEqual(len(sql), 21)
+        self.assertEqual(len(set(sql)), 21)
         self.assertTrue(all(inventory.PERIOD in row for row in sql))
 
     def test_missing_and_new_period_refused(self):

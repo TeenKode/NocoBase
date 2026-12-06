@@ -4,7 +4,8 @@ import json
 from threading import Barrier
 
 DICTIONARIES = ('schoolRoleKinds', 'schoolRelationKinds',
-                'schoolEducationFormKinds', 'schoolEmploymentKinds')
+                'schoolEducationFormKinds', 'schoolEmploymentKinds',
+                'schoolSupportKinds', 'schoolMealKinds')
 SUCCESS = (200, 201)
 REJECTED = (400, 409, 422)
 ACCEPTED_OR_REJECTED = SUCCESS + REJECTED

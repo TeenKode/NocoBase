@@ -56,4 +56,13 @@ def exercise(call, root):
     create('schoolQualifications', 'Синтетическая квалификация', personId=adult, awardedOn='2026-01-01')
     create('schoolProfessionalDevelopment', 'Синтетическое обучение сотрудника', personId=adult,
            startsOn='2026-10-01', endsBefore='2026-10-03', hours=16)
-    print('CORE/EDU/HR: native dated records, separate representation, class transfer and employment round-tripped')
+    # SOC facts are separate from people, accounts and enrollment roles.
+    # Use only neutral synthetic labels; no diagnostic or documentary fields.
+    support_department = create('departments', 'Синтетическое подразделение SOC')
+    support_kind = create('schoolSupportKinds', 'Синтетическая мера поддержки', code='ci-support')
+    meal_kind = create('schoolMealKinds', 'Синтетическое обеспечение питанием', code='ci-meal')
+    create('schoolEligibilityPeriods', 'Синтетический период поддержки', personId=student,
+           departmentId=support_department, supportKindId=support_kind, **period)
+    create('schoolMealCoveragePeriods', 'Синтетический период питания', personId=student,
+           departmentId=support_department, mealKindId=meal_kind, **period)
+    print('CORE/EDU/HR/SOC: native dated records, separate representation, class transfer, employment and support round-tripped')

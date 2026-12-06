@@ -24,10 +24,16 @@ class DomainTests(unittest.TestCase):
     def test_native_round_trip_scenario(self):
         rows, call = self.fixture()
         domain.exercise(call, 'root')
-        self.assertEqual(len(rows), 24)
+        self.assertEqual(len(rows), 29)
         self.assertEqual(len([r for (c, _), r in rows.items() if c == 'schoolEnrollments']), 2)
         family = next(r for (c, _), r in rows.items() if c == 'schoolPersonRelations')
         self.assertIs(family['legalRepresentation'], False)
+        support = next(r for (c, _), r in rows.items() if c == 'schoolEligibilityPeriods')
+        meal = next(r for (c, _), r in rows.items() if c == 'schoolMealCoveragePeriods')
+        self.assertEqual(support['personId'], meal['personId'])
+        self.assertEqual(support['departmentId'], meal['departmentId'])
+        self.assertNotEqual(support['supportKindId'], meal['mealKindId'])
+        self.assertEqual(support['startsOn'], meal['startsOn'])
 
     def test_invalid_relation_detected(self):
         _, call = self.fixture(corrupt=True)

@@ -40,7 +40,7 @@ class NativeValidationTests(unittest.TestCase):
     def test_all_negative_cases(self):
         call, denied = self.fake()
         scenario.exercise(call, 'root')
-        self.assertEqual(len(denied), 19)
+        self.assertEqual(len(denied), 27)
 
     def test_detect_duplicate_despite_reported_denial(self):
         call, _ = self.fake(bypass=True)
