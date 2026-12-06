@@ -81,6 +81,17 @@ def main():
     updated = call("departments:get", token=token, query={"filterByTk": child_id})
     assert updated["title"] == "Переименованный корпус" and str(updated["parentId"]) == root_id
     call("departments:update", query={"filterByTk": child_id}, values={"title": "Forbidden"}, expected=(401, 403))
+    # Native tree plugin must reject a self-parent and a descendant parent.
+    # Generic upstream validation errors may be mapped to HTTP 500; check
+    # both the refusal and the unchanged native records, never status alone.
+    for node, parent in ((child_id, child_id), (root_id, child_id)):
+        call("departments:update", token=token, query={"filterByTk": node},
+             values={"parentId": parent}, expected=(400, 422, 500))
+        actual_root = call("departments:get", token=token, query={"filterByTk": root_id})
+        actual_child = call("departments:get", token=token, query={"filterByTk": child_id})
+        assert key(actual_root) == root_id and actual_root.get("parentId") is None
+        assert key(actual_child) == child_id and str(actual_child["parentId"]) == root_id
+    print("CORE-01: native tree self-parent and descendant-parent rejected; original hierarchy preserved")
     call("departments:destroy", token=token, query={"filterByTk": root_id}, post=True, expected=(400,))
     preserved = call("departments:get", token=token, query={"filterByTk": child_id})
     assert key(preserved) == child_id and str(preserved["parentId"]) == root_id and preserved["title"] == updated["title"]
