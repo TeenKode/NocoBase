@@ -55,7 +55,7 @@ BEGIN
         END IF;
         IF actual_type IS DISTINCT FROM 'c' OR actual_validated IS DISTINCT FROM true
            OR actual_definition IS DISTINCT FROM reference_definition THEN
-            RAISE EXCEPTION 'Unknown or unvalidated school period constraint: %', table_name;
+            RAISE EXCEPTION 'Unknown or unvalidated constraint "ck_school_period" on %', table_name;
         END IF;
     END LOOP;
 END;
