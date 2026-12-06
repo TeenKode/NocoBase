@@ -46,6 +46,10 @@ def check():
     core_registry_ci.exercise(call, root)
     import domain_registry_ci
     domain_registry_ci.exercise(call, root)
+    import domain_validation_ci
+    domain_validation_ci.exercise(call, root)
+    import domain_ui_ci
+    domain_ui_ci.exercise(call, root, reader)
     import backup_acl_ci
     backup_acl_ci.exercise(call, root, reader)
     import school_acl_inventory_ci
