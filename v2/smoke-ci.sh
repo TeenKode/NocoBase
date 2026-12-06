@@ -938,6 +938,7 @@ sudo systemctl stop otkrytie-ci-start-guard.service
 echo 'Verified systemd start guard: idle start, durable marker refusal, one-shot admission and subsequent refusal'
 # Rehearse the stopped synthetic database on the existing runner; no new container.
 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/rehearse-backup-ci.py"
+sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/domain_constraints_ci.py"
 # Keep dependency source validation a mandatory gate, but run it after
 # native tests so an unresolved source cannot hide runtime regressions.
 # Only public dependency metadata; never export .env, app storage or logs.

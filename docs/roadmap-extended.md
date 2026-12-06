@@ -191,3 +191,7 @@ UPD-03 follow-up: prepare broker verification bound to exact published preview Z
 
 
 UPD-03 follow-up: CI-only dedicated verification HTTP bridge and socket/service prepared; native ACL before/after, exact version and Origin, bounded broker response, no apply. Separate worker keeps status available during verification. Native unauthorized/socket tests and HTTP regressions prepared; new CI pending. HTTPS/UI and signed deployment integration remain open.
+
+### Подготовительный эксперимент CORE-02/DATA-01
+
+На отдельном disposable-клоне CI проверяются CHECK и EXCLUDE PostgreSQL, смежные интервалы и конкурентное пересечение внешних идентификаторов. Production schema не изменяется; реальные ограничения, проверка миграции и полнота периодов остаются открытыми. Каталог [владельцев и источников](school-registry-governance.json) — проект для всех 35 реестров; сроки хранения, основания обработки и полномочия не утверждены. Не назначает права.

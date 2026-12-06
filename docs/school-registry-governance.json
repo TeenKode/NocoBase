@@ -1,0 +1,287 @@
+{
+  "schema": 1,
+  "status": "draft-synthetic-only",
+  "retentionAndLegalBasis": "pending-owner-approval",
+  "registries": {
+    "schoolOrganizations": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Уставные и регистрационные сведения",
+      "qualityRule": "Уникальное юрлицо; проверенный внешний ключ",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolSites": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Реестр объектов учреждения",
+      "qualityRule": "Различать площадку, подразделение и периметр",
+      "sensitivity": "internal",
+      "access": "root-and-scoped-catalog-reader"
+    },
+    "schoolReportingScopes": {
+      "module": "CORE",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Утверждённый периметр конкретной формы",
+      "qualityRule": "Версия и состав респондента проверены",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolPeople": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Разрешённый первичный реестр людей",
+      "qualityRule": "Стабильный ID, ФИО не уникальный ключ",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolRoleKinds": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Утверждённый справочник предметных ролей",
+      "qualityRule": "Уникальный код; не роль ACL",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolRelationKinds": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Утверждённый справочник связей",
+      "qualityRule": "Уникальный код; родство не полномочие",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolPersonRoles": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Подтверждённое основание роли",
+      "qualityRule": "Ссылка на человека и вид роли; проверка периода",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolPersonRelations": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Разрешённый источник сведений о связи",
+      "qualityRule": "Различные люди, период; не выдавать права",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolRepresentationPeriods": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Подтверждённое законное основание",
+      "qualityRule": "Различные лица, период, основание; без автогранта",
+      "sensitivity": "restricted-personal",
+      "access": "root-only"
+    },
+    "schoolAcademicYears": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Утверждённый учебный календарь",
+      "qualityRule": "Начало раньше окончания; календарные даты",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEducationPrograms": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Утверждённые образовательные программы",
+      "qualityRule": "Проверить код и актуальность программы",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolClasses": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Реестр классов и учебный календарь",
+      "qualityRule": "Ссылки на год, программу и подразделение",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEnrollments": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Приказ/авторитетный реестр контингента",
+      "qualityRule": "История зачисления и перевода; проверка пересечений",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolEducationFormKinds": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Утверждённый справочник форм обучения",
+      "qualityRule": "Уникальный код формы",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEducationArrangements": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Подтверждённый режим обучения",
+      "qualityRule": "Форма и период внутри подтверждённого зачисления",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolGraduationResults": {
+      "module": "EDU",
+      "proposedOwner": "education",
+      "authoritativeSource": "Приказ/подтверждённые сведения о выпуске",
+      "qualityRule": "Дата, человек, программа; не считать автоматически",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolPositions": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Утверждённый перечень должностей",
+      "qualityRule": "Не смешивать человека, должность и ставку",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEmploymentKinds": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Утверждённый справочник занятости",
+      "qualityRule": "Уникальный код; разделять основную работу и совместительство",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolEmploymentPeriods": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Кадровая система/приказ",
+      "qualityRule": "Человек, работодатель, вид и период",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolAssignments": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Кадровые назначения",
+      "qualityRule": "Согласованность с трудовым периодом; сохранять историю",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolWorkloadFacts": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Утверждённая тарификация",
+      "qualityRule": "Доля ставки отдельно от минут; неотрицательные значения",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolQualifications": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Подтверждённое образование и квалификация",
+      "qualityRule": "Ссылка на человека, дата и основание; без копий документов",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolProfessionalDevelopment": {
+      "module": "HR",
+      "proposedOwner": "hr",
+      "authoritativeSource": "Подтверждённое обучение сотрудника",
+      "qualityRule": "Период и часы; источник проверки",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolPreschoolGroups": {
+      "module": "PRE",
+      "proposedOwner": "preschool",
+      "authoritativeSource": "Реестр дошкольных групп",
+      "qualityRule": "Проверить учебный год и подразделение",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolPreschoolEnrollments": {
+      "module": "PRE",
+      "proposedOwner": "preschool",
+      "authoritativeSource": "Приказ/авторитетный реестр воспитанников",
+      "qualityRule": "Человек, группа и история периода",
+      "sensitivity": "personal",
+      "access": "root-only"
+    },
+    "schoolReportPeriods": {
+      "module": "REPORT",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Указания к конкретной форме",
+      "qualityRule": "Не смешивать учебный и календарный периоды",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolReportDrafts": {
+      "module": "REPORT",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Расчёт и проверенные первичные факты",
+      "qualityRule": "Версия определения, период, периметр; не считать утверждённым",
+      "sensitivity": "restricted-personal",
+      "access": "root-only"
+    },
+    "schoolOrganizationDepartments": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Утверждённая организационная структура",
+      "qualityRule": "Юрлицо, подразделение, период",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolScopeDepartments": {
+      "module": "CORE",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Указания формы и подтверждённый состав",
+      "qualityRule": "Периметр, подразделение, период; не удваивать факты",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolScopeSites": {
+      "module": "CORE",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Указания формы и подтверждённый состав",
+      "qualityRule": "Периметр, площадка, период; не удваивать факты",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolLicenses": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Официальное подтверждение лицензии",
+      "qualityRule": "Номер, орган и действующий период; проверить источник",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolIdentifierSources": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Утверждённый реестр источников",
+      "qualityRule": "Стабильный код; без токенов и секретов",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolPersonExternalIds": {
+      "module": "CORE",
+      "proposedOwner": "data-steward",
+      "authoritativeSource": "Авторитетный внешний реестр людей",
+      "qualityRule": "Источник, ID, человек и период; запрет неоднозначного сопоставления",
+      "sensitivity": "restricted-personal",
+      "access": "root-only"
+    },
+    "schoolOrganizationExternalIds": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Авторитетный внешний реестр организаций",
+      "qualityRule": "Источник, ID, юрлицо и период",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
+    "schoolSiteExternalIds": {
+      "module": "CORE",
+      "proposedOwner": "administration",
+      "authoritativeSource": "Авторитетный внешний реестр площадок",
+      "qualityRule": "Источник, ID, площадка и период",
+      "sensitivity": "internal",
+      "access": "root-only"
+    }
+  }
+}
