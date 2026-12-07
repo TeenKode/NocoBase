@@ -4,7 +4,7 @@ import period_migration_ci as scenario
 
 class MigrationFixtureTests(unittest.TestCase):
     def fake(self, mode='correct'):
-        state = {'catalog': b'', 'record': b'2026-09-01|2027-01-11', 'runs': 0}
+        state = {'catalog': b'', 'record': b'2026-09-01|2027-01-11', 'runs': 0, 'verifies': 0}
         complete = '\n'.join(f'{i+1}|{n}|t|CHECK (test)' for i, n in enumerate(sorted(scenario.PERIOD_TABLES))).encode()
         def run(sql, *, expected=None):
             if sql == scenario.CATALOG: return state['catalog']
@@ -17,6 +17,12 @@ class MigrationFixtureTests(unittest.TestCase):
                 state['catalog'] = b''
             elif 'UPDATE public.' in sql:
                 state['record'] = b'2026-09-01|2026-09-01' if '"endsBefore"="startsOn"' in sql else b'2026-09-01|2027-01-11'
+            elif sql.startswith('BEGIN;') and 'ACCESS SHARE MODE' in sql:
+                state['verifies'] += 1
+                if expected == ('P0001', 'ck_school_period') and mode == 'verify_writes':
+                    state['catalog'] = complete
+                if expected is None and mode == 'verify_recreated':
+                    state['catalog'] = complete.replace(b'1|', b'999|', 1)
             elif sql.startswith('BEGIN;'):
                 state['runs'] += 1
                 if expected == ('P0001', 'ck_school_period'):
@@ -34,6 +40,7 @@ class MigrationFixtureTests(unittest.TestCase):
         run, state = self.fake()
         scenario.exercise(run)
         self.assertEqual(state['runs'], 4)
+        self.assertEqual(state['verifies'], 2)
         scenario.check_catalog(state['catalog'], scenario.PERIOD_TABLES)
 
     def test_conflict_and_invalid_record_rollback(self):
@@ -44,6 +51,11 @@ class MigrationFixtureTests(unittest.TestCase):
     def test_recreated_constraint_refused(self):
         with self.assertRaisesRegex(ValueError, 'identity'):
             scenario.exercise(self.fake('recreated')[0])
+
+    def test_verify_only_never_changes_catalog(self):
+        for mode in ('verify_writes', 'verify_recreated'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Verify-only'):
+                scenario.exercise(self.fake(mode)[0])
 
     def test_catalog_validation(self):
         for bad in (None, b'1|x|f|CHECK (true)', b'0|x|t|CHECK (true)',
