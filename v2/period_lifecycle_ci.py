@@ -8,6 +8,7 @@ import sys
 from domain_period_inventory import PERIOD_TABLES
 from period_migration_ci import CATALOG, check_catalog, table_snapshot
 from school_period_migration import migration_sql
+import period_model_reapply_ci as model_reapply
 
 SOURCE_DB = 'otkrytie_v2_ci'
 TARGET_DB = 'otkrytie_v2_period_lifecycle'
@@ -15,13 +16,17 @@ BAD_UPDATE = '''SET ROLE otkrytie_v2_ci;
 UPDATE public."schoolEnrollments" SET "endsBefore"="startsOn" WHERE title='Первый период';'''
 
 
-def verify_lifecycle(pg, upgrade):
+def verify_lifecycle(pg, upgrade, *, reapply=None):
     """Caller pins pg and upgrade to the disposable database/runtime clone."""
     before = table_snapshot(pg)
     check_catalog(pg(CATALOG), ())
     pg(migration_sql(ci_role=True))
     installed = pg(CATALOG)
     check_catalog(installed, PERIOD_TABLES)
+    if reapply is not None:
+        reapply()
+        if pg(CATALOG) != installed or table_snapshot(pg) != before:
+            raise ValueError('Native collection apply changed period evidence')
     upgrade()
     if pg(CATALOG) != installed or table_snapshot(pg) != before:
         raise ValueError('Native upgrade changed school constraints or dated facts')
@@ -77,6 +82,9 @@ def main(work):
             raise ValueError('Source and clone listeners must be stopped')
     before = table_snapshot(lambda sql: pg(SOURCE_DB, sql))
     source_core = native.fingerprint(SOURCE_DB)
+    model = model_reapply.load_module('period_school_model', 'school-model.py')
+    names = model_reapply.registry_names(model)
+    source_school = model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names)
     root = work / 'period-lifecycle'
     root.mkdir(mode=0o700)
     (root / 'home').mkdir(mode=0o700)
@@ -92,13 +100,20 @@ def main(work):
         if table_snapshot(target) != before:
             raise ValueError('Lifecycle clone data differs')
         contract = [(root / 'app' / name).read_bytes() for name in ('package.json', 'yarn.lock')]
-        verify_lifecycle(target, lambda: native.cli(root, 'upgrade', '--skip-code-update'))
+        if model_reapply.snapshot(target, names) != source_school:
+            raise ValueError('Lifecycle clone school inventory differs')
+        verify_lifecycle(target, lambda: native.cli(root, 'upgrade', '--skip-code-update'),
+                         reapply=lambda: model_reapply.verify_reapply(
+                             target, lambda: model_reapply.reapply_on_clone(root, native, target, model),
+                             names=names, catalog_query=CATALOG, bad_update=BAD_UPDATE))
         if [(root / 'app' / name).read_bytes() for name in ('package.json', 'yarn.lock')] != contract:
             raise ValueError('Native upgrade changed dependency contract')
         if native.run(['ss', '-H', '-ltn', 'sport = :13002'], capture=True).strip():
             raise ValueError('Native upgrade left a clone listener')
         if table_snapshot(lambda sql: pg(SOURCE_DB, sql)) != before or native.fingerprint(SOURCE_DB) != source_core:
             raise ValueError('Lifecycle experiment changed source data')
+        if model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school:
+            raise ValueError('Lifecycle experiment changed source school records')
     finally:
         native.run(['sudo', '-u', 'postgres', 'dropdb', TARGET_DB])
 

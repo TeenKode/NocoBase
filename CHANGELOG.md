@@ -1,5 +1,8 @@
 # Изменения
 
+## 0.1.23 — технический кандидат (не публиковать)
+- CI-only повторное штатное `collections:apply` на отдельном lifecycle-клоне до upgrade: профиль плагинов, loopback-only runtime, проверка каждого результата, сохранность CHECK/OID и всех школьных строк, отказ DML. 5 локальных unit-тестов; native CI требуется. Production migration не активируется.
+
 ## 0.1.22 — технический кандидат (не публиковать)
 - CORE/EDU/HR/SOC: CI-only проверка сохранности CHECK после штатного `nocobase upgrade --skip-code-update` на отдельном клоне школьного runtime и PostgreSQL. Сверка OID/определений, записей, lockfile, изоляции source, DML отказа и повторной миграции; локально 5 тестов. Native lifecycle требует CI; production activation не подключена.
 
