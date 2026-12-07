@@ -975,13 +975,56 @@ def preflight_target(version):
     return previous, store, current, active_bootstrap, target
 
 
+# Exact, reviewed transition: no changes to the native plugin set or version.
+# The published v0.1.0 updater compares these profile bytes before any mutation.
+LEGACY_PROFILE_SHA256 = "934b1560ea20cd2bbeab40137fde6d0bbf54ca5cab6cbec5e07b4d9706dc6729"
+BRIDGE_PROFILE_SHA256 = "b5cc3dbbe152c9bb79905f95b0f275bf991ad03119dc92037c93e95567b0ae63"
+SIGNED_TARGET_UPDATER_FILES = (
+    "update-v2.py", "install-signed-preview.py", "api-readiness.py",
+    "update_auth.py", "initial_login.py", "gateway_tls_web.py", "gateway_tls.py",
+    "gateway.py", "maintenance_gateway.py", "update_operation.py",
+    "update_log_access.py", "update_status.py", "start_guard.py", "start_guard_install.py",
+)
+
+
+def profile_transition(previous, target):
+    """Return whether the exact signed-target bridge contract applies."""
+    old_hash = hashlib.sha256(previous).hexdigest()
+    new_hash = hashlib.sha256(target).hexdigest()
+    if previous == target:
+        return new_hash == BRIDGE_PROFILE_SHA256
+    if (old_hash, new_hash) == (LEGACY_PROFILE_SHA256, BRIDGE_PROFILE_SHA256):
+        return True
+    raise ValueError("Требуется отдельная миграция профиля плагинов")
+
+
+def require_signed_target_updater(bundle, *, source=None):
+    """Reject stale updater code before operation/backup/service mutations.
+
+    Called only after independent signature and extracted-inventory checks.
+    The trusted launcher runs the target code; this comparison is not a
+    replacement for the launcher's trust or a defense against a malicious root.
+    """
+    source = Path(__file__).absolute().parent if source is None else source
+    for name in SIGNED_TARGET_UPDATER_FILES:
+        installed = protected(source / name)
+        expected = protected(bundle / "v2" / name)
+        if (installed.is_symlink() or expected.is_symlink()
+                or not installed.is_file() or not expected.is_file()
+                or installed.read_bytes() != expected.read_bytes()):
+            raise ValueError("Используйте доверенный launcher целевого подписанного выпуска")
+
+
 def check_compatibility(bundle, active_bootstrap):
-    for relative in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS"):
+    for relative in ("PLATFORM_VERSION", "dependencies/SHA256SUMS"):
         if (bundle / "v2" / relative).read_bytes() != (active_bootstrap / relative).read_bytes():
             raise ValueError("Требуется отдельная миграция версии NocoBase, зависимостей или профиля плагинов")
+    bridge = profile_transition((active_bootstrap / "plugin-profile.json").read_bytes(),
+                                (bundle / "v2/plugin-profile.json").read_bytes())
     current_node = run("/opt/otkrytie-node/bin/node", "--version", capture_output=True, text=True).stdout.strip()
     if current_node != "v" + (bundle / ".node-version").read_text().strip():
         raise ValueError("Требуется отдельная миграция версии Node.js")
+    return bridge
 
 
 def prepare_log_access(admin, cleanup):
@@ -1156,7 +1199,8 @@ def update(args):
     readiness = load_local("api-readiness")
     with tempfile.TemporaryDirectory(prefix=".otkrytie-update-", dir="/root") as temporary, ExitStack() as cleanup:
         bundle = staged_bundle(Path(temporary), args.version, args.bundle)
-        check_compatibility(bundle, active_bootstrap)
+        if check_compatibility(bundle, active_bootstrap):
+            require_signed_target_updater(bundle)
         # Earlier signed targets did not contain these components.
         inert_inventory = read_inert_components(bundle) if version_key(args.version) >= (0, 1, 4) else None
         if inert_inventory is not None:

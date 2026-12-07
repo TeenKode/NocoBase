@@ -195,3 +195,6 @@ UPD-03 follow-up: prepare broker verification bound to exact published preview Z
 
 
 UPD-03 follow-up: CI-only dedicated verification HTTP bridge and socket/service prepared; native ACL before/after, exact version and Origin, bounded broker response, no apply. Separate worker keeps status available during verification. Native unauthorized/socket tests and HTTP regressions prepared; new CI pending. HTTPS/UI and signed deployment integration remain open.
+
+
+CORE-02 / UPD: [CI №200](https://github.com/TeenKode/NocoBase/actions/runs/47731265457) и [CI №202](https://github.com/TeenKode/NocoBase/actions/runs/47785663817) SUCCESS, PR #66/#67 слиты. Нативно подтверждены verify-only без изменения OID/данных и точные SQL admission отказы. 0.1.27 готовит signed-target-v1 bridge без изменения штатных плагинов и без production CHECK; [план и блокеры](period-production-admission-plan.md). CI и отдельная приёмка обновления требуются.

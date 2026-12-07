@@ -1788,6 +1788,77 @@ class UpdateTests(unittest.TestCase):
     def test_backup_under_installation_root_fails_before_service_stop(self):
         self.exercise_reuse("backup")
 
+    def test_exact_profile_bridge_and_legacy_byte_barrier(self):
+        target = Path(__file__).with_name("plugin-profile.json").read_bytes()
+        marker = b'  "otkrytieUpdateContract": "signed-target-v1",\n'
+        self.assertEqual(target.count(marker), 1)
+        old = target.replace(marker, b"")
+        self.assertEqual(updater.hashlib.sha256(old).hexdigest(), updater.LEGACY_PROFILE_SHA256)
+        self.assertEqual(updater.hashlib.sha256(target).hexdigest(), updater.BRIDGE_PROFILE_SHA256)
+        self.assertNotEqual(old, target)  # exact old updater comparison rejects
+        self.assertTrue(updater.profile_transition(old, target))
+        self.assertTrue(updater.profile_transition(target, target))
+        self.assertFalse(updater.profile_transition(old, old))
+        for before, after in ((target, old), (old + b" ", target),
+                              (old, target + b" "), (target, target + b" "),
+                              (old, target.replace(b'"departments"', b'"other"'))):
+            with self.subTest(before=before[-10:], after=after[-10:]), self.assertRaises(ValueError):
+                updater.profile_transition(before, after)
+
+    def test_signed_target_updater_files_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            target = root / "bundle/v2"
+            source.mkdir()
+            target.mkdir(parents=True)
+            for name in updater.SIGNED_TARGET_UPDATER_FILES:
+                (source / name).write_bytes(name.encode())
+                (target / name).write_bytes(name.encode())
+            with patch.object(updater, "protected", side_effect=lambda p: p):
+                updater.require_signed_target_updater(root / "bundle", source=source)
+                for name in updater.SIGNED_TARGET_UPDATER_FILES:
+                    with self.subTest(name=name):
+                        p = source / name
+                        p.write_bytes(b"stale")
+                        with self.assertRaises(ValueError):
+                            updater.require_signed_target_updater(root / "bundle", source=source)
+                        p.unlink()
+                        with self.assertRaises((ValueError, OSError)):
+                            updater.require_signed_target_updater(root / "bundle", source=source)
+                        p.symlink_to(target / name)
+                        with self.assertRaises(ValueError):
+                            updater.require_signed_target_updater(root / "bundle", source=source)
+                        p.unlink()
+                        p.write_bytes(name.encode())
+
+    def test_bridge_gate_precedes_operation_creation(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            backup = root / "backup"
+            backup.mkdir()
+            stack.enter_context(patch.object(updater, "preflight_target", return_value=(
+                "0.1.0", Mock(), root / "app", root / "old", root / "target")))
+            stack.enter_context(patch.object(updater, "DATA", root / "data"))
+            stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
+            stack.enter_context(patch.object(updater, "load_local", return_value=Mock()))
+            stack.enter_context(patch.object(updater, "staged_bundle", return_value=root / "bundle"))
+            stack.enter_context(patch.object(updater, "check_compatibility", return_value=True))
+            original = tempfile.TemporaryDirectory
+            stack.enter_context(patch.object(updater.tempfile, "TemporaryDirectory",
+                              side_effect=lambda *a, **kw: original(dir=root)))
+            gate = stack.enter_context(patch.object(updater, "require_signed_target_updater",
+                                       side_effect=ValueError("stale updater")))
+            for name in ("prepare_admin_routes", "begin_linked_operation", "backup", "run"):
+                stack.enter_context(patch.object(updater, name))
+            args = SimpleNamespace(version="0.1.27", backup_dir=backup, bundle=None)
+            with self.assertRaisesRegex(ValueError, "stale updater"):
+                updater.update(args)
+            gate.assert_called_once_with(root / "bundle")
+            for name in ("prepare_admin_routes", "begin_linked_operation", "backup", "run"):
+                getattr(updater, name).assert_not_called()
+            self.assertEqual(list(backup.iterdir()), [])
+
     def test_changed_dependency_contract_fails_before_service_stop(self):
         for changed in ("PLATFORM_VERSION", "plugin-profile.json", "dependencies/SHA256SUMS", "node"):
             with self.subTest(changed=changed):
