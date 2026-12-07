@@ -1,5 +1,6 @@
 {
   "platformVersion": "2.2.53",
+  "otkrytieUpdateContract": "signed-target-v1",
   "groups": {
     "core": [
       "acl",
