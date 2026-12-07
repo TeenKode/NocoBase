@@ -10,10 +10,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
 from unittest.mock import patch
+
+import period_restore_ci
 
 SOURCE = "otkrytie_v2_ci"
 ROLE = SOURCE
@@ -59,7 +62,8 @@ def inventory(db, work):
         return pg("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db, stdin=query)
 
 
-def rehearsal(work):
+def rehearsal(work, *, source=SOURCE, verify_restored=None):
+    source = period_restore_ci.validate_rehearsal_source(source, verify_restored)
     operation = uuid.uuid4().hex
     target = "otkrytie_rehearsal_" + operation[:16]
     if not re.fullmatch(r"otkrytie_rehearsal_[0-9a-f]{16}", target):
@@ -72,17 +76,21 @@ def rehearsal(work):
     (backup / "operation-id").write_text(operation + "\n", encoding="ascii")
     (work / "inventory.sql").write_text(INVENTORY, encoding="utf-8")
     # Reject an accidental rehearsal while the source still has clients.
+    owner = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
+               "-c", f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='{source}'")
+    if owner.strip() != ROLE.encode("ascii"):
+        raise ValueError("Unexpected rehearsal source database owner")
     sessions = pg("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres",
-                  "-c", "SELECT count(*) FROM pg_stat_activity WHERE datname='otkrytie_v2_ci'")
+                  "-c", f"SELECT count(*) FROM pg_stat_activity WHERE datname='{source}'")
     if sessions.strip() != b"0":
         raise ValueError("Synthetic source still has active sessions")
     print("Backup rehearsal: inspect stopped synthetic source", flush=True)
-    original_schema = schema(SOURCE)
-    original_inventory = inventory(SOURCE, work)
+    original_schema = schema(source)
+    original_inventory = inventory(source, work)
     if not original_schema or not original_inventory:
         raise ValueError("Empty source evidence")
     with (backup / "database.dump").open("xb") as out:
-        pg("pg_dump", "-Fc", "--no-owner", "--no-privileges", "--dbname=" + SOURCE, stdout=out)
+        pg("pg_dump", "-Fc", "--no-owner", "--no-privileges", "--dbname=" + source, stdout=out)
         out.flush()
         os.fsync(out.fileno())
     # Synthetic attachments, including Cyrillic filename and binary payload.
@@ -127,7 +135,9 @@ def rehearsal(work):
                   for path in (restored / "storage").rglob("*") if path.is_file()}
         if actual != fixtures:
             raise ValueError("Rehearsal attachment mismatch")
-        if schema(SOURCE) != original_schema or inventory(SOURCE, work) != original_inventory:
+        if verify_restored is not None:
+            verify_restored(source, target)
+        if schema(source) != original_schema or inventory(source, work) != original_inventory:
             raise ValueError("Source database changed during rehearsal")
     finally:
         if created:
@@ -287,10 +297,22 @@ def main():
     if (os.geteuid() != 0 or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
         raise SystemExit("Disposable native GitHub runner only")
+    args = sys.argv[1:]
+    if args not in ([], ["--period-lifecycle"]):
+        raise SystemExit("Unexpected rehearsal mode")
     os.umask(0o077)
     try:
         with tempfile.TemporaryDirectory(prefix=".otkrytie-rehearsal-", dir="/root") as directory:
             work = Path(directory)
+            if args:
+                from domain_period_inventory import PERIOD_TABLES
+                from period_migration_ci import CATALOG, check_catalog, table_snapshot
+                rehearsal(work, source=period_restore_ci.SOURCE,
+                          verify_restored=lambda source, target: period_restore_ci.verify_restored(
+                              pg, source, target, names=PERIOD_TABLES, catalog_query=CATALOG,
+                              check_catalog=check_catalog, snapshot=table_snapshot))
+                print("Verified offline restore of school lifecycle clone", flush=True)
+                return
             rehearsal(work)
             original_schema = schema(SOURCE)
             original_inventory = inventory(SOURCE, work)

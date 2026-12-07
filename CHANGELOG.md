@@ -1,5 +1,8 @@
 # Изменения
 
+## 0.1.24 — технический кандидат (не публиковать)
+- BAK/CORE/EDU/HR/SOC: повторно используется существующий offline pg_dump/pg_restore rehearsal для остановленного lifecycle-клона с 21 CHECK после штатного modeling/upgrade. Сверка schema/records/sequences, сохранность определений и точный отказ SQLSTATE 23514; только фиксированные source и случайный target. 6/6 локальных unit-тестов helper; native CI требуется. Production activation не подключена.
+
 ## 0.1.23 — технический кандидат (не публиковать)
 - CI-only повторное штатное `collections:apply` на отдельном lifecycle-клоне до upgrade: профиль плагинов, loopback-only runtime, проверка каждого результата, сохранность CHECK/OID и всех школьных строк, отказ DML. 5 локальных unit-тестов; native CI требуется. Production migration не активируется.
 
