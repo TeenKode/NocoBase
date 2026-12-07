@@ -12,7 +12,7 @@ def migration_sql(*, ci_role=False, verify_only=False):
     tables = ', '.join("'" + name + "'" for name in sorted(PERIOD_TABLES))
     role = 'SET LOCAL ROLE otkrytie_v2_ci;\n' if ci_role else ''
     lock = 'ACCESS SHARE' if verify_only else 'ACCESS EXCLUSIVE'
-    missing = "RAISE EXCEPTION 'Missing required constraint ck_school_period on %', table_name;" if verify_only else """EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT ck_school_period %s',
+    missing = '''RAISE EXCEPTION 'Missing required constraint "ck_school_period" on %', table_name;''' if verify_only else """EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT ck_school_period %s',
                            table_name, reference_definition);
             SELECT contype, convalidated, pg_get_constraintdef(oid, false)
               INTO STRICT actual_type, actual_validated, actual_definition

@@ -37,6 +37,9 @@ def exercise(run):
     """Caller pins run to the isolated clone and supports precise SQL errors."""
     baseline = table_snapshot(run)
     check_catalog(run(CATALOG), ())
+    run(migration_sql(ci_role=True, verify_only=True), expected=('P0001', 'ck_school_period'))
+    if run(CATALOG) != b'' or table_snapshot(run) != baseline:
+        raise ValueError('Verify-only on missing constraints changed the clone')
     # Late conflict ensures all earlier DDL is rolled back with the exception.
     run(ROLE + f'ALTER TABLE public."{CONFLICT_TABLE}" ADD CONSTRAINT ck_school_period CHECK (true);')
     conflict = run(CATALOG)
@@ -63,6 +66,9 @@ def exercise(run):
     run(migration_sql(ci_role=True))
     installed = run(CATALOG)
     check_catalog(installed, PERIOD_TABLES)
+    run(migration_sql(ci_role=True, verify_only=True))
+    if run(CATALOG) != installed or table_snapshot(run) != baseline:
+        raise ValueError('Verify-only changed installed constraint identity or records')
     run(migration_sql(ci_role=True))
     if run(CATALOG) != installed or table_snapshot(run) != baseline:
         raise ValueError('Repeat migration changed constraint identity or records')

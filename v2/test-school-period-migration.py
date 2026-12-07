@@ -38,7 +38,7 @@ class MigrationSQLTests(unittest.TestCase):
     def test_verify_only_does_not_create_or_replace_constraints(self):
         sql = migration.migration_sql(verify_only=True)
         self.assertIn('ACCESS SHARE MODE', sql)
-        self.assertIn('Missing required constraint ck_school_period', sql)
+        self.assertIn('Missing required constraint "ck_school_period"', sql)
         self.assertIn('actual_definition IS DISTINCT FROM reference_definition', sql)
         self.assertNotIn('ALTER TABLE', sql)
         self.assertNotIn('ACCESS EXCLUSIVE MODE', sql)
