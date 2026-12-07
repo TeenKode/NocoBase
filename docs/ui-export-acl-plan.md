@@ -1,0 +1,7 @@
+# SEC/UI-01 — корректный положительный контроль экспорта метаданных
+
+CI №180: strict export 400 даже у root, warn export у root дал документ. Предыдущий отрицательный сценарий передавал reader strict request, уже непригодный для доказательства ACL. Теперь строго одинаковый успешный root request (strict или warn) передаётся guest/reader; только 401/403 допустимы, тело с metadata недопустимо. Если оба root-варианта не дают результата, сценарий завершается как отсутствие доказательств. Warn export не считается переносимым blueprint.
+
+Исходники точной версии v2.2.53: [flow-surfaces/index.ts](https://github.com/nocobase/nocobase/blob/v2.2.53/packages/plugins/%40nocobase/plugin-flow-engine/src/server/flow-surfaces/index.ts#L321), [allow-manager.ts](https://github.com/nocobase/nocobase/blob/v2.2.53/packages/core/acl/src/allow-manager.ts). `acl.allow(..., loggedIn)` приводит к `ctx.permission.skip=true`, поэтому запрет обычного snippet сам по себе не доказывает запрет этого действия. Не утверждать утечку до реального native запроса. При воспроизводимом обходе проверить штатный scoped authorization и поддерживаемый ACL hook на отдельном synthetic Community plugin; не патчить ядро и не вводить свой UI. Отдельно проверить доступ к собственной разрешённой странице, скрытой странице и authoring write actions. Оставить SEC/UI ворота открытыми.
+
+Локально 5/5 unit-тестов; перед переносом сверить exact blob SHA. Ветка prep/domain-period-integrity не является кандидатом продукта; не переносить автоматически старые UI/SQL эксперименты. Не запускать на реальных данных.

@@ -32,22 +32,24 @@ def exercise(call, root, reader):
     readback = call('flowSurfaces:get', token=root, query={'pageSchemaUid': uid})
     verify_surface(readback)
     exported = call('flowSurfaces:exportBlueprint', token=root, values=request, expected=(200, 400))
+    authorized_request = request
     if exported is None:
-        # Upstream strict exporter can reject a persisted, valid Flow surface.
-        # Keep the gap visible; a lossy export is not a portable blueprint.
+        # Use the exact request that succeeds for root as the ACL control.
+        # A strict export rejected for everyone cannot prove authorization.
+        authorized_request = {**request, 'options': {'unsupported': 'warn'}}
         warned = call('flowSurfaces:exportBlueprint', token=root,
-                      values={**request, 'options': {'unsupported': 'warn'}}, expected=(200, 400))
-        if warned is not None:
-            assert warned['document']['target']['pageSchemaUid'] == uid
-            assert warned.get('unsupported') or warned.get('warnings'), 'Strict refusal without export diagnostics'
-            print('UI-01 OPEN: strict blueprint export refused; warning export is not accepted for portability')
-        else:
-            print('UI-01 OPEN: both strict and warning blueprint export refused (HTTP 400)')
+                      values=authorized_request, expected=(200, 400))
+        if warned is None:
+            raise ValueError('No successful administrator export; ACL evidence unavailable')
+        assert warned['document']['target']['pageSchemaUid'] == uid
+        assert warned.get('unsupported') or warned.get('warnings'), 'Strict refusal without export diagnostics'
+        print('UI-01 OPEN: strict blueprint export refused; warning export is not accepted for portability')
     else:
         verify_export(exported, uid)
         print('UI-01: strict blueprint export verified')
     for token in (None, reader):
-        call('flowSurfaces:exportBlueprint', token=token, values=request, expected=(401, 403))
+        if call('flowSurfaces:exportBlueprint', token=token, values=authorized_request, expected=(401, 403)) is not None:
+            raise ValueError('Unauthorized blueprint export returned metadata')
     print('UI-01: persisted native relation columns and add/edit/view actions verified; non-admin blueprint export denied')
 
 
