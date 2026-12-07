@@ -1,0 +1,134 @@
+"""Hosted-runner-only rehearsal of exact offline admission SQL, never production.
+
+Uses the fixed production-shaped database and role names only if both are absent.
+Does not simulate that systemd/gateway/backup orchestration has been verified.
+"""
+import os
+import subprocess
+import time
+
+from domain_period_inventory import PERIOD_TABLES, validate_inventory
+from period_migration_admission import HERE, PSQL, SENTINEL, scoped_sql
+from period_migration_ci import CATALOG, check_catalog, table_snapshot
+
+TARGET = ['sudo', '-n', *PSQL]
+ADMIN = TARGET[:-1] + ['--dbname=postgres']
+
+
+def run(sql, *, admin=False, expected=None):
+    result = subprocess.run(ADMIN if admin else TARGET, input=sql.encode(),
+                            capture_output=True, timeout=190, check=False)
+    if expected is not None:
+        if result.returncode != 3 or expected.encode() not in result.stderr:
+            raise RuntimeError('Expected precise synthetic admission refusal')
+        if SENTINEL in result.stdout:
+            raise RuntimeError('Refusal returned a success sentinel')
+        return result.stdout
+    if result.returncode != 0:
+        raise RuntimeError('Synthetic PostgreSQL admission command failed')
+    return result.stdout
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def exercise():
+    require(os.environ.get('GITHUB_ACTIONS') == 'true'
+            and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
+            'Only the disposable hosted runner is supported')
+    validate_inventory(HERE / 'school-model.py')
+    require(run("SELECT current_setting('server_version_num')::integer BETWEEN 170000 AND 179999;", admin=True) == b't\n',
+            'Expected native PostgreSQL 17')
+    require(run("SELECT EXISTS(SELECT FROM pg_database WHERE datname='otkrytie') OR "
+                "EXISTS(SELECT FROM pg_roles WHERE rolname='otkrytie');", admin=True) == b'f\n',
+            'Refusing to touch an existing database or role')
+    role_created = db_created = False
+    try:
+        run('CREATE ROLE otkrytie LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;', admin=True)
+        role_created = True
+        run("CREATE DATABASE otkrytie OWNER otkrytie TEMPLATE template0 ENCODING 'UTF8';", admin=True)
+        db_created = True
+        setup = ['SET ROLE otkrytie;']
+        for name in PERIOD_TABLES:
+            setup.extend([f'CREATE TABLE public."{name}" ("startsOn" date, "endsBefore" date);',
+                          f"""INSERT INTO public."{name}" VALUES (DATE '2026-09-01', DATE '2027-01-11'), (NULL, NULL);"""])
+        run('\n'.join(setup))
+        baseline = table_snapshot(run)
+        empty = run(CATALOG)
+        check_catalog(empty, ())
+        apply = scoped_sql(verify_only=False)
+        verify = scoped_sql(verify_only=True)
+
+        def unchanged():
+            require(run(CATALOG) == empty and table_snapshot(run) == baseline,
+                    'Rejected admission modified synthetic data or catalog')
+
+        run(verify, expected='Missing required constraint "ck_school_period"')
+        unchanged()
+        run(verify, admin=True, expected='Unexpected period migration database or PostgreSQL version')
+        unchanged()
+
+        run('ALTER DATABASE otkrytie OWNER TO postgres;', admin=True)
+        try:
+            run(apply, expected='Unexpected period migration database owner')
+            unchanged()
+        finally:
+            run('ALTER DATABASE otkrytie OWNER TO otkrytie;', admin=True)
+
+        run('ALTER ROLE otkrytie CREATEROLE;', admin=True)
+        try:
+            run(apply, expected='Unexpected period migration database owner')
+            unchanged()
+        finally:
+            run('ALTER ROLE otkrytie NOCREATEROLE;', admin=True)
+
+        run('GRANT pg_read_all_data TO otkrytie;', admin=True)
+        try:
+            run(apply, expected='Unexpected period migration database owner')
+            unchanged()
+        finally:
+            run('REVOKE pg_read_all_data FROM otkrytie;', admin=True)
+
+        # Real independent client, held open by stdin; no backend termination.
+        with subprocess.Popen(TARGET, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as client:
+            try:
+                client.stdin.write(b"SET application_name='otkrytie_period_admission_ci';\n")
+                client.stdin.flush()
+                for _ in range(50):
+                    if run("SELECT count(*) FROM pg_stat_activity WHERE datname='otkrytie' "
+                           "AND application_name='otkrytie_period_admission_ci';", admin=True) == b'1\n':
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError('Synthetic client was not observed')
+                run(apply, expected='Period migration database has active clients')
+                # Check after the client has closed, before successful apply.
+            finally:
+                client.stdin.close()
+                try:
+                    client.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    client.kill()
+                    client.wait(timeout=5)
+                    raise
+        unchanged()
+        require(run(apply) == SENTINEL, 'Missing apply sentinel')
+        installed = run(CATALOG)
+        check_catalog(installed, PERIOD_TABLES)
+        for sql in (verify, apply, verify):
+            require(run(sql) == SENTINEL, 'Missing repeat/verification sentinel')
+            require(run(CATALOG) == installed and table_snapshot(run) == baseline,
+                    'Admission changed records or constraint identities')
+        print(f'Offline admission SQL: {len(PERIOD_TABLES)} checks; exact refusal and repeat verified')
+    finally:
+        if db_created:
+            run('DROP DATABASE otkrytie;', admin=True)
+        if role_created:
+            run('DROP ROLE otkrytie;', admin=True)
+
+
+if __name__ == '__main__':
+    exercise()
