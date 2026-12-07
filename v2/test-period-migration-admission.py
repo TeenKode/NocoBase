@@ -76,5 +76,26 @@ class AdmissionTests(unittest.TestCase):
         runner.assert_not_called()
 
 
+    def test_fresh_install_applies_period_checks_before_gateway_exposure(self):
+        installer = (admission.HERE / 'install-native-preview.sh').read_text()
+        builder = (admission.HERE / 'build-preview-bundle.sh').read_text()
+        model = installer.index('python3 "$here/v2/school-model.py" --host 127.0.0.1')
+        stop = installer.index('systemctl stop otkrytie.service', model)
+        apply = installer.index('from period_migration_admission import execute', stop)
+        start = installer.index('systemctl start otkrytie.service', apply)
+        ready = installer.index('python3 "$here/v2/api-readiness.py" --port 13000', start)
+        gateway = installer.index('systemctl enable --now otkrytie-gateway.service', ready)
+        self.assertLess(model, stop)
+        self.assertLess(stop, apply)
+        self.assertLess(apply, start)
+        self.assertLess(start, ready)
+        self.assertLess(ready, gateway)
+        self.assertNotIn('school-model.py" --host "$public_ip"', installer)
+        for name in ('domain_period_inventory.py', 'school_period_migration.py',
+                     'period_migration_admission.py'):
+            with self.subTest(name=name):
+                self.assertIn(name, installer)
+                self.assertIn(name, builder)
+
 if __name__ == '__main__':
     unittest.main()
