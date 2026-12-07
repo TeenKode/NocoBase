@@ -6,11 +6,17 @@ CI may switch to the fixed synthetic role. No user-supplied SQL identifiers.
 from domain_period_inventory import PERIOD, PERIOD_TABLES
 
 
-def migration_sql(*, ci_role=False):
-    if type(ci_role) is not bool:
-        raise ValueError('Invalid synthetic role switch')
+def migration_sql(*, ci_role=False, verify_only=False):
+    if type(ci_role) is not bool or type(verify_only) is not bool:
+        raise ValueError('Invalid period migration mode')
     tables = ', '.join("'" + name + "'" for name in sorted(PERIOD_TABLES))
     role = 'SET LOCAL ROLE otkrytie_v2_ci;\n' if ci_role else ''
+    lock = 'ACCESS SHARE' if verify_only else 'ACCESS EXCLUSIVE'
+    missing = "RAISE EXCEPTION 'Missing required constraint ck_school_period on %', table_name;" if verify_only else """EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT ck_school_period %s',
+                           table_name, reference_definition);
+            SELECT contype, convalidated, pg_get_constraintdef(oid, false)
+              INTO STRICT actual_type, actual_validated, actual_definition
+              FROM pg_constraint WHERE conrelid=table_oid AND conname='ck_school_period';"""
     return f'''BEGIN;
 SET LOCAL lock_timeout = '10s';
 SET LOCAL statement_timeout = '120s';
@@ -33,7 +39,7 @@ BEGIN
      WHERE conrelid='pg_temp.otkrytie_period_check_ref'::regclass
        AND conname='ck_school_period';
     FOREACH table_name IN ARRAY ARRAY[{tables}]::text[] LOOP
-        EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', table_name);
+        EXECUTE format('LOCK TABLE public.%I IN {lock} MODE', table_name);
         SELECT c.oid INTO STRICT table_oid
           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname='public' AND c.relname=table_name AND c.relkind='r';
@@ -47,11 +53,7 @@ BEGIN
           INTO actual_type, actual_validated, actual_definition
           FROM pg_constraint WHERE conrelid=table_oid AND conname='ck_school_period';
         IF NOT FOUND THEN
-            EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT ck_school_period %s',
-                           table_name, reference_definition);
-            SELECT contype, convalidated, pg_get_constraintdef(oid, false)
-              INTO STRICT actual_type, actual_validated, actual_definition
-              FROM pg_constraint WHERE conrelid=table_oid AND conname='ck_school_period';
+            {missing}
         END IF;
         IF actual_type IS DISTINCT FROM 'c' OR actual_validated IS DISTINCT FROM true
            OR actual_definition IS DISTINCT FROM reference_definition THEN

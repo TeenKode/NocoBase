@@ -35,6 +35,17 @@ class MigrationSQLTests(unittest.TestCase):
         self.assertIn("attname IN ('startsOn','endsBefore')", sql)
         self.assertNotIn('SET LOCAL ROLE', sql)
 
+    def test_verify_only_does_not_create_or_replace_constraints(self):
+        sql = migration.migration_sql(verify_only=True)
+        self.assertIn('ACCESS SHARE MODE', sql)
+        self.assertIn('Missing required constraint ck_school_period', sql)
+        self.assertIn('actual_definition IS DISTINCT FROM reference_definition', sql)
+        self.assertNotIn('ALTER TABLE', sql)
+        self.assertNotIn('ACCESS EXCLUSIVE MODE', sql)
+        for invalid in (None, 1, 'true'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                migration.migration_sql(verify_only=invalid)
+
     def test_only_explicit_fixed_ci_role(self):
         self.assertIn('SET LOCAL ROLE otkrytie_v2_ci;\n', migration.migration_sql(ci_role=True))
         for invalid in (None, 1, 'postgres', []):
