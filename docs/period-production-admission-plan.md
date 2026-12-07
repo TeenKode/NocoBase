@@ -9,3 +9,8 @@
 Подготовлена native fixture проверка verify-only: на пустом каталоге точный P0001/ck_school_period и отсутствие изменения, на установленном каталоге сохранение OID и строк. Добавлен unit gate admission в workflow будущего PR. Локально 16/16 тестов (5 SQL, 6 admission, 5 fixture); точные blob SHA сверены. Фактический native verify-only ещё не проверен. Production admission остаётся неактивным.
 
 Предшествующий CI №198 (47730004922, PR #65, head 0616a68) подтвердил native offline restore lifecycle-клона с CHECK и SQLSTATE 23514; PR слит в 42ce93d. Этот результат не является проверкой нового admission helper.
+
+
+[CI PR #66](https://github.com/TeenKode/NocoBase/actions/runs/47731265457) SUCCESS на head `ebfb06b`, PR слит в `7056aaa`: native verify-only и проверка signed candidate тестовым ключом подтверждены. Не доказывает SQL admission или production hook.
+
+Кандидат 0.1.26: отдельный hosted-only native fixture проверяет фактический scoped SQL в PostgreSQL 17 под фиксированной ролью и БД (создаёт только при отсутствии обоих имён), без приложения, с 21 минимальной синтетической таблицей. Проверяет точные отказы неверной БД/владельца/привилегий/членства/активного клиента, verify-only до установки, успешный sentinel и сохранность строк/OID после повторов. Не проверяет системные службы, блокировку gateway или updater; код не включён в релизный комплект. Ожидается CI.
