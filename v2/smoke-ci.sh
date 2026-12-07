@@ -940,6 +940,7 @@ echo 'Verified systemd start guard: idle start, durable marker refusal, one-shot
 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/rehearse-backup-ci.py"
 sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/domain_constraints_ci.py"
 python3 "$source_dir/period_lifecycle_ci.py" "$work"
+sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B "$source_dir/period_admission_lifecycle_ci.py" "$work"
 # Keep dependency source validation a mandatory gate, but run it after
 # native tests so an unresolved source cannot hide runtime regressions.
 # Only public dependency metadata; never export .env, app storage or logs.

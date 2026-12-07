@@ -1930,5 +1930,57 @@ class UpdateTests(unittest.TestCase):
         guard.revoke.assert_called_once_with(permit)
 
 
+    def test_period_admission_stops_applies_and_uses_second_start_permit(self):
+        events = []
+        admission = SimpleNamespace(execute=lambda: events.append("apply") or True)
+
+        def start(issue):
+            events.append("start-permit")
+            issue()
+            events.append("start-service")
+
+        with (
+            patch.object(updater, "run", side_effect=lambda *a, **k: events.append(("run", a))),
+            patch.object(updater, "load_local", return_value=admission),
+            patch.object(updater, "start_with_permit", side_effect=start),
+            patch.object(updater, "ready", side_effect=lambda value: events.append("ready")),
+        ):
+            updater.apply_period_admission("readiness", lambda: events.append("issue-permit"))
+
+        self.assertEqual(events, [
+            ("run", ("systemctl", "stop", updater.SERVICE)),
+            "apply", "start-permit", "issue-permit", "start-service", "ready",
+        ])
+
+    def test_period_admission_failure_never_restarts_candidate(self):
+        admission = SimpleNamespace(execute=Mock(side_effect=ValueError("synthetic admission refusal")))
+        with (
+            patch.object(updater, "run") as run,
+            patch.object(updater, "load_local", return_value=admission),
+            patch.object(updater, "start_with_permit") as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(ValueError, "synthetic admission refusal"):
+                updater.apply_period_admission("readiness", Mock())
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        admission.execute.assert_called_once_with()
+        start.assert_not_called()
+        ready.assert_not_called()
+
+    def test_update_runs_period_admission_after_model_and_before_gateway_verification(self):
+        source = Path(__file__).with_name("update-v2.py").read_text()
+        model = source.index('run("python3", str(model)')
+        gate = source.index("if version_key(args.version) >= PERIOD_ADMISSION_VERSION:", model)
+        admission = source.index("apply_period_admission(readiness, issue_start_permit)", gate)
+        gateway = source.index("activate_admin_routes(admin, maintenance=True)", admission)
+        self.assertLess(model, gate)
+        self.assertLess(gate, admission)
+        self.assertLess(admission, gateway)
+        self.assertEqual(updater.PERIOD_ADMISSION_VERSION, (0, 1, 28))
+        for name in ("domain_period_inventory.py", "school_period_migration.py",
+                     "period_migration_admission.py"):
+            self.assertIn(name, updater.BOOTSTRAP_FILES)
+            self.assertIn(name, updater.SIGNED_TARGET_UPDATER_FILES)
+
 if __name__ == "__main__":
     unittest.main()

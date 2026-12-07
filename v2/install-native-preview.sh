@@ -101,7 +101,7 @@ install -d -m 0750 -o otkrytie -g otkrytie "$app_root" /var/lib/otkrytie
 install -d -m 0700 /etc/otkrytie
 # Only curated source files, no secrets, symlinks or arbitrary repository files.
 install -d -m 0755 /opt/otkrytie/bootstrap /opt/otkrytie/bootstrap/dependencies
-install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,start_guard.py,start_guard_install.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
+install -m 0644 "$here/v2/"{PLATFORM_VERSION,plugin-profile.json,bootstrap-app.py,configure-plugins.py,install-locked-dependencies.sh,prepare-locked-dependencies.py,check-dependency-metadata.py,gateway.py,gateway_tls.py,initial_login.py,api-readiness.py,school-model.py,domain_period_inventory.py,school_period_migration.py,period_migration_admission.py,install-signed-preview.py,update-v2.py,gateway_tls_web.py,tls-web.html,tls-web.js,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,maintenance_gateway.py,update_operation.py,start_guard.py,start_guard_install.py,update_auth.py,update_log_access.py,update_log_web.py} /opt/otkrytie/bootstrap/
 # Copy verified files as inert data, without installing systemd units.
 v2_stage_inert_inventory "$here" /opt/otkrytie/bootstrap
 install -d -m 0755 "$app_root/bootstrap"
@@ -163,6 +163,26 @@ done
 [[ "$ready" == 1 ]]
 python3 "$here/v2/api-readiness.py" --port 13000
 [[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == 127.0.0.1:13000 ]]
+# Create the native school schema over loopback before exposing any gateway.
+printf 'Настраиваем школьные реестры локально…\n'
+python3 "$here/v2/school-model.py" --host 127.0.0.1 --port 13000 --local-http \
+  --initial-login /etc/otkrytie/initial-login.txt
+systemctl stop otkrytie.service
+python3 - "$here/v2" <<'PYTHON_PERIOD_ADMISSION'
+import sys
+sys.path.insert(0, sys.argv[1])
+from period_migration_admission import execute
+execute()
+PYTHON_PERIOD_ADMISSION
+systemctl start otkrytie.service
+ready=0
+for attempt in $(seq 1 120); do
+  if systemctl is-active --quiet otkrytie.service && curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13000/ >/dev/null; then ready=1; break; fi
+  sleep 2
+done
+[[ "$ready" == 1 ]]
+python3 "$here/v2/api-readiness.py" --port 13000
+[[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == 127.0.0.1:13000 ]]
 python3 "$here/v2/gateway.py" --host "$public_ip" --tls-web --updates-web --log-web
 tls_started=1
 systemctl enable --now otkrytie-tls.socket
@@ -174,8 +194,6 @@ gateway_started=1
 systemctl enable --now otkrytie-gateway.service
 curl --noproxy '*' --cacert /etc/otkrytie/tls.crt --retry 5 --retry-connrefused --retry-delay 1 --max-time 10 -fsS "https://$public_ip/" >/dev/null
 python3 "$here/v2/api-readiness.py" --host "$public_ip" --port 443 --ca /etc/otkrytie/tls.crt --initial-login /etc/otkrytie/initial-login.txt
-printf 'Настраиваем школьные реестры…\n'
-python3 "$here/v2/school-model.py" --host "$public_ip"
 printf '%s\n' "$version" > /etc/otkrytie/VERSION
 chmod 0644 /etc/otkrytie/VERSION
 # Verify the actual dedicated socket, not a fallback NocoBase HTML page.

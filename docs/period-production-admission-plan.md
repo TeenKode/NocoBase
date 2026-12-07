@@ -19,3 +19,12 @@
 [CI №202](https://github.com/TeenKode/NocoBase/actions/runs/47785663817) SUCCESS, PR #67 слит в `ccfb8e9`: точный SQL admission на PostgreSQL 17 проверен, включая 21 CHECK, отказы и сохранение OID/строк. Не доказывает оркестрацию.
 
 Кандидат 0.1.27 — подготовительный bridge `signed-target-v1`, без CHECK hook. Опубликованный [updater v0.1.0](https://github.com/TeenKode/NocoBase/blob/v0.1.0/v2/update-v2.py) сравнивает точные байты profile до мутаций; исходный profile blob d82a03d совпадает с main 0.1.26. Добавляется только метаданный ключ, штатный pm plan неизменен. Новый updater принимает единственную пару закреплённых SHA-256 legacy→bridge или идентичный профиль, сохраняет проверки Node/platform/lockfile. Для bridge apply до marker/backup/systemd сверяет собственный curated набор Python-файлов с уже проверенным signed target. Read-only broker может проверить совместимость без допуска apply. Доверенный launcher v0.1.0 уже запускает target updater из проверенного архива; применять только такой путь. Это не защита от намеренного запуска произвольного кода root. Для будущей обязательной CHECK-миграции нужен новый барьер (не использовать v1 профиль повторно), полный сценарий rollback/second permit и отдельная приёмка. Не активировать или публиковать сейчас. CI требуется.
+
+
+## 0.1.28 — wiring candidate (not published)
+
+The signed target now carries `domain_period_inventory.py`, `school_period_migration.py` and `period_migration_admission.py` in its curated bootstrap. The fresh installer creates the school collections over loopback, stops the service, runs fixed-database PostgreSQL 17 apply plus independent verify-only, restarts and checks readiness before starting the TLS gateway.
+
+The update path runs the same admission after the target `school-model.py` while the gateway remains in maintenance 503. It stops the candidate service, executes the signed helper, then obtains and consumes a second one-shot start permit before readiness. Any failure remains inside the existing rollback handler; the sealed backup predates schema migration. The admission version gate begins at 0.1.28; earlier targets retain their prior behavior.
+
+CI must exercise the exact helper against a cloned synthetic NocoBase schema and a real loaded-but-inactive systemd unit, checking 21 constraint OIDs, row snapshots and repeat apply/verify. Existing PostgreSQL fixture proves invalid legacy data refuses atomically. This does not constitute Proxmox/production acceptance. No release is published automatically.

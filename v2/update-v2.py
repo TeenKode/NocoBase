@@ -38,10 +38,12 @@ ADMIN_UNITS = (TLS_UNITS, STATUS_UNITS, LOG_UNITS)
 HISTORY = Path("/var/lib/otkrytie-updates")
 SERVICE = "otkrytie.service"
 GATEWAY = "otkrytie-gateway.service"
+PERIOD_ADMISSION_VERSION = (0, 1, 28)
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
 BOOTSTRAP_FILES = (
     "PLATFORM_VERSION", "plugin-profile.json", "gateway.py", "gateway_tls.py", "initial_login.py",
     "api-readiness.py", "install-signed-preview.py", "update-v2.py", "school-model.py",
+    "domain_period_inventory.py", "school_period_migration.py", "period_migration_admission.py",
     "gateway_tls_web.py", "tls-web.html", "tls-web.js",
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
@@ -984,6 +986,8 @@ SIGNED_TARGET_UPDATER_FILES = (
     "update_auth.py", "initial_login.py", "gateway_tls_web.py", "gateway_tls.py",
     "gateway.py", "maintenance_gateway.py", "update_operation.py",
     "update_log_access.py", "update_status.py", "start_guard.py", "start_guard_install.py",
+    "school-model.py", "domain_period_inventory.py", "school_period_migration.py",
+    "period_migration_admission.py",
 )
 
 
@@ -1025,6 +1029,16 @@ def check_compatibility(bundle, active_bootstrap):
     if current_node != "v" + (bundle / ".node-version").read_text().strip():
         raise ValueError("Требуется отдельная миграция версии Node.js")
     return bridge
+
+
+def apply_period_admission(readiness, issue_start_permit):
+    """Run the signed offline migration with the app stopped, then admit one restart."""
+    run("systemctl", "stop", SERVICE)
+    admission = load_local("period_migration_admission")
+    if admission.execute() is not True:
+        raise ValueError("Offline period admission returned no completion evidence")
+    start_with_permit(issue_start_permit)
+    ready(readiness)
 
 
 def prepare_log_access(admin, cleanup):
@@ -1277,6 +1291,12 @@ def update(args):
                 if model.exists():
                     run("python3", str(model), "--host", "127.0.0.1", "--port", "13000",
                         "--local-http", "--session-stdin", input=session.encode("ascii"))
+                if version_key(args.version) >= PERIOD_ADMISSION_VERSION:
+                    admission_file = bundle / "v2/period_migration_admission.py"
+                    if (not model.is_file() or model.is_symlink()
+                            or not admission_file.is_file() or admission_file.is_symlink()):
+                        raise ValueError("Target release lacks required offline period admission components")
+                    apply_period_admission(readiness, issue_start_permit)
                 activate_admin_routes(admin, maintenance=True)
                 wait_for_gateway(admin["host"], admin["port"], admin["certificate"], None,
                                  expected_status=503)
