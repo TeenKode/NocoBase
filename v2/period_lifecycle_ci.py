@@ -110,6 +110,9 @@ def main(work):
             raise ValueError('Native upgrade changed dependency contract')
         if native.run(['ss', '-H', '-ltn', 'sport = :13002'], capture=True).strip():
             raise ValueError('Native upgrade left a clone listener')
+        subprocess.run(['sudo', '--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT', 'python3', '-B',
+                        str(Path(__file__).with_name('rehearse-backup-ci.py')), '--period-lifecycle'],
+                       check=True, timeout=600)
         if table_snapshot(lambda sql: pg(SOURCE_DB, sql)) != before or native.fingerprint(SOURCE_DB) != source_core:
             raise ValueError('Lifecycle experiment changed source data')
         if model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school:
