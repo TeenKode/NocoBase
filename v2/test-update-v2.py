@@ -554,7 +554,9 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "staged_bundle", return_value=bundle))
             admission_module = None
             if period_admission:
-                stack.enter_context(patch.object(updater, "check_compatibility", return_value=True))
+                profile = Path(__file__).with_name("plugin-profile.json").read_bytes()
+                (boot / "plugin-profile.json").write_bytes(profile)
+                (bundle / "v2/plugin-profile.json").write_bytes(profile)
                 stack.enter_context(patch.object(updater, "require_signed_target_updater"))
                 real_load_local = updater.load_local
                 admission_module = SimpleNamespace(execute=Mock(return_value=True))
