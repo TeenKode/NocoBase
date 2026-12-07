@@ -84,6 +84,7 @@ jobs:
           python3 v2/test-period-migration-ci.py
           python3 v2/test-period-lifecycle-ci.py
           python3 v2/test-period-model-reapply-ci.py
+          python3 v2/test-period-restore-ci.py
           python3 v2/test-domain-governance-ci.py
           python3 v2/test-update-v2.py
           python3 v2/test-start-guard.py

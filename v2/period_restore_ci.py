@@ -7,10 +7,19 @@ rejected mutation on the newly restored fixture, never on the source.
 import re
 import subprocess
 
+BASE_SOURCE = 'otkrytie_v2_ci'
 SOURCE = 'otkrytie_v2_period_lifecycle'
 RESTORED = re.compile(r'otkrytie_rehearsal_[0-9a-f]{16}')
 BAD_UPDATE = '''SET ROLE otkrytie_v2_ci;
 UPDATE public."schoolEnrollments" SET "endsBefore"="startsOn" WHERE title='Первый период';'''
+
+
+def validate_rehearsal_source(source, verify_restored):
+    if source == BASE_SOURCE and verify_restored is None:
+        return source
+    if source == SOURCE and callable(verify_restored):
+        return source
+    raise ValueError('Unexpected offline rehearsal source or verifier')
 
 
 def definitions(raw, *, names, check_catalog):

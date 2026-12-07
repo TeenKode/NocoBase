@@ -58,6 +58,16 @@ class RestoreTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.exercise(self.fake(mode))
 
+    def test_only_fixed_sources_with_matching_verifier(self):
+        callback = Mock()
+        self.assertEqual(restore.validate_rehearsal_source(restore.BASE_SOURCE, None), restore.BASE_SOURCE)
+        self.assertEqual(restore.validate_rehearsal_source(restore.SOURCE, callback), restore.SOURCE)
+        for source, verifier in (('otkrytie', None), (restore.SOURCE, None),
+                                 (restore.BASE_SOURCE, callback), (restore.SOURCE, True)):
+            with self.subTest(source=source, verifier=verifier), self.assertRaises(ValueError):
+                restore.validate_rehearsal_source(source, verifier)
+        callback.assert_not_called()
+
     def test_wrong_database_refused_before_io(self):
         pg = Mock()
         for source, target in (('otkrytie', TARGET), (restore.SOURCE, restore.SOURCE), (restore.SOURCE, 'postgres')):
