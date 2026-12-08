@@ -17,10 +17,10 @@ COLLECTION = "cfPluginRecords"
 
 
 def make_archive(directory, version):
-    if version not in ("0.0.1", "0.0.2"):
+    if version not in ("0.0.1", "0.0.2", "0.0.3"):
         raise ValueError("Unknown fixture version")
     fields = '[{ type: "string", name: "label" }'
-    if version == "0.0.2":
+    if version != "0.0.1":
         fields += ', { type: "string", name: "note" }'
     fields += ']'
     script = '''const { Plugin } = require('@nocobase/server');
@@ -35,6 +35,14 @@ class Fixture extends Plugin {
     if version == "0.0.2":
         script += '''  async upgrade() {
     await this.db.getRepository('cfPluginRecords').update({ filter: { label: 'synthetic' }, values: { note: 'upgraded' } });
+  }
+'''
+    if version == "0.0.3":
+        # Deliberate failure: leave proof of execution, write, then throw.
+        script += '''  async upgrade() {
+    require('fs').writeFileSync(require('path').join(process.env.STORAGE_PATH, 'cf01-upgrade-ran'), 'ran');
+    await this.db.getRepository('cfPluginRecords').update({ filter: { label: 'synthetic' }, values: { note: 'partial' } });
+    throw new Error('synthetic migration failure');
   }
 '''
     script += '}\nmodule.exports = Fixture;\n'
@@ -126,6 +134,23 @@ def check_plugin(root, version):
         raise ValueError("Native local plugin version differs")
 
 
+def exercise_failed_migration(root, first):
+    """CF-01 negative case: observe a failing upgrade, never trust its exit code."""
+    archive, _ = make_archive(root, "0.0.3")
+    cli(root, "pm", "pull", str(archive))
+    check_plugin(root, "0.0.3")
+    result = cli(root, "upgrade", "--skip-code-update", expected=None)
+    if not (root / "storage/cf01-upgrade-ran").is_file():
+        raise ValueError("Failing migration was not executed")
+    row = pg(TARGET_DB, 'SELECT id,label,note FROM public."cfPluginRecords"').strip()
+    prefix = first.strip() + b"|"
+    if row not in (prefix + b"upgraded", prefix + b"partial"):
+        raise ValueError("Failed migration damaged the fixture record")
+    state = pg(TARGET_DB, f'''SELECT version,enabled,installed FROM public."applicationPlugins" WHERE "packageName"='{PACKAGE}' ''').strip()
+    print(f"CF-01 OBSERVED: failed migration exit={result.returncode} "
+          f"note={row[len(prefix):].decode()} plugin={state.decode()}")
+
+
 def main(work):
     if (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT")) != ("true", "github-hosted") or os.geteuid() == 0:
         raise ValueError("Disposable non-root GitHub runner only")
@@ -165,6 +190,13 @@ def main(work):
                 cli(root, "upgrade", "--skip-code-update")
                 assert pg(TARGET_DB, 'SELECT id,label,note FROM public."cfPluginRecords"').strip() == first.strip() + b"|upgraded"
             assert pg(TARGET_DB, f'''SELECT version,enabled,installed FROM public."applicationPlugins" WHERE "packageName"='{PACKAGE}' ''').strip() == (version + "|t|t").encode()
+        exercise_failed_migration(root, first)
+        # Return the clone to the working version before the remaining checks.
+        archive, _ = make_archive(root / "home", "0.0.2")
+        cli(root, "pm", "pull", str(archive))
+        cli(root, "upgrade", "--skip-code-update")
+        check_plugin(root, "0.0.2")
+        pg(TARGET_DB, 'UPDATE public."cfPluginRecords" SET note=\'upgraded\'')
         bad = root / "broken.tgz"
         bad.write_bytes(b"not a gzip archive")
         # CI #169 exposed a pinned upstream false-success return. Record the
