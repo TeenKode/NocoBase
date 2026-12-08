@@ -14,7 +14,7 @@ class FixtureTests(unittest.TestCase):
     def test_local_package_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for version in ("0.0.1", "0.0.2"):
+            for version in ("0.0.1", "0.0.2", "0.0.3"):
                 archive, digest = fixture.make_archive(root, version)
                 self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
                 with tarfile.open(archive) as tar:
@@ -24,8 +24,9 @@ class FixtureTests(unittest.TestCase):
                     self.assertEqual(manifest["version"], version)
                     self.assertEqual(manifest["nocobase"]["editionLevel"], 0)
                     code = tar.extractfile("package/dist/server/index.js").read()
-                    self.assertEqual(b'name: "note"' in code, version == "0.0.2")
-                    self.assertEqual(b"async upgrade()" in code, version == "0.0.2")
+                    self.assertEqual(b'name: "note"' in code, version != "0.0.1")
+                    self.assertEqual(b"async upgrade()" in code, version != "0.0.1")
+                    self.assertEqual(b"synthetic migration failure" in code, version == "0.0.3")
                     subprocess.run(["node", "--check"], input=code, check=True, capture_output=True)
             with self.assertRaises(ValueError): fixture.make_archive(root, "../bad")
             with self.assertRaises(FileExistsError): fixture.make_archive(root, "0.0.1")
