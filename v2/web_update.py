@@ -57,7 +57,7 @@ def launch(target, token):
         threading.Thread(target=process.wait, daemon=True).start()
         return
     if code != 0:
-        raise Refused("Обновление не запустилось; смотрите journalctl -u " + UNIT)
+        raise Refused("Обновление не запустилось; смотрите journalctl -t " + UNIT)
 
 
 def load_updater(path):
@@ -85,6 +85,10 @@ def main():
     if os.geteuid() != 0 or len(sys.argv) != 2:
         raise SystemExit("Run from the update panel")
     os.umask(0o077)
+    # The pipe hand-off leaves output detached; send it to the journal.
+    journal = subprocess.Popen(["systemd-cat", "-t", UNIT], stdin=subprocess.PIPE)
+    os.dup2(journal.stdin.fileno(), 1)
+    os.dup2(journal.stdin.fileno(), 2)
     try:
         run_update(sys.argv[1], sys.stdin.buffer)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
