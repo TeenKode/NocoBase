@@ -1,8 +1,9 @@
-"""Read-only HTTP adapter for a dedicated local, socket-activated status service.
+"""HTTP adapter for a dedicated local, socket-activated status service.
 
 Nginx overwrites X-Otkrytie-Origin with the configured HTTPS origin and
 routes only the exact administrative paths to this Unix socket.
-No web request may install an update or supply a command, URL or file path.
+A root request may start an update to one exact published version; it can never
+supply a command, URL or file path.
 """
 import http.server
 import json
@@ -11,11 +12,13 @@ from pathlib import Path
 import re
 import socket
 import socketserver
+import subprocess
 
 # Reuse the existing native ACL check, not the TLS handler or its permissions.
 from gateway_tls_web import root_authorized
 from update_status import snapshot
 from release_metadata import check_preview
+import web_update
 
 PAGE = "/_otkrytie/updates"
 ROUTE = PAGE + "/status"
@@ -103,11 +106,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         authorization = self.single_header("Authorization")
         if not authorization or not root_authorized(authorization):
             return self.result(403, "Требуется действующая роль root")
+        if self.headers.get_all("X-Otkrytie-Apply", []):
+            return self.apply(authorization)
         try:
             data = check_preview() if self.path == RELEASE_ROUTE else snapshot()
         except (OSError, ValueError, RuntimeError):
             return self.result(503, "Диагностика временно недоступна")
         self.respond(200, data)
+
+    def apply(self, authorization):
+        target = self.single_header("X-Otkrytie-Apply")
+        token = authorization.removeprefix("Bearer ")
+        if self.path != RELEASE_ROUTE or not target or token == authorization or not token.isascii():
+            return self.result(400, "Запрос отклонён")
+        try:
+            web_update.launch(target, token)
+        except web_update.Refused as refusal:
+            return self.result(409, str(refusal))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return self.result(503, "Обновление не запустилось")
+        self.respond(202, {"schema": 1, "state": "started", "target": target})
 
 
 def main():

@@ -20,7 +20,7 @@ import tempfile
 import tarfile
 import uuid
 
-from update_auth import session_from_login, require_root
+from update_auth import session_from_login, require_root, read_session
 from update_log_access import GrantStore
 from gateway import config
 from gateway_tls import read_gateway, reload_service, wait_for_gateway, leaf_der
@@ -48,7 +48,7 @@ BOOTSTRAP_FILES = (
     "update_status.py", "release_metadata.py", "update_status_web.py",
     "update-web.html", "update-web.js", "update-web.css",
     "maintenance_gateway.py", "update_operation.py", "start_guard.py", "start_guard_install.py", "update_auth.py",
-    "update_log_access.py", "update_log_web.py",
+    "update_log_access.py", "update_log_web.py", "web_update.py",
 )
 
 
@@ -1225,7 +1225,8 @@ def update(args):
             admin = prepare_admin_routes(bundle, root)
             # Confirm the current password and native root ACL while the old
             # app is still healthy. Keep the token in process memory only.
-            session = session_from_login(args.initial_login, prompt=getattr(args, "prompt_login", False))
+            session = (read_session(sys.stdin.buffer) if getattr(args, "session_stdin", False)
+                       else session_from_login(args.initial_login, prompt=getattr(args, "prompt_login", False)))
             log_access = None
             if getattr(args, "log_access", False):
                 log_access = prepare_log_access(admin, cleanup)
@@ -1907,9 +1908,10 @@ def main():
     login = parser.add_mutually_exclusive_group()
     login.add_argument("--initial-login", type=Path)
     login.add_argument("--prompt-login", action="store_true", help="Read current administrator credentials without echo")
+    login.add_argument("--session-stdin", action="store_true", help="Read a live root session from stdin (panel update)")
     args = parser.parse_args()
     recovery_mode = args.recover_terminal or args.inspect_recovery or args.recover_before_migration or args.reconcile_restore or args.complete_rollback or args.inspect_staging
-    if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access)):
+    if bool(args.version) == bool(recovery_mode) or (recovery_mode and (args.bundle or args.initial_login or args.prompt_login or args.log_access or args.session_stdin)):
         parser.error("Choose a version to update or exactly one recovery command")
     if (args.inspect_staging and args.backup_dir is not None) or (not args.inspect_staging and args.backup_dir is None):
         parser.error("--backup-dir is required except for --inspect-staging")
@@ -1917,7 +1919,7 @@ def main():
         parser.exit(2, "Обновление требует root\n")
     # An interactive signed launcher also inherits the controlling terminal.
     # Noninteractive callers retain the explicitly protected login-file path.
-    if args.version and args.initial_login is None:
+    if args.version and args.initial_login is None and not args.session_stdin:
         args.prompt_login = args.prompt_login or sys.stdin.isatty()
     args.initial_login = args.initial_login or ETC / "initial-login.txt"
     os.umask(0o077)
