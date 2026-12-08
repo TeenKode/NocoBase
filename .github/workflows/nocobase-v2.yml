@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Verify short bootstrap against immutable published preview
@@ -33,10 +33,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
       - run: npm install --global yarn@1.22.22
@@ -137,7 +137,7 @@ jobs:
         run: bash v2/smoke-ci.sh
       - name: Save public dependency manifest and lockfile for review
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nocobase-v2-dependencies
           path: ${{ runner.temp }}/nocobase-v2-dependencies/
@@ -185,14 +185,14 @@ jobs:
             echo 'Untrusted fingerprint accepted' >&2; exit 1
           fi
       - name: Save separately trusted launcher candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-preview-launcher
           path: ${{ runner.temp }}/preview-launcher/install-preview.sh
           if-no-files-found: error
           retention-days: 7
       - name: Save acceptance candidate (not a signed release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-v2-preview
           path: ${{ runner.temp }}/v2-preview-bundle/
@@ -209,11 +209,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: otkrytie-v2-preview
           path: ${{ runner.temp }}/signed-preview
@@ -250,7 +250,7 @@ jobs:
           set -euo pipefail
           bundle="$RUNNER_TEMP/signed-preview"
           python3 v2/install-signed-preview.py --directory "$bundle" --public-key "$bundle/release.pub" --fingerprint "$EXPECTED_FINGERPRINT" --version "$(cat VERSION)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-signed-preview
           path: ${{ runner.temp }}/signed-preview/
@@ -258,7 +258,7 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: otkrytie-preview-launcher
           path: ${{ runner.temp }}/preview-launcher
@@ -274,7 +274,7 @@ jobs:
           (cd "$out" && sha256sum --strict -c DELIVERY.SHA256SUMS)
           bash "$out/otkrytie-$version-install.sh" --verify-only "$out/otkrytie-$version-signed.zip" "$version" "$EXPECTED_FINGERPRINT"
           sha256sum "$out/otkrytie-$version-install.sh"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-versioned-delivery
           path: ${{ runner.temp }}/versioned-delivery/
@@ -290,7 +290,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -311,7 +311,7 @@ jobs:
           fi
           test -z "$(git ls-remote --tags origin "refs/tags/v$version")"
           echo "version=$version" >>"$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.release.outputs.version != ''
         with:
           name: otkrytie-versioned-delivery
