@@ -92,6 +92,14 @@ def exercise(work, root, *, pg, cli):
         print("CF-02 GAP: malformed native restore returned exit zero; verify actual restored state")
     if snapshot(pg) != modified or attachment.exists():
         raise ValueError("Invalid archive changed the clone")
+    encrypted = work / "cf02-encrypted.nbdata"
+    if encrypted.is_file():
+        sealed = root / encrypted.name
+        shutil.copyfile(encrypted, sealed)
+        refused = cli("restore", str(sealed), expected=None)
+        print(f"CF-02 OBSERVED: restore of password backup without password exit={refused.returncode}")
+        if snapshot(pg) != modified or attachment.exists():
+            raise ValueError("Password backup was restored without a password")
     cli("restore", str(archive))
     # Native tolerant restore may swallow errors. Exit 0 is not evidence.
     if snapshot(pg) != evidence["tables"] or attachment.is_symlink() or not attachment.is_file() or attachment.read_bytes() != PAYLOAD:

@@ -71,6 +71,7 @@ jobs:
           python3 v2/test-backup-acl-ci.py
           python3 v2/test-backup-attachment-ci.py
           python3 v2/test-backup-modes-ci.py
+          python3 v2/test-backup-failures-ci.py
           python3 v2/test-plugin-activation-ci.py
           python3 v2/test-native-restore-ci.py
           python3 v2/test-school-acl-inventory-ci.py
