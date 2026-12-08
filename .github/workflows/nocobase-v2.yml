@@ -88,6 +88,7 @@ jobs:
           python3 v2/test-period-restore-ci.py
           python3 v2/test-domain-governance-ci.py
           python3 v2/test-update-v2.py
+          python3 v2/test-web-update.py
           python3 v2/test-start-guard.py
           python3 v2/test-start-guard-install.py
           python3 v2/test-admin-routes-upgrade.py
