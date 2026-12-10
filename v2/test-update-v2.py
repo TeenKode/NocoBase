@@ -567,6 +567,8 @@ class UpdateTests(unittest.TestCase):
                 stack.enter_context(patch.object(updater, "load_local", side_effect=load_local))
                 if failure == "period_admission":
                     admission_module.execute.side_effect = ValueError("synthetic period admission refusal")
+                elif failure == "period_no_evidence":
+                    admission_module.execute.return_value = False
             original = tempfile.TemporaryDirectory
             def temporary(*args, **kwargs):
                 if kwargs.get("dir") == "/root":
@@ -592,6 +594,23 @@ class UpdateTests(unittest.TestCase):
                     shutil.copytree(args[3], args[4], symlinks=True)
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
+            if period_admission:
+                original_admission = admission_module.execute.side_effect
+                def check_admission_order():
+                    commands = [c.args for c in run.call_args_list]
+                    model_calls = [i for i, cmd in enumerate(commands)
+                                   if cmd[0] == "python3" and Path(cmd[1]).name == "school-model.py"]
+                    self.assertEqual(len(model_calls), 1)
+                    self.assertEqual(commands[-1], ("systemctl", "stop", updater.SERVICE))
+                    self.assertLess(model_calls[0], len(commands) - 1)
+                    self.assertEqual(start_permit.call_count, 1)
+                    self.assertEqual(readiness_calls, 1)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
+                    self.assertEqual(update_operation.OperationStore(etc).read()["phase"], "migrating")
+                    if original_admission is not None:
+                        raise original_admission
+                    return admission_module.execute.return_value
+                admission_module.execute.side_effect = check_admission_order
             if failure == "publish_sync_ambiguous":
                 actual_sync = updater.sync_directory
                 def fail_after_publish(path):
@@ -701,7 +720,7 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     self.assertFalse((boot / "units").exists())
                     restore.assert_not_called()
-                elif failure in ("migration", "period_admission"):
+                elif failure in ("migration", "period_admission", "period_no_evidence"):
                     self.assertIsNone(marker)
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
@@ -710,7 +729,8 @@ class UpdateTests(unittest.TestCase):
                     restore.assert_called_once()
                     self.assertEqual([c.args[0] for c in records.call_args_list],
                                      ["started", "isolated", "backed_up", "migrating", "rolling_back", "rolled_back"])
-                    if failure == "period_admission":
+                    self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
+                    if period_admission:
                         admission_module.execute.assert_called_once_with()
                         self.assertEqual(readiness_calls, 2)
                         self.assertEqual(start_permit.call_count, 2)
@@ -768,6 +788,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_period_admission_refusal_rolls_back_database_and_routes(self):
         self.exercise_reuse(failure="period_admission", period_admission=True)
+
+    def test_period_admission_without_completion_evidence_rolls_back(self):
+        self.exercise_reuse(failure="period_no_evidence", period_admission=True)
 
     def test_legacy_target_without_inert_inventory_still_supported(self):
         self.exercise_reuse(legacy_target=True)

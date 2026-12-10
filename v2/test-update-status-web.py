@@ -50,6 +50,19 @@ GOOD = [
 
 
 class WebStatusTests(unittest.TestCase):
+    def test_apply_requires_root_and_release_route(self):
+        headers = GOOD + [("X-Otkrytie-Apply", "0.1.31")]
+        with patch.object(web, "root_authorized", return_value=False), patch.object(web.web_update, "launch") as launch:
+            self.assertEqual(exchange(path=web.RELEASE_ROUTE, headers=headers)[0], 403)
+            launch.assert_not_called()
+        with patch.object(web, "root_authorized", return_value=True), patch.object(web.web_update, "launch") as launch:
+            self.assertEqual(exchange(path=web.ROUTE, headers=headers)[0], 400)
+            launch.assert_not_called()
+            self.assertEqual(exchange(path=web.RELEASE_ROUTE, headers=headers)[0], 202)
+            launch.assert_called_once()
+            launch.side_effect = web.web_update.Refused("нет")
+            self.assertEqual(exchange(path=web.RELEASE_ROUTE, headers=headers)[0], 409)
+
     def test_staging_summary_requires_root_and_valid_origin(self):
         with patch.object(web, "root_authorized", side_effect=[True, False, False]) as auth, \
              patch.object(web, "snapshot", return_value={"staging": {"state": "present"}}) as snapshot:

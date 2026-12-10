@@ -31,3 +31,5 @@ CI must exercise the exact helper against a cloned synthetic NocoBase schema and
 
 
 [CI №206](https://github.com/TeenKode/NocoBase/actions/runs/47937854362) SUCCESS, PR #69 слит в `d92edcb`. Новый hosted-only lifecycle fixture клонировал фактическую синтетическую NocoBase схему, запустил тот же production admission helper с реальным загруженным/inactive systemd unit, подтвердил 21 CHECK, неизменность строк/OID и повтор apply/verify. Установочный bundle подписан тестовым Ed25519 ключом и проверен; публикация пропущена. Дополнительно 0.1.29 расширяет полный updater fixture: второй permit и rollback при отказе admission. До Proxmox-приёмки не считать production подтверждённым.
+
+После синхронизации PR #70 с main 0.1.31 дополнительно проверяется порядок school-model → stop → admission, сохранение maintenance и фазы migrating, rollback при false (отсутствие completion evidence) и восстановление VERSION. Номер текущего выпуска сохранён; требуется CI точного нового head.

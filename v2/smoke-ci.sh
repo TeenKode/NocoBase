@@ -435,7 +435,7 @@ printf 'Diagnostics fixture version validated: %s\n' "$OTKRYTIE_CI_VERSION"
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
 printf 'Diagnostics fixture directories created\n'
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,web_update.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
 printf 'Verification bridge bootstrap files installed\n'
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null

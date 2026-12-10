@@ -88,6 +88,7 @@ jobs:
           python3 v2/test-period-restore-ci.py
           python3 v2/test-domain-governance-ci.py
           python3 v2/test-update-v2.py
+          python3 v2/test-web-update.py
           python3 v2/test-start-guard.py
           python3 v2/test-start-guard-install.py
           python3 v2/test-admin-routes-upgrade.py
@@ -122,6 +123,8 @@ jobs:
           sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -c "SHOW server_version_num" | grep -E '^17[0-9]{4}$'
       - name: Verify offline period admission on disposable PostgreSQL
         run: python3 v2/period_admission_native_ci.py
+      - name: Verify panel update unit hand-off on real systemd
+        run: sudo env GITHUB_ACTIONS=true python3 v2/web_update_native_ci.py
       - name: Ensure native nginx is available
         run: |
           if ! command -v nginx >/dev/null; then
