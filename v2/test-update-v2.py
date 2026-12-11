@@ -538,7 +538,8 @@ class UpdateTests(unittest.TestCase):
                 nonlocal readiness_calls
                 readiness_calls += 1
                 self.assertIn((etc / "gateway.conf").read_bytes(), (b"old blocked", b"new blocked"))
-                if readiness_calls == 1 and failure in ("migration", "restore"):
+                if (readiness_calls == 1 and failure in ("migration", "restore")
+                        or readiness_calls == 2 and failure == "period_restart"):
                     raise ValueError("startup failed")
             stack.enter_context(patch.object(updater, "ready", side_effect=ready_check))
             def probe(*args, expected_status=200, **kwargs):
@@ -720,7 +721,7 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     self.assertFalse((boot / "units").exists())
                     restore.assert_not_called()
-                elif failure in ("migration", "period_admission", "period_no_evidence"):
+                elif failure in ("migration", "period_admission", "period_no_evidence", "period_restart"):
                     self.assertIsNone(marker)
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
@@ -732,8 +733,8 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
                     if period_admission:
                         admission_module.execute.assert_called_once_with()
-                        self.assertEqual(readiness_calls, 2)
-                        self.assertEqual(start_permit.call_count, 2)
+                        self.assertEqual(readiness_calls, 3 if failure == "period_restart" else 2)
+                        self.assertEqual(start_permit.call_count, 3 if failure == "period_restart" else 2)
                 elif failure == "restore":
                     self.assertEqual(marker["phase"], "rollback_failed")
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
@@ -791,6 +792,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_period_admission_without_completion_evidence_rolls_back(self):
         self.exercise_reuse(failure="period_no_evidence", period_admission=True)
+
+    def test_period_admission_restart_readiness_failure_rolls_back(self):
+        self.exercise_reuse(failure="period_restart", period_admission=True)
 
     def test_legacy_target_without_inert_inventory_still_supported(self):
         self.exercise_reuse(legacy_target=True)
