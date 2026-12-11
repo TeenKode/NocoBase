@@ -2031,6 +2031,37 @@ class UpdateTests(unittest.TestCase):
         start.assert_not_called()
         ready.assert_not_called()
 
+    def test_period_admission_stop_failure_never_loads_helper_or_restarts(self):
+        with (
+            patch.object(updater, "run", side_effect=OSError("synthetic stop failure")) as run,
+            patch.object(updater, "load_local") as load,
+            patch.object(updater, "start_with_permit") as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(OSError, "synthetic stop failure"):
+                updater.apply_period_admission("readiness", Mock())
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        load.assert_not_called()
+        start.assert_not_called()
+        ready.assert_not_called()
+
+    def test_period_admission_requires_literal_true_completion(self):
+        for evidence in (None, False, 1, "true"):
+            with self.subTest(evidence=evidence):
+                admission = SimpleNamespace(execute=Mock(return_value=evidence))
+                with (
+                    patch.object(updater, "run") as run,
+                    patch.object(updater, "load_local", return_value=admission),
+                    patch.object(updater, "start_with_permit") as start,
+                    patch.object(updater, "ready") as ready,
+                ):
+                    with self.assertRaisesRegex(ValueError, "no completion evidence"):
+                        updater.apply_period_admission("readiness", Mock())
+                run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+                admission.execute.assert_called_once_with()
+                start.assert_not_called()
+                ready.assert_not_called()
+
     def test_update_runs_period_admission_after_model_and_before_gateway_verification(self):
         source = Path(__file__).with_name("update-v2.py").read_text()
         model = source.index('run("python3", str(model)')
