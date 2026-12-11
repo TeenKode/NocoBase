@@ -2062,6 +2062,23 @@ class UpdateTests(unittest.TestCase):
         start.assert_called_once_with(issue)
         ready.assert_not_called()
 
+    def test_period_admission_helper_load_failure_never_restarts(self):
+        issue = Mock()
+        with (
+            patch.object(updater, "run") as run,
+            patch.object(updater, "load_local",
+                         side_effect=ImportError("synthetic helper load failure")) as load,
+            patch.object(updater, "start_with_permit") as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(ImportError, "synthetic helper load failure"):
+                updater.apply_period_admission("readiness", issue)
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        load.assert_called_once_with("period_migration_admission")
+        start.assert_not_called()
+        issue.assert_not_called()
+        ready.assert_not_called()
+
     def test_period_admission_requires_literal_true_completion(self):
         for evidence in (None, False, 1, "true"):
             with self.subTest(evidence=evidence):
