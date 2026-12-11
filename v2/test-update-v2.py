@@ -2045,6 +2045,23 @@ class UpdateTests(unittest.TestCase):
         start.assert_not_called()
         ready.assert_not_called()
 
+    def test_period_admission_start_failure_skips_readiness(self):
+        admission = SimpleNamespace(execute=Mock(return_value=True))
+        issue = Mock()
+        with (
+            patch.object(updater, "run") as run,
+            patch.object(updater, "load_local", return_value=admission),
+            patch.object(updater, "start_with_permit",
+                         side_effect=OSError("synthetic restart failure")) as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(OSError, "synthetic restart failure"):
+                updater.apply_period_admission("readiness", issue)
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        admission.execute.assert_called_once_with()
+        start.assert_called_once_with(issue)
+        ready.assert_not_called()
+
     def test_period_admission_requires_literal_true_completion(self):
         for evidence in (None, False, 1, "true"):
             with self.subTest(evidence=evidence):
