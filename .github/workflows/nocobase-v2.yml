@@ -17,6 +17,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Reject mutable action references
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          workflow = pathlib.Path(".github/workflows/nocobase-v2.yml")
+          refs = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", workflow.read_text(), re.M)
+          assert refs, "No action references found"
+          for ref in refs:
+              assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), f"Unpinned action: {ref}"
+          PY
       - name: Verify short bootstrap against immutable published preview
         run: |
           bash -n v2/install.sh
