@@ -120,6 +120,20 @@ jobs:
           node --check v2/update-web.js
           node --test v2/test-update-log-ui.cjs
           node --test v2/test-update-session-ui.cjs
+      - name: Disable unrelated Microsoft APT sources on CI runner
+        run: |
+          # Native validation needs Ubuntu and PGDG, not Microsoft packages.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source" ]] || continue
+            if grep -Eq 'https?://packages\.microsoft\.com/' "$source"; then
+              # Refuse to disable mixed source files containing other repositories.
+              if grep -Eo 'https?://[^[:space:]]+' "$source" | grep -Ev '^https?://packages\.microsoft\.com/' | grep -q .; then
+                echo "Mixed APT sources: $source" >&2
+                exit 1
+              fi
+              sudo mv -- "$source" "$source.disabled"
+            fi
+          done
       - name: Start native PostgreSQL 17
         run: |
           if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
