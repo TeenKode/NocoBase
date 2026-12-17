@@ -11,7 +11,7 @@ SELECT current_database() = :'snapshot'
    AND current_setting('transaction_isolation') = 'repeatable read'
    AND NOT EXISTS (SELECT FROM pg_stat_activity
                    WHERE datname = current_database() AND pid <> pg_backend_pid()
-                     AND backend_type <> 'autovacuum worker')
+                     AND backend_type IS DISTINCT FROM 'autovacuum worker')
    AND (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname IN (
             'schoolAcademicYears', 'schoolClasses', 'schoolEnrollments', 'schoolPeople'

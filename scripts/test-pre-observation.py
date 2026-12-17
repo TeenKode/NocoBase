@@ -16,6 +16,7 @@ import pre_observation as obs
 
 
 QUERY = '5' * 64
+PREVIOUS_PRE_SHA256 = 'ba886009403f4b14b5c999b57baafd1eec0792f3b6b57753dd32b2584c80a30f'
 METRICS = {'activeEnrollmentPeriods': 2, 'distinctEnrolledPeople': 2, 'groupsWithActiveEnrollments': 2,
            'activeDepartments': 1, 'scopedGroups': 2, 'scopedGroupsWithDatedHistory': 2}
 COORDINATES = {'scopeId': '9007199254740993', 'academicYearId': '9007199254740997', 'observedOn': '2026-12-31'}
@@ -161,6 +162,22 @@ class ObservationTests(unittest.TestCase):
                 obs.os, 'fsync', side_effect=[None, OSError('private path')]):
             self.refused('capture', 'receipt_published_durability_uncertain')
         self.assertEqual(json.loads(self.receipt.read_bytes())['observation'], {**COORDINATES, **METRICS})
+        self.assertEqual(list(self.private.iterdir()), [self.receipt])
+
+    def test_previous_statement_receipt_is_preserved_and_refuses_before_database(self):
+        # Represent a receipt from the actual pre-fix public statement.
+        original = json.loads(self.capture())
+        original['publicQuerySha256'] = PREVIOUS_PRE_SHA256
+        old_bytes = (json.dumps(original, sort_keys=True) + '\n').encode('ascii')
+        self.replace(old_bytes)
+        info = self.receipt.stat()
+        with patch.object(obs.pre.shutil, 'which', return_value='/usr/bin/psql'), patch.object(
+                obs.pre.subprocess, 'run') as run:
+            self.refused('verify', 'query_version_mismatch')
+            self.refused('capture', 'receipt_exists')
+        run.assert_not_called()
+        self.assertEqual(self.receipt.read_bytes(), old_bytes)
+        self.assertEqual(obs.metadata(info), obs.metadata(self.receipt.stat()))
         self.assertEqual(list(self.private.iterdir()), [self.receipt])
 
     def test_rule_hash_and_execution_use_once_read_public_sql(self):
