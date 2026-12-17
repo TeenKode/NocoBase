@@ -1,7 +1,11 @@
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import period_restore_ci as restore
+import report_snapshot_ci as reports
 
 TARGET = 'otkrytie_rehearsal_' + 'a'*16
 NAMES = ('schoolEnrollments',)
@@ -77,6 +81,41 @@ class RestoreTests(unittest.TestCase):
         for source, target in (('otkrytie', TARGET), (restore.SOURCE, restore.SOURCE), (restore.SOURCE, 'postgres')):
             with self.subTest(source=source, target=target), self.assertRaises(ValueError):
                 self.exercise(pg, source, target)
+        pg.assert_not_called()
+
+
+class ReportRestoreIdleTests(unittest.TestCase):
+    PEERS = [{'pid': 739, 'type': 'autovacuum worker', 'state': None}]
+
+    def test_wait_depends_on_actual_observed_backend(self):
+        pg = Mock(side_effect=[json.dumps(self.PEERS).encode(), b'[]'])
+        with patch.object(reports.time, 'monotonic', side_effect=[0, 1]), patch.object(
+                reports.time, 'sleep') as sleep, redirect_stdout(StringIO()) as out:
+            reports.await_restore_idle(pg, TARGET)
+        sleep.assert_called_once_with(0.1)
+        self.assertEqual(pg.call_count, 2)
+        for call in pg.call_args_list:
+            self.assertEqual(call.args[call.args.index('-d') + 1], 'postgres')
+            self.assertIn(f"WHERE datname = '{TARGET}'", call.args[-1])
+        for witness in ('739', 'autovacuum worker', '"state": null'):
+            self.assertIn(witness, out.getvalue())
+
+    def test_no_unbounded_wait_or_false_idle_when_backend_persists(self):
+        pg = Mock(return_value=json.dumps(self.PEERS).encode())
+        with patch.object(reports.time, 'monotonic', side_effect=[0, 8]), patch.object(
+                reports.time, 'sleep') as sleep, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, 'did not become idle'):
+                reports.await_restore_idle(pg, TARGET)
+        pg.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_malformed_observation_and_nonfixture_targets_fail_closed(self):
+        for raw in (b'null', b'{}', b'[{"pid":0,"type":"client backend","state":"idle"}]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                reports.observed_restore_sessions(Mock(return_value=raw), TARGET)
+        pg = Mock()
+        with self.assertRaises(ValueError):
+            reports.observed_restore_sessions(pg, restore.SOURCE)
         pg.assert_not_called()
 
 
