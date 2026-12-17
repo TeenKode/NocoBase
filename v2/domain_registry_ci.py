@@ -69,6 +69,8 @@ def exercise(call, root, *, scope_link):
            departmentId=support_department, supportKindId=support_kind, **period)
     create('schoolMealCoveragePeriods', 'Синтетический период питания', personId=student,
            departmentId=support_department, mealKindId=meal_kind, **period)
+    create('schoolReportFormVersions', 'Версия синтетической формы PRE',
+           formCode='INTERNAL-SYNTHETIC-PRE', formVersion='demo-v1')
     exercise_preschool(call, root, create, scope_link=scope_link, year=year, period=period)
     print('CORE/EDU/HR/SOC: native dated records, separate representation, class transfer, employment and support round-tripped')
 

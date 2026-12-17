@@ -12,6 +12,11 @@ import urllib.request
 from initial_login import read_login
 from update_auth import read_session, require_root
 
+REPORT_FORMS = "schoolReportFormVersions"
+# Native default roles with generic data strategies. Only this new resource
+# receives defaults; explicitly configured policies take precedence later.
+REPORT_DEFAULT_ROLES = ("admin", "member")
+
 # Stable collection names, build order, plain fields, and native many-to-one links.
 # Dates refer to the period of an actual record, rather than its creation timestamp.
 REGISTRIES = [
@@ -76,6 +81,9 @@ REGISTRIES = [
      [("person", "Воспитанник", "schoolPeople"), ("group", "Группа", "schoolPreschoolGroups")]),
     ("schoolReportPeriods", "Отчётные периоды",
      [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")], []),
+    ("schoolReportFormVersions", "Версии форм отчётности",
+     [("formCode", "Код формы", "input"), ("formVersion", "Версия формы", "input"),
+      ("catalogSha256", "SHA-256 каталога", "input")], []),
     ("schoolReportDrafts", "Черновики отчётов", [("definitionVersion", "Версия определения", "input")],
      [("period", "Период", "schoolReportPeriods"), ("scope", "Периметр", "schoolReportingScopes")]),
     ("schoolOrganizationDepartments", "Подразделения юридических лиц",
@@ -126,6 +134,19 @@ def collection(name, title, scalars, relations):
         code = next(field for field in fields if field["name"] == "code")
         code.update(allowNull=False, unique=True,
                     validators=[{"key": "r_school_code_required", "name": "required"}])
+    if name == REPORT_FORMS:
+        by_name = {field["name"]: field for field in fields}
+        for key in ("title", "formCode", "formVersion"):
+            by_name[key].update(allowNull=False, validators=[
+                {"key": f"r_school_report_{key}_required", "name": "required"},
+                {"key": f"r_school_report_{key}_nonblank", "name": "pattern", "args": {"regex": r"\S"}},
+            ])
+        # Joi treats null/empty as absent on optional native fields. A nonempty
+        # SHA must match the entire string, including the exact end.
+        by_name["catalogSha256"].update(allowNull=True, validators=[
+            {"key": "r_school_report_catalog_sha", "name": "pattern",
+             "args": {"regex": r"^[0-9a-f]{64}(?![\s\S])"}}
+        ])
     if name == "schoolWorkloadFacts":
         rate = next(field for field in fields if field["name"] == "rate")
         rate.update(type="decimal", precision=10, scale=4,
@@ -252,11 +273,43 @@ def configure_reader(api, group_id, page_id):
     api.call(f"roles/{READER_ROLE}/desktopRoutes:set", [group_id, page_id])
 
 
+def configure_report_defaults(api):
+    """Deny the new data resource under built-in generic actions by default."""
+    params = {
+        "filter": json.dumps({"name": REPORT_FORMS, "dataSourceKey": "main"}),
+        "appends": "actions", "pageSize": 2,
+    }
+
+    def lookup(role):
+        response = api.call(f"roles/{role}/resources:list", **params)
+        result = response.get("data") if isinstance(response, dict) else None
+        if (not isinstance(result, list) or len(result) > 1 or
+                any(not isinstance(row, dict) or row.get("name") != REPORT_FORMS
+                    or row.get("dataSourceKey") != "main"
+                    or not isinstance(row.get("usingActionsConfig"), bool)
+                    or not isinstance(row.get("actions"), list) for row in result)):
+            raise ValueError("Unexpected native REPORT resource permissions: " + role)
+        return result
+
+    for role in REPORT_DEFAULT_ROLES:
+        if lookup(role):
+            # Do not silently replace owner-configured permissions on reapply.
+            continue
+        api.call("roles:applyDataPermissions", {"dataSourceKey": "main", "resources": [{
+            "name": REPORT_FORMS, "usingActionsConfig": True, "actions": [],
+        }]}, filterByTk=role)
+        rows = lookup(role)
+        if len(rows) != 1 or rows[0]["usingActionsConfig"] is not True or rows[0]["actions"]:
+            raise ValueError("Native REPORT default permissions were not saved: " + role)
+
+
 def configure(api):
     for entry in REGISTRIES:
         print(f"Штатная коллекция: {entry[1]}", flush=True)
         definition = collection(*entry)
         verify_collection(definition, api.call("collections:apply", definition))
+        if entry[0] == REPORT_FORMS:
+            configure_report_defaults(api)
     targets = api.call("flowSurfaces:listNavigationTargets", {})
     catalog = targets.get("data", targets)
     if catalog["capabilities"]["multiPortal"]:

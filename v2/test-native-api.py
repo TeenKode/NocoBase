@@ -21,13 +21,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
                                     urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CA)))
 
-def call(action, *, token=None, values=None, query=None, expected=(200,), post=False, with_status=False):
+def call(action, *, token=None, values=None, query=None, expected=(200,), post=False, with_status=False, role=None):
     url = BASE + action
     if query:
         url += "?" + urllib.parse.urlencode(query)
     headers = {"Accept": "application/json", "X-Authenticator": "basic"}
     if token:
         headers["Authorization"] = "Bearer " + token
+    if role is not None:
+        headers["X-Role"] = role
     data = None
     if values is not None or post:
         headers["Content-Type"] = "application/json"

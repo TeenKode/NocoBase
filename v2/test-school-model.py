@@ -1,5 +1,7 @@
 import importlib.util
 import copy
+import re
+import json
 from unittest.mock import Mock
 from pathlib import Path
 import unittest
@@ -52,7 +54,7 @@ class ModelTests(unittest.TestCase):
 
     def test_dated_domain_types_and_distinct_representation(self):
         definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
-        self.assertEqual(len(definitions), 39)
+        self.assertEqual(len(definitions), 40)
         def field(collection, name):
             return next(f for f in definitions[collection]["fields"] if f["name"] == name)
         self.assertEqual(field("schoolRepresentationPeriods", "representative")["target"], "schoolPeople")
@@ -83,6 +85,63 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(fields["startsOn"]["interface"], "dateOnly")
             self.assertEqual(fields["endsBefore"]["interface"], "dateOnly")
             self.assertTrue(all(fields[k]["onDelete"] == "RESTRICT" for k in ("person", "department", relation)))
+
+    def test_form_version_shape_and_legacy_draft_unchanged(self):
+        definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
+        forms = definitions['schoolReportFormVersions']
+        self.assertEqual(forms['template'], 'general')
+        fields = {f['name']: f for f in forms['fields']}
+        self.assertEqual(set(fields), {'title', 'formCode', 'formVersion', 'catalogSha256'})
+        self.assertTrue(all(f['interface'] == 'input' and 'unique' not in f for f in fields.values()))
+        for key in ('title', 'formCode', 'formVersion'):
+            self.assertIs(fields[key]['allowNull'], False)
+            self.assertEqual([rule['name'] for rule in fields[key]['validators']], ['required', 'pattern'])
+        digest = fields['catalogSha256']
+        self.assertIs(digest['allowNull'], True)
+        regex = digest['validators'][0]['args']['regex']
+        self.assertIsNotNone(re.search(regex, 'a'*64))
+        for invalid in ('a'*63, 'a'*65, 'A'*64, 'g'*64, 'a'*64+'\n'):
+            self.assertIsNone(re.search(regex, invalid))
+        from report_versions_ci import OLD_DRAFT
+        self.assertEqual(definitions['schoolReportDrafts'], school.collection(*OLD_DRAFT))
+
+    def test_form_permissions_defaults_are_narrow_and_replay_preserves_existing(self):
+        resource = {'name': school.REPORT_FORMS, 'dataSourceKey': 'main',
+                    'usingActionsConfig': True, 'actions': [{'name': 'view'}]}
+        saved = {'admin': [resource.copy()], 'member': []}
+        writes = []
+
+        def api_call(action, values=None, **query):
+            if action == 'roles:applyDataPermissions':
+                self.assertEqual(query, {'filterByTk': 'member'})
+                name = query['filterByTk']
+                self.assertEqual(values, {'dataSourceKey': 'main', 'resources': [{
+                    'name': school.REPORT_FORMS, 'usingActionsConfig': True, 'actions': [],
+                }]})
+                writes.append(name)
+                saved[name] = [dict(values['resources'][0], dataSourceKey='main')]
+                return {}
+            role = action.split('/')[1]
+            self.assertEqual(action, f'roles/{role}/resources:list')
+            self.assertEqual(json.loads(query['filter']), {'name': school.REPORT_FORMS, 'dataSourceKey': 'main'})
+            self.assertEqual(query['appends'], 'actions')
+            return {'data': saved[role]}
+        api = Mock()
+        api.call.side_effect = api_call
+        school.configure_report_defaults(api)
+        school.configure_report_defaults(api)
+        self.assertEqual(writes, ['member'])
+        self.assertEqual(saved['admin'], [resource])
+
+    def test_form_permissions_default_fail_fast_on_absent_or_malformed_readback(self):
+        for result in (None, {}, {'data': 'broken'}, {'data': []},
+                       {'data': [{'name': school.REPORT_FORMS, 'dataSourceKey': 'main',
+                                  'usingActionsConfig': True, 'actions': [{'name': 'view'}]}]}):
+            with self.subTest(result=result):
+                api = Mock()
+                api.call.side_effect = [{'data': []}, {}, result]
+                with self.assertRaises(ValueError):
+                    school.configure_report_defaults(api)
 
     def test_configure_stops_before_navigation_on_invalid_evidence(self):
         api = Mock()
