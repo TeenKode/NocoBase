@@ -14,6 +14,7 @@
 - [docs/product-vision.md](docs/product-vision.md) — предметная концепция.
 - [docs/reporting-requirements.md](docs/reporting-requirements.md) — требования к отчётности; нормативные источники требуют сверки.
 - [Школьные реестры](docs/school-prototype.md) — состав прототипа.
+- [Памятка по внутренним проверкам](docs/internal-report-operator-runbook.md) — синтетическая репетиция перевода и команды для проверенной отдельной копии.
 - [docs/roadmap.md](docs/roadmap.md) — активный план.
 - [AGENTS.md](AGENTS.md) — регламент разработки.
 - [docs/history.md](docs/history.md) — история проекта и ранних выпусков.
