@@ -1,0 +1,181 @@
+{
+  "schemaVersion": 1,
+  "formCode": "INTERNAL-SYNTHETIC",
+  "formVersion": "demo-v2",
+  "inventorySha256": "e1ee795ebdd4bc2769aebaea889d4b7b781adf4bcdf5339bafc08dd6993df7cf",
+  "referencesSha256": "34a7836d7aad9af03a1a4699c8a63eb0521165761e99e5656ef88bd1e3ab3a48",
+  "cells": [
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "001",
+      "indicatorId": "toy-record-count",
+      "label": "Число записей в примере",
+      "unit": "шт.",
+      "valueType": "integer",
+      "applicability": "applicable",
+      "referenceDateRule": "Дата снимка учебного набора.",
+      "periodRule": "Один снимок, без суммирования по датам.",
+      "respondentScopeRule": "Только тестовый набор целиком.",
+      "rounding": "Без округления.",
+      "nullPolicy": "Неизвестное значение не заменяется нулём.",
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": "demo-editor",
+      "sourceFields": [
+        "toy.id"
+      ],
+      "inclusionExclusion": "Все записи с известным ID.",
+      "aggregation": "Число различных ID.",
+      "validationRuleIds": [
+        "demo-nonnegative"
+      ],
+      "implementationStatus": "verified",
+      "testCaseIds": [
+        "demo-three-records"
+      ]
+    },
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "1",
+      "indicatorId": "toy-group-count",
+      "label": "Число групп в примере",
+      "unit": "шт.",
+      "valueType": "integer",
+      "applicability": "applicable",
+      "referenceDateRule": "Дата снимка учебного набора.",
+      "periodRule": "Один снимок, без суммирования по датам.",
+      "respondentScopeRule": "Только тестовый набор целиком.",
+      "rounding": "Без округления.",
+      "nullPolicy": "Неизвестное значение не заменяется нулём.",
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": "demo-editor",
+      "sourceFields": [
+        "toy.group"
+      ],
+      "inclusionExclusion": "Только записи с известной группой.",
+      "aggregation": "Число различных групп.",
+      "validationRuleIds": [
+        "demo-nonnegative"
+      ],
+      "implementationStatus": "implemented",
+      "testCaseIds": [
+        "demo-one-group"
+      ]
+    },
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "ACTIVE",
+      "indicatorId": "toy-active-count",
+      "label": "Активные записи примера",
+      "unit": "шт.",
+      "valueType": "integer",
+      "applicability": "applicable",
+      "referenceDateRule": "Дата снимка учебного набора.",
+      "periodRule": "Один снимок, без суммирования по датам.",
+      "respondentScopeRule": "Только тестовый набор целиком.",
+      "rounding": "Без округления.",
+      "nullPolicy": "Неизвестное значение не заменяется нулём.",
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": "demo-editor",
+      "sourceFields": [
+        "toy.id",
+        "toy.active"
+      ],
+      "inclusionExclusion": "Только записи с отметкой активности.",
+      "aggregation": "Число уникальных ID в отфильтрованном наборе.",
+      "validationRuleIds": [
+        "demo-nonnegative"
+      ],
+      "implementationStatus": "implemented",
+      "testCaseIds": [
+        "demo-two-active"
+      ]
+    },
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "PLAN",
+      "indicatorId": null,
+      "label": "Плановая позиция примера",
+      "unit": null,
+      "valueType": null,
+      "applicability": "applicable",
+      "referenceDateRule": null,
+      "periodRule": null,
+      "respondentScopeRule": null,
+      "rounding": null,
+      "nullPolicy": null,
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": null,
+      "sourceFields": [],
+      "inclusionExclusion": null,
+      "aggregation": null,
+      "validationRuleIds": [],
+      "implementationStatus": "unmapped",
+      "testCaseIds": [],
+      "reason": "Ожидается второй учебный источник плановых значений."
+    },
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "OUTSIDE",
+      "indicatorId": null,
+      "label": "Дополнительная позиция второго примера",
+      "unit": null,
+      "valueType": null,
+      "applicability": "applicable",
+      "referenceDateRule": null,
+      "periodRule": null,
+      "respondentScopeRule": null,
+      "rounding": null,
+      "nullPolicy": null,
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": null,
+      "sourceFields": [],
+      "inclusionExclusion": null,
+      "aggregation": null,
+      "validationRuleIds": [],
+      "implementationStatus": "unmapped",
+      "testCaseIds": [],
+      "reason": "Позиция стала применимой, но учебный источник ещё не выбран."
+    },
+    {
+      "formCode": "INTERNAL-SYNTHETIC",
+      "formVersion": "demo-v2",
+      "section": "DEMO",
+      "columnCode": "TOY",
+      "rowCode": "CLOSED",
+      "indicatorId": null,
+      "label": "Закрытая позиция примера",
+      "unit": null,
+      "valueType": null,
+      "applicability": "closed",
+      "referenceDateRule": null,
+      "periodRule": null,
+      "respondentScopeRule": null,
+      "rounding": null,
+      "nullPolicy": null,
+      "normativeReference": "demo-spec",
+      "dataOwnerRole": null,
+      "sourceFields": [],
+      "inclusionExclusion": null,
+      "aggregation": null,
+      "validationRuleIds": [],
+      "implementationStatus": "notApplicable",
+      "testCaseIds": [],
+      "reason": "В учебном макете эта позиция закрыта для заполнения."
+    }
+  ]
+}

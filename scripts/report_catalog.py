@@ -1,6 +1,7 @@
 """Check one offline report catalog against independent, version-bound metadata."""
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +20,14 @@ CELL = ({'formCode', 'formVersion', 'indicatorId', 'label', 'valueType', 'applic
 STAGES = ('unmapped', 'mapped', 'implemented', 'verified')
 VALUE_TYPES = {'integer', 'decimal', 'boolean', 'text', 'date'}
 MAX_BYTES = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ValidatedPack:
+    cells: dict
+    references: dict
+    provenance: dict
+    summary: dict
 
 
 def fail(where, message):
@@ -151,7 +160,8 @@ def check_cell(row, inventory_row, refs, form, where):
     return status
 
 
-def coverage(catalog_path, inventory_path, references_path):
+def validate_pack(catalog_path, inventory_path, references_path):
+    """Return parsed data and the coverage summary from the same validated bytes."""
     catalog, catalog_digest = load(catalog_path)
     inventory, inventory_digest = load(inventory_path)
     refs, references_digest = load(references_path)
@@ -214,10 +224,15 @@ def coverage(catalog_path, inventory_path, references_path):
     for stage, name in enumerate(STAGES[1:], start=1):
         n = sum(counts[s] for s in STAGES[stage:])
         metrics[name] = {'numerator': n, 'denominator': denominator, 'ratio': n / denominator if denominator else None}
-    return {'formCode': form[0], 'formVersion': form[1], 'inventoryKind': provenance['kind'],
-            'catalogSha256': catalog_digest, 'inventorySha256': inventory_digest, 'referencesSha256': references_digest,
-            'basis': 'declared-catalog-status-only', 'total': len(expected), 'applicable': denominator,
-            'notApplicable': classes['notApplicable'], 'closed': classes['closed'], 'coverage': metrics}
+    summary = {'formCode': form[0], 'formVersion': form[1], 'inventoryKind': provenance['kind'],
+               'catalogSha256': catalog_digest, 'inventorySha256': inventory_digest, 'referencesSha256': references_digest,
+               'basis': 'declared-catalog-status-only', 'total': len(expected), 'applicable': denominator,
+               'notApplicable': classes['notApplicable'], 'closed': classes['closed'], 'coverage': metrics}
+    return ValidatedPack(actual, {name: refs[name] for name in INDEXES}, provenance, summary)
+
+
+def coverage(catalog_path, inventory_path, references_path):
+    return validate_pack(catalog_path, inventory_path, references_path).summary
 
 
 def main(argv=None):
