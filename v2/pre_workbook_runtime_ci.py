@@ -1,4 +1,5 @@
 """Private, fresh, native export runtime for the hosted synthetic PRE proof."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,12 @@ FAILURE_KINDS = (
     ('missing-file', (b'enoent', b'no such file or directory')),
     ('permission', (b'eacces', b'permission denied', b'operation not permitted')),
 )
+PRIVATE_PACKAGES = ('app', 'cli-v1')
+CLI = Path('node_modules/@nocobase/cli-v1/bin/index.js')
+CLI_UTIL = Path('node_modules/@nocobase/cli-v1/src/util.js')
+APP_SOURCE = Path('node_modules/@nocobase/app/src/index.ts')
+HTML = Path('node_modules/@nocobase/app/dist/client/index.html')
+HTML_TEMPLATE = HTML.with_name('index.html.tpl')
 
 
 def run(args, *, data=None, timeout=60, must_pass=True):
@@ -152,8 +159,91 @@ def listener(port):
     return run(['ss', '-H', '-ltn', f'sport = :{port}']).splitlines()
 
 
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').digest()
+
+
+def package_state(package):
+    """Fingerprint ordinary package bytes and links without following symlinks."""
+    if not package.is_dir() or package.is_symlink():
+        raise ValueError('Missing reviewed NocoBase package directory')
+    state = []
+    for part in sorted(package.rglob('*')):
+        attr = part.lstat()
+        if stat.S_ISLNK(attr.st_mode):
+            value = ('link', os.readlink(part))
+        elif stat.S_ISREG(attr.st_mode):
+            value = ('file', file_digest(part))
+        elif stat.S_ISDIR(attr.st_mode):
+            value = ('directory',)
+        else:
+            raise ValueError('Unexpected object in reviewed NocoBase package')
+        state.append((part.relative_to(package).as_posix(), stat.S_IMODE(attr.st_mode), value))
+    return tuple(state)
+
+
+def shared_source_state(code):
+    # In addition to the app and CLI trees, an older CLI hook may try to
+    # regenerate the tsx link. In this fixture its alias is separately private.
+    watched = code / 'node_modules/.bin/tsx'
+    if watched.is_symlink():
+        shim = ('link', os.readlink(watched))
+    elif watched.is_file():
+        shim = ('file', file_digest(watched))
+    elif not watched.exists():
+        shim = None
+    else:
+        raise ValueError('Unexpected shared CLI alias')
+    return (tuple(package_state(code / 'node_modules/@nocobase' / name) for name in PRIVATE_PACKAGES),
+            file_digest(code / 'package.json'), file_digest(code / 'yarn.lock'), shim)
+
+
+def readonly_link(source, destination, code):
+    resolved = source.resolve(strict=True)
+    if not resolved.is_relative_to(code) or not (resolved.is_file() or resolved.is_dir()):
+        raise ValueError('Shared NocoBase dependency link escapes the reviewed app')
+    destination.symlink_to(resolved, target_is_directory=resolved.is_dir())
+
+
+def assert_pinned_package(path, name):
+    manifest = path / 'package.json'
+    if path.is_symlink() or not path.is_dir() or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError('Missing reviewed native NocoBase package manifest')
+    observed = json.loads(manifest.read_bytes())
+    if (not isinstance(observed, dict)
+            or (observed.get('name'), observed.get('version')) != ('@nocobase/' + name, '2.2.53')):
+        raise ValueError('Unexpected pin for staged native NocoBase package')
+
+
+def assert_private_app(app, node):
+    for name in (CLI, CLI_UTIL, APP_SOURCE, HTML, HTML_TEMPLATE):
+        file = app / name
+        if (name == HTML_TEMPLATE and not file.exists() and not file.is_symlink()):
+            continue  # Stock CLI generates it next to index.html when absent.
+        if not file.is_file() or file.is_symlink():
+            raise ValueError('Writable NocoBase app file is not private')
+        info = file.lstat()
+        if (file.resolve(strict=True) != file or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_nlink != 1):
+            raise ValueError('Writable NocoBase app file is not private')
+    if (app / 'node_modules/.bin/nocobase-v1').resolve(strict=True) != app / CLI:
+        raise ValueError('Official NocoBase launcher does not resolve inside the fixture')
+    # Check the exact lookup the pinned generateAppDir() will perform, not
+    # merely that a similarly named private package is present.
+    command = [node, '-e', 'const {createRequire}=require("node:module");'
+               'process.stdout.write(createRequire(process.argv[1]).resolve("@nocobase/app/src/index.ts"))',
+               str(app / CLI_UTIL)]
+    result = subprocess.run(command, cwd=app, env=NATIVE_ENV, capture_output=True, timeout=15, check=False)
+    if result.returncode or result.stdout != os.fsencode(app / APP_SOURCE):
+        raise ValueError('Pinned NocoBase CLI did not resolve the private application package')
+
+
 def prepare_app(fixture, code):
-    """Share only the reviewed package installation; the service makes it read-only."""
+    """Keep runtime-generated app files private without opening the shared packages."""
+    fixture, code = fixture.resolve(strict=True), code.resolve(strict=True)
+    if fixture.is_relative_to(code) or code.is_relative_to(fixture):
+        raise ValueError('Native PRE fixture must not contain the reviewed app')
     app = fixture / 'app'
     app.mkdir(mode=0o700)
     (app / 'packages/plugins').mkdir(parents=True, mode=0o700)
@@ -166,15 +256,47 @@ def prepare_app(fixture, code):
             raise ValueError('Missing reviewed NocoBase app file')
         shutil.copyfile(source, app / name)
     modules = code / 'node_modules'
-    if modules.is_symlink() or not modules.is_dir():
+    if any(not path.is_dir() or path.resolve(strict=True) != path
+           for path in (modules, modules / '@nocobase', modules / '.bin')):
         raise ValueError('Missing reviewed NocoBase dependencies')
-    (app / 'node_modules').symlink_to(modules, target_is_directory=True)
     package = json.loads((app / 'package.json').read_bytes())
     plugin_name = '@nocobase/plugin-action-export'
     plugin = json.loads((modules / plugin_name / 'package.json').read_bytes())
     if (package['dependencies']['@nocobase/app'] != '2.2.53'
             or (plugin['name'], plugin['version'], plugin['nocobase']['editionLevel']) != (plugin_name, '2.2.53', 0)):
         raise ValueError('Expected pinned Community exporter')
+    private_modules = app / 'node_modules'
+    private_modules.mkdir(mode=0o700)
+    for part in modules.iterdir():
+        if part.name not in ('@nocobase', '.bin'):
+            readonly_link(part, private_modules / part.name, code)
+    scope = private_modules / '@nocobase'
+    scope.mkdir(mode=0o700)
+    for part in (modules / '@nocobase').iterdir():
+        dest = scope / part.name
+        if part.name in PRIVATE_PACKAGES:
+            assert_pinned_package(part, part.name)
+            before = package_state(part)
+            shutil.copytree(part, dest, symlinks=True)
+            if package_state(dest) != before:
+                raise ValueError('Private NocoBase package bytes or links do not match the pin')
+        else:
+            readonly_link(part, dest, code)
+    bins = private_modules / '.bin'
+    bins.mkdir(mode=0o700)
+    for part in (modules / '.bin').iterdir():
+        if part.resolve(strict=True) == code / CLI:
+            (bins / part.name).symlink_to('../@nocobase/cli-v1/bin/index.js')
+        else:
+            readonly_link(part, bins / part.name, code)
+    # The two stock packages contain relative bin links to each other and
+    # to shared dependencies. They may not lead to any other location.
+    for name in PRIVATE_PACKAGES:
+        for part in (scope / name).rglob('*'):
+            if part.is_symlink():
+                resolved = part.resolve(strict=True)
+                if not (resolved.is_relative_to(private_modules) or resolved.is_relative_to(code)):
+                    raise ValueError('Private NocoBase package link escapes the fixture and reviewed app')
     return app
 
 
@@ -227,7 +349,20 @@ def verify(code, rows):
     login = ('PreWorkbookCI', secrets.token_hex(32))
     fixture = parent / 'pre-workbook'
     fixture.mkdir(mode=0o700)
-    app = prepare_app(fixture, code)
+    source_state = shared_source_state(code)
+
+    def assert_unchanged_source():
+        if shared_source_state(code) != source_state:
+            raise ValueError('Shared NocoBase package or launcher changed during the PRE workbook rehearsal')
+
+    try:
+        app = prepare_app(fixture, code)
+        node = shutil.which('node')
+        if not node or not Path(node).is_absolute():
+            raise ValueError('Missing pinned native PRE Node executable')
+        assert_private_app(app, node)
+    finally:
+        assert_unchanged_source()
     runtime, storage, home, temporary = (fixture / name for name in ('runtime.env', 'storage', 'home', 'tmp'))
     for directory in (storage, home, temporary):
         directory.mkdir(mode=0o700)
@@ -243,7 +378,7 @@ def verify(code, rows):
                'APP_ENV': 'production', 'APP_HOST': '127.0.0.1', 'APP_PORT': str(PORT), 'CI': 'true'}
     pending = set()
 
-    def launch(label, args, *, server=False, first=False):
+    def launch_unit(label, args, *, server=False, first=False):
         executable = shutil.which(args[0], path=environ['PATH'])
         if not executable or not Path(executable).is_absolute():
             raise ValueError('Missing pinned native PRE executable')
@@ -298,6 +433,13 @@ def verify(code, rows):
             unit_data = b''
         raise ValueError(launch_failure(label, status, output, kind, private, unit_data))
 
+    def launch(*args, **options):
+        assert_unchanged_source()
+        try:
+            launch_unit(*args, **options)
+        finally:
+            assert_unchanged_source()
+
     owned_role = owned_db = server_started = False
     try:
         postgres('psql', '-Xqw', '-h', '/var/run/postgresql', '-p', '5432', '-v', 'ON_ERROR_STOP=1', '-d', 'postgres',
@@ -324,9 +466,12 @@ def verify(code, rows):
         exercise_runtime(workbook.Native(PORT), login, rows, storage,
                          lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
     finally:
-        if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
-            raise ValueError('Native PRE workbook fixture stop unverified; synthetic database retained')
-        if owned_db:
-            postgres('dropdb', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
-        if owned_role:
-            postgres('dropuser', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+        try:
+            if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
+                raise ValueError('Native PRE workbook fixture stop unverified; synthetic database retained')
+            if owned_db:
+                postgres('dropdb', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+            if owned_role:
+                postgres('dropuser', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+        finally:
+            assert_unchanged_source()

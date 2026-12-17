@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -283,6 +284,96 @@ class HostedDiagnostics(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime.stop_fixture_unit('postgresql.service')
             run.assert_not_called()
+
+
+class PrivateLauncherStaging(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.code = self.root / 'code'
+        self.code.mkdir()
+        self.fixture = self.root / 'fixture'
+        self.fixture.mkdir()
+
+        def file(relative, content):
+            path = self.code / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding='utf-8')
+            return path
+
+        file('package.json', '{"dependencies":{"@nocobase/app":"2.2.53"}}')
+        for name in ('yarn.lock', 'tsconfig.json', 'tsconfig.server.json'):
+            file(name, '{}')
+        file(runtime.CLI, 'process.exit(0)')
+        file(runtime.CLI_UTIL, 'const synthetic = true')
+        file(runtime.APP_SOURCE, 'const synthetic = true')
+        for package in runtime.PRIVATE_PACKAGES:
+            file(f'node_modules/@nocobase/{package}/package.json',
+                 json.dumps({'name': '@nocobase/' + package, 'version': '2.2.53'}))
+        file(runtime.HTML, '<html>stock synthetic title</html>')
+        file(runtime.HTML_TEMPLATE, '<html>stock synthetic template</html>')
+        file('node_modules/@nocobase/plugin-action-export/package.json',
+             '{"name":"@nocobase/plugin-action-export","version":"2.2.53","nocobase":{"editionLevel":0}}')
+        file('node_modules/tsx/dist/cli.mjs', 'const readOnly = true')
+        bins = self.code / 'node_modules/.bin'
+        bins.mkdir()
+        (bins / 'nocobase-v1').symlink_to('../@nocobase/cli-v1/bin/index.js')
+        (bins / 'tsx').symlink_to('../tsx/dist/cli.mjs')
+        self.node = shutil.which('node')
+        self.assertIsNotNone(self.node)
+
+    def test_private_exact_package_copies_and_read_only_borrowed_links(self):
+        before = runtime.shared_source_state(self.code)
+        app = runtime.prepare_app(self.fixture, self.code)
+        runtime.assert_private_app(app, self.node)
+        self.assertEqual((app / 'node_modules/.bin/nocobase-v1').resolve(), app / runtime.CLI)
+        for package in runtime.PRIVATE_PACKAGES:
+            path = Path('node_modules/@nocobase') / package
+            self.assertEqual(runtime.package_state(app / path), runtime.package_state(self.code / path))
+        self.assertEqual((app / 'node_modules/@nocobase/plugin-action-export').resolve(),
+                         self.code / 'node_modules/@nocobase/plugin-action-export')
+        self.assertEqual((app / 'node_modules/.bin/tsx').resolve(), self.code / 'node_modules/tsx/dist/cli.mjs')
+        (app / runtime.HTML).write_text('<html>private rendered title</html>', encoding='utf-8')
+        self.assertEqual(runtime.shared_source_state(self.code), before)
+
+    def test_shared_link_escape_and_writable_app_alias_are_refused(self):
+        escaped = self.code / 'node_modules/escape'
+        escaped.symlink_to(self.fixture)
+        with self.assertRaisesRegex(ValueError, 'dependency link escapes'):
+            runtime.prepare_app(self.fixture, self.code)
+        escaped.unlink()
+        other = self.root / 'other'
+        other.mkdir()
+        app = runtime.prepare_app(other, self.code)
+        (app / runtime.HTML).unlink()
+        (app / runtime.HTML).symlink_to(self.code / runtime.HTML)
+        with self.assertRaisesRegex(ValueError, 'not private'):
+            runtime.assert_private_app(app, self.node)
+
+    def test_nearest_package_shadow_cannot_redirect_the_real_launcher(self):
+        app = runtime.prepare_app(self.fixture, self.code)
+        shadow = (app / runtime.CLI_UTIL).parent / 'node_modules/@nocobase/app/src'
+        shadow.mkdir(parents=True)
+        (shadow / 'index.ts').write_text('const ignored = true', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'did not resolve the private application'):
+            runtime.assert_private_app(app, self.node)
+
+    def test_source_pin_and_writable_hardlink_are_refused(self):
+        manifest = self.code / 'node_modules/@nocobase/cli-v1/package.json'
+        original = manifest.read_bytes()
+        manifest.write_text('{"name":"@nocobase/cli-v1","version":"2.2.54"}', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Unexpected pin'):
+            runtime.prepare_app(self.fixture, self.code)
+        manifest.write_bytes(original)
+        other = self.root / 'hardlink-check'
+        other.mkdir()
+        app = runtime.prepare_app(other, self.code)
+        (app / runtime.HTML).unlink()
+        os.link(self.code / runtime.HTML, app / runtime.HTML)
+        self.assertEqual((app / runtime.HTML).resolve(), app / runtime.HTML)
+        with self.assertRaisesRegex(ValueError, 'not private'):
+            runtime.assert_private_app(app, self.node)
 
 
 if __name__ == '__main__':
