@@ -211,6 +211,14 @@
       "sensitivity": "internal",
       "access": "root-only"
     },
+    "schoolReportFormVersions": {
+      "module": "REPORT",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Отдельно версионируемый каталог показателей",
+      "qualityRule": "Не считать указание версии и хеша подтверждением расчёта или утверждения",
+      "sensitivity": "internal",
+      "access": "root-only"
+    },
     "schoolReportDrafts": {
       "module": "REPORT",
       "proposedOwner": "reporting",

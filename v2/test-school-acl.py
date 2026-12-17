@@ -52,6 +52,8 @@ def check():
     domain_race_ci.exercise(call, root)
     import backup_acl_ci
     backup_acl_ci.exercise(call, root, reader)
+    import report_versions_ci
+    report_versions_ci.exercise(call, root)
     import school_acl_inventory_ci
     model_spec = importlib.util.spec_from_file_location("school_model_ci", Path(__file__).with_name("school-model.py"))
     model = importlib.util.module_from_spec(model_spec)
