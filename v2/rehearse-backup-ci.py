@@ -312,10 +312,13 @@ def main():
                         check_catalog=check_catalog, snapshot=table_snapshot)
                     period_restore_ci.verify_report_restored(pg, source, target)
                     import edu_class_ci
+                    import hr_assignment_ci
                     import pre_as_of_ci
                     before_schema, before_inventory = schema(target), inventory(target, work)
                     pre_as_of_ci.verify_restored(pg, target)
                     edu_class_ci.verify_restored(pg, target)
+                    hr_assignment_ci.verify_restored(pg, target)
+                    hr_assignment_ci.verify_masked_backend(pg, target)
                     if schema(target) != before_schema or inventory(target, work) != before_inventory:
                         raise ValueError("School read-only commands changed restored snapshot")
 
