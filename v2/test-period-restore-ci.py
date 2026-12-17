@@ -25,11 +25,15 @@ class RestoreTests(unittest.TestCase):
             self.assertIn(db, (restore.SOURCE, TARGET))
             if sql == 'catalog': return state['source' if db == restore.SOURCE else 'target']
             if sql == 'rows': return state['rows']
-            self.assertEqual((db, sql), (TARGET, restore.BAD_UPDATE))
+            self.assertEqual(db, TARGET)
+            self.assertIn(sql, (restore.BAD_UPDATE, *restore.BAD_LINKS))
+            if mode == 'accepted_link' and sql == restore.BAD_LINKS[-1]: return b''
             if mode == 'accepted': return b''
             if mode == 'changed_rows': state['rows'] = b'mutated'
             if mode == 'changed_source': state['source'] = b'2|schoolEnrollments|t|CHECK (period)'
             err = b'ERROR:  23514: violates check constraint "ck_school_period"'
+            if sql in restore.BAD_LINKS and mode != 'wrong_link':
+                err = b'ERROR:  23514: violates check constraint "ck_school_distinct_people"'
             if mode == 'wrong_state': err = b'ERROR:  42P01: "ck_school_period"'
             if mode == 'wrong_constraint': err = b'ERROR:  23514: "other"'
             raise subprocess.CalledProcessError(1, args, stderr=err)
@@ -49,7 +53,7 @@ class RestoreTests(unittest.TestCase):
                 self.exercise(self.fake(mode))
 
     def test_requires_precise_rejection(self):
-        for mode in ('accepted', 'wrong_state', 'wrong_constraint'):
+        for mode in ('accepted', 'wrong_state', 'wrong_constraint', 'wrong_link', 'accepted_link'):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.exercise(self.fake(mode))
 

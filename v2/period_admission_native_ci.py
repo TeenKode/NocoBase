@@ -9,7 +9,7 @@ import time
 
 from domain_period_inventory import PERIOD_TABLES, validate_inventory
 from period_migration_admission import HERE, PSQL, SENTINEL, scoped_sql
-from period_migration_ci import CATALOG, check_catalog, table_snapshot
+from period_migration_ci import DOMAIN_CATALOG as CATALOG, DOMAIN_CHECKS, PEOPLE_LINKS, check_catalog, table_snapshot
 
 TARGET = ['sudo', '-n', *PSQL]
 ADMIN = TARGET[:-1] + ['--dbname=postgres']
@@ -34,6 +34,19 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def fixture_sql():
+    setup = ['SET ROLE otkrytie;']
+    for name in PERIOD_TABLES:
+        other = dict(PEOPLE_LINKS).get(name)
+        fields = f', "personId" bigint, "{other}" bigint' if other else ''
+        ids = ', 101, 102' if other else ''
+        empty = ', NULL, NULL' if other else ''
+        setup.extend([f'CREATE TABLE public."{name}" ("startsOn" date, "endsBefore" date{fields});',
+                      f"""INSERT INTO public."{name}" VALUES (DATE '2026-09-01', DATE '2027-01-11'{ids}),
+                          (NULL, NULL{empty});"""])
+    return '\n'.join(setup)
+
+
 def exercise():
     require(os.environ.get('GITHUB_ACTIONS') == 'true'
             and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
@@ -50,11 +63,7 @@ def exercise():
         role_created = True
         run("CREATE DATABASE otkrytie OWNER otkrytie TEMPLATE template0 ENCODING 'UTF8';", admin=True)
         db_created = True
-        setup = ['SET ROLE otkrytie;']
-        for name in PERIOD_TABLES:
-            setup.extend([f'CREATE TABLE public."{name}" ("startsOn" date, "endsBefore" date);',
-                          f"""INSERT INTO public."{name}" VALUES (DATE '2026-09-01', DATE '2027-01-11'), (NULL, NULL);"""])
-        run('\n'.join(setup))
+        run(fixture_sql())
         baseline = table_snapshot(run)
         empty = run(CATALOG)
         check_catalog(empty, ())
@@ -115,14 +124,27 @@ def exercise():
                     client.wait(timeout=5)
                     raise
         unchanged()
+        # A bad legacy link in the last table must roll back ALL newly
+        # installed constraints, not clean the old row or leave partial DDL.
+        run('SET ROLE otkrytie; UPDATE public."schoolRepresentationPeriods" '
+            'SET "representativeId"="personId" WHERE "personId"=101;')
+        invalid = table_snapshot(run)
+        require(invalid != baseline, 'Missing invalid synthetic link')
+        run(apply, expected='ck_school_distinct_people')
+        require(run(CATALOG) == empty and table_snapshot(run) == invalid,
+                'Invalid link was modified or left partial DDL')
+        # Only this known synthetic test row is put back by the harness.
+        run('SET ROLE otkrytie; UPDATE public."schoolRepresentationPeriods" '
+            'SET "representativeId"=102 WHERE "personId"=101;')
+        unchanged()
         require(run(apply) == SENTINEL, 'Missing apply sentinel')
         installed = run(CATALOG)
-        check_catalog(installed, PERIOD_TABLES)
+        check_catalog(installed, DOMAIN_CHECKS)
         for sql in (verify, apply, verify):
             require(run(sql) == SENTINEL, 'Missing repeat/verification sentinel')
             require(run(CATALOG) == installed and table_snapshot(run) == baseline,
                     'Admission changed records or constraint identities')
-        print(f'Offline admission SQL: {len(PERIOD_TABLES)} checks; exact refusal and repeat verified')
+        print(f'Offline admission SQL: {len(DOMAIN_CHECKS)} checks; exact refusal and repeat verified')
     finally:
         if db_created:
             run('DROP DATABASE otkrytie;', admin=True)

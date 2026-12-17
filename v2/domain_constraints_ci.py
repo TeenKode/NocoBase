@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from domain_period_inventory import PERIOD_TABLES, validate_inventory
 import period_migration_ci
+from school_period_migration import school_checks_sql
 
 SOURCE = 'otkrytie_v2_ci'
 TARGET_PATTERN = re.compile(r'otkrytie_constraints_[0-9a-f]{16}')
@@ -17,7 +18,6 @@ TABLES = PERIOD_TABLES
 MIGRATION = '\n'.join([
     'BEGIN;', "SET LOCAL lock_timeout = '10s';", 'SET LOCAL ROLE otkrytie_v2_ci;',
     'CREATE EXTENSION IF NOT EXISTS btree_gist;',
-    'ALTER TABLE public."schoolRepresentationPeriods" ADD CONSTRAINT ck_school_distinct_people CHECK ("personId" <> "representativeId");',
     'ALTER TABLE public."schoolWorkloadFacts" ADD CONSTRAINT ck_school_workload_nonnegative CHECK (rate >= 0 AND "minutesPerWeek" >= 0);',
     'ALTER TABLE public."schoolPersonExternalIds" ADD CONSTRAINT ex_school_external_period EXCLUDE USING gist ("sourceId" WITH =, "externalId" WITH =, daterange("startsOn", "endsBefore", \'[)\') WITH &&) WHERE ("sourceId" IS NOT NULL AND "externalId" IS NOT NULL AND "startsOn" IS NOT NULL);',
     'COMMIT;',
@@ -141,10 +141,8 @@ AND c.contype='c' AND c.convalidated ORDER BY t.relname;""").decode('ascii').spl
     tested = []
     for name in TABLES:
         count = int(run_pg(db, f'SELECT count(*) FROM public."{name}";'))
-        if count < 0:
-            raise ValueError('Invalid fixture count')
-        if not count:
-            continue
+        if count < 1:
+            raise ValueError('Missing populated period fixture: ' + name)
         # All names come from the fixed audited inventory. Both dates are
         # specified, even if the existing synthetic record has unknown dates.
         for end in ('2028-01-01', '2027-12-31'):
@@ -153,9 +151,46 @@ UPDATE public."{name}" SET "startsOn"=DATE '2028-01-01', "endsBefore"=DATE '{end
 WHERE id=(SELECT id FROM public."{name}" ORDER BY id LIMIT 1);
 ROLLBACK;""", expected=('23514', 'ck_school_period'))
         tested.append(name)
-    if 'schoolEnrollments' not in tested:
-        raise ValueError('Missing populated enrollment fixture')
-    print(f'CORE/EDU/HR: {len(rows)} validated period constraints; rejected equal/reversed dates on {len(tested)} populated tables')
+    print(f'CORE/EDU/HR/SOC/PRE/REPORT: {len(rows)} validated period constraints; '
+          f'rejected equal/reversed dates on all {len(tested)} dated tables')
+
+
+def verify_people_upgrade(run):
+    """Upgrade an existing 21-CHECK clone; reject untrusted same-name DDL."""
+    catalog = period_migration_ci.DOMAIN_CATALOG
+    baseline = period_migration_ci.table_snapshot(run)
+    old = run(catalog)
+    period_migration_ci.check_catalog(old, PERIOD_TABLES)
+    refusal = ('P0001', 'ck_school_distinct_people')
+    apply = school_checks_sql(ci_role=True)
+    verify = school_checks_sql(ci_role=True, verify_only=True)
+    run(verify, expected=refusal)
+    if run(catalog) != old:
+        raise ValueError('Verify-only installed missing person checks')
+    # The second table conflicts after the first would have been migrated.
+    alter = 'SET ROLE otkrytie_v2_ci; ALTER TABLE public."schoolRepresentationPeriods" '
+    run(alter + 'ADD CONSTRAINT ck_school_distinct_people CHECK (true);')
+    conflict = run(catalog)
+    run(apply, expected=refusal)
+    if run(catalog) != conflict or period_migration_ci.table_snapshot(run) != baseline:
+        raise ValueError('Conflicting person check left partial changes')
+    run(alter + 'DROP CONSTRAINT ck_school_distinct_people;')
+    if run(catalog) != old:
+        raise ValueError('Legacy period checks changed')
+    run(apply)
+    installed = run(catalog)
+    period_migration_ci.check_catalog(installed, period_migration_ci.DOMAIN_CHECKS)
+    if not set(old.splitlines()).issubset(installed.splitlines()):
+        raise ValueError('Person migration replaced legacy constraints')
+    for sql in (verify, apply, verify):
+        run(sql)
+        if run(catalog) != installed or period_migration_ci.table_snapshot(run) != baseline:
+            raise ValueError('Person migration changed data or CHECK identity')
+    for sql in period_migration_ci.BAD_LINKS:
+        run(sql, expected=('23514', 'ck_school_distinct_people'))
+    if run(catalog) != installed or period_migration_ci.table_snapshot(run) != baseline:
+        raise ValueError('Rejected self-link changed a record or constraint')
+    print('CORE-02: existing period checks preserved; self-relationship and self-representation rejected')
 
 
 def exercise():
@@ -170,9 +205,9 @@ def exercise():
     admin('createdb', '--template=' + SOURCE, '--owner=' + SOURCE, db)
     try:
         period_migration_ci.exercise(lambda sql, expected=None: run_pg(db, sql, expected=expected))
+        verify_people_upgrade(lambda sql, expected=None: run_pg(db, sql, expected=expected))
         run_pg(db, MIGRATION)
         verify_period_constraints(db)
-        run_pg(db, '''SET ROLE otkrytie_v2_ci; UPDATE public."schoolRepresentationPeriods" SET "representativeId"="personId" WHERE title='Отдельное представительство';''', expected=('23514', 'ck_school_distinct_people'))
         run_pg(db, '''SET ROLE otkrytie_v2_ci; UPDATE public."schoolWorkloadFacts" SET rate=-1 WHERE title='Нагрузка 0,5 ставки';''', expected=('23514', 'ck_school_workload_nonnegative'))
         run_pg(db, 'SET ROLE otkrytie_v2_ci; ' + external_insert('2026-10-01', '2026-11-01', 4), expected=('23P01', 'ex_school_external_period'))
         if run_pg(db, 'SET ROLE otkrytie_v2_ci; ' + external_insert('2027-09-01', '2027-10-01', 1)) != b'INSERTED':

@@ -1,26 +1,41 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import school_acl_inventory_ci as inventory
 
 
 class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("builtins.print"))
+
     def test_full_inventory_with_real_ids_and_scoped_exception(self):
         calls = []
         def call(action, **kwargs):
             calls.append((action, kwargs))
             if kwargs['token'] == 'root':
                 if action.endswith(':list'):
-                    return [] if action.startswith('schoolEmpty:') else [{'id': '42'}]
+                    return [{'id': '42'}]
                 return {'id': '42', 'title': 'Synthetic'}
             self.assertEqual(kwargs['expected'], (401, 403))
-        inventory.exercise(call, 'root', 'reader', [('schoolSites',), ('schoolPeople',), ('schoolEmpty',)])
+        inventory.exercise(call, 'root', 'reader', [('schoolSites',), ('schoolPeople',), ('schoolReportDrafts',)])
         denied = [(a, k) for a, k in calls if k['token'] != 'root']
         self.assertFalse(any(a in ('schoolSites:list', 'schoolSites:get') and k['token'] == 'reader' for a, k in denied))
         for action in ('create', 'update', 'destroy', 'export'):
             self.assertTrue(any(a == 'schoolSites:' + action and k['token'] == 'reader' for a, k in denied))
         self.assertEqual(sum(a == 'schoolPeople:get' and k['token'] != 'root' for a, k in calls), 2)
         self.assertTrue(all(k['query']['filterByTk'] == '42' for a, k in denied if a.endswith((':get', ':update', ':destroy'))))
-        self.assertFalse(any(a.startswith('schoolEmpty:') and a.endswith((':get', ':update', ':destroy')) for a, k in denied))
+        for verb in ('get', 'update', 'destroy'):
+            self.assertEqual(sum(a == 'schoolReportDrafts:' + verb for a, _ in denied), 2)
+
+    def test_unpopulated_collection_cannot_pass_direct_id_gate(self):
+        def call(action, **kwargs):
+            if kwargs['token'] == 'root':
+                if action == 'schoolSites:list':
+                    return [{'id': '42'}]
+                if action == 'schoolSites:get':
+                    return {'id': '42'}
+                return []
+        with self.assertRaisesRegex(ValueError, 'Missing direct ID fixture for schoolReportDrafts'):
+            inventory.exercise(call, 'root', 'reader', [('schoolSites',), ('schoolReportDrafts',)])
 
     def test_invalid_inventory(self):
         for rows in ([], [('schoolPeople',)], [('schoolSites',), ('schoolSites',)], [('schoolSites',), ('../../x',)]):

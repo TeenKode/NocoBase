@@ -305,11 +305,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".otkrytie-rehearsal-", dir="/root") as directory:
             work = Path(directory)
             if args:
-                from domain_period_inventory import PERIOD_TABLES
-                from period_migration_ci import CATALOG, check_catalog, table_snapshot
+                from period_migration_ci import DOMAIN_CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
                 rehearsal(work, source=period_restore_ci.SOURCE,
                           verify_restored=lambda source, target: period_restore_ci.verify_restored(
-                              pg, source, target, names=PERIOD_TABLES, catalog_query=CATALOG,
+                              pg, source, target, names=DOMAIN_CHECKS, catalog_query=DOMAIN_CATALOG,
                               check_catalog=check_catalog, snapshot=table_snapshot))
                 print("Verified offline restore of school lifecycle clone", flush=True)
                 return

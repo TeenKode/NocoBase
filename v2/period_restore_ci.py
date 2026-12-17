@@ -1,11 +1,13 @@
 """CI-only postconditions for restoring school period constraints.
 
 The existing offline rehearsal checks all schema/rows/sequences. This helper
-adds definition equality (not OID equality across databases) and a precise
-rejected mutation on the newly restored fixture, never on the source.
+adds definition equality (not OID equality across databases) and precise
+rejected mutations on the newly restored fixture, never on the source.
 """
 import re
 import subprocess
+
+from period_migration_ci import BAD_LINKS
 
 BASE_SOURCE = 'otkrytie_v2_ci'
 SOURCE = 'otkrytie_v2_period_lifecycle'
@@ -44,17 +46,20 @@ def verify_restored(pg, source, restored, *, names, catalog_query, check_catalog
         raise ValueError('Restored CHECK definitions differ')
     before = snapshot(lambda sql: query(restored, sql))
     # No generic nonzero status or missing table counts as constraint evidence.
-    try:
-        query(restored, BAD_UPDATE)
-    except subprocess.CalledProcessError as error:
-        if (error.returncode == 0 or not isinstance(error.stderr, bytes)
-                or not re.search(rb'ERROR:\s+23514:', error.stderr)
-                or b'"ck_school_period"' not in error.stderr):
-            raise ValueError('Expected exact restored period constraint rejection') from None
-    else:
-        raise ValueError('Restored database accepted invalid period')
+    checks = [(BAD_UPDATE, b'"ck_school_period"')]
+    checks.extend((sql, b'"ck_school_distinct_people"') for sql in BAD_LINKS)
+    for sql, constraint in checks:
+        try:
+            query(restored, sql)
+        except subprocess.CalledProcessError as error:
+            if (error.returncode == 0 or not isinstance(error.stderr, bytes)
+                    or not re.search(rb'ERROR:\s+23514:', error.stderr)
+                    or constraint not in error.stderr):
+                raise ValueError('Expected exact restored school constraint rejection') from None
+        else:
+            raise ValueError('Restored database accepted invalid period or self-link')
     if (query(restored, catalog_query) != target_catalog
             or snapshot(lambda sql: query(restored, sql)) != before
             or query(source, catalog_query) != source_catalog):
         raise ValueError('Restored period check changed evidence')
-    print('CORE/EDU/HR/SOC: offline restore preserved CHECK definitions and rejected invalid period')
+    print('CORE/EDU/HR/SOC: offline restore preserved CHECK definitions and rejected invalid period and self-links')

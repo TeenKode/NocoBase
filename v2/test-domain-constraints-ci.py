@@ -5,6 +5,9 @@ import domain_constraints_ci as c
 
 
 class ConstraintFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("builtins.print"))
+
     def test_target_refuses_source_and_untrusted_names(self):
         for name in (c.SOURCE, 'postgres', 'otkrytie', 'otkrytie_constraints_bad', None):
             with self.assertRaises(ValueError): c.target_name(name)
@@ -39,20 +42,29 @@ class ConstraintFixtureTests(unittest.TestCase):
             if 'pg_constraint' in sql:
                 return names
             if 'SELECT count(*)' in sql:
-                return b'1' if '"schoolEnrollments"' in sql else b'0'
+                return b'1'
             self.assertEqual(expected, ('23514', 'ck_school_period'))
             self.assertIn('ROLLBACK;', sql)
             return b''
         with patch.object(c, 'run_pg', side_effect=query) as run:
             c.verify_period_constraints(db)
             rejections = [x for x in run.call_args_list if x.kwargs.get('expected')]
-            self.assertEqual(len(rejections), 2)
+            self.assertEqual(len(rejections), 2 * len(c.TABLES))
+            for name in c.TABLES:
+                checks = [item.args[1] for item in rejections if f'UPDATE public."{name}"' in item.args[1]]
+                self.assertEqual(len(checks), 2)
+                self.assertIn("DATE '2027-12-31'", checks[1])
         with patch.object(c, 'run_pg', return_value=b''):
             with self.assertRaisesRegex(ValueError, 'period constraint'):
                 c.verify_period_constraints(db)
-        with patch.object(c, 'run_pg', side_effect=[names] + [b'0']*len(c.TABLES)):
-            with self.assertRaisesRegex(ValueError, 'enrollment fixture'):
-                c.verify_period_constraints(db)
+        for missing in ('schoolPreschoolEnrollments', 'schoolReportPeriods', 'schoolPersonRoles'):
+            def incomplete(db, sql, *, expected=None):
+                if 'SELECT count(*)' in sql and f'"{missing}"' in sql:
+                    return b'0'
+                return query(db, sql, expected=expected)
+            with self.subTest(name=missing), patch.object(c, 'run_pg', side_effect=incomplete):
+                with self.assertRaisesRegex(ValueError, 'Missing populated period fixture: ' + missing):
+                    c.verify_period_constraints(db)
 
     def test_nonfixture_host_refused(self):
         with patch.dict(c.os.environ, {'GITHUB_ACTIONS': 'false'}), patch.object(c, 'admin') as admin:

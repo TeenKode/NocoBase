@@ -1,8 +1,12 @@
 """Synthetic native API round trips for dated CORE/EDU/HR relationships."""
+from datetime import date, timedelta
 from decimal import Decimal
+import json
+
+from core_registry_ci import key
 
 
-def exercise(call, root):
+def exercise(call, root, *, scope_link):
     def create(collection, title, **fields):
         row = call(collection + ':create', token=root, values={'title': title, **fields}, expected=(200, 201))
         record_id = str(row['id'])
@@ -65,4 +69,68 @@ def exercise(call, root):
            departmentId=support_department, supportKindId=support_kind, **period)
     create('schoolMealCoveragePeriods', 'Синтетический период питания', personId=student,
            departmentId=support_department, mealKindId=meal_kind, **period)
+    exercise_preschool(call, root, create, scope_link=scope_link, year=year, period=period)
     print('CORE/EDU/HR/SOC: native dated records, separate representation, class transfer, employment and support round-tripped')
+
+
+def exercise_preschool(call, root, create, *, scope_link, year, period):
+    """Exercise a synthetic internal cut, not a statutory report calculation."""
+    department = str(scope_link['departmentId'])
+    scope = str(scope_link['scopeId'])
+    old = create('schoolPreschoolGroups', 'Синтетическая группа А', yearId=year, departmentId=department)
+    new = create('schoolPreschoolGroups', 'Синтетическая группа Б', yearId=year, departmentId=department)
+    outside = create('departments', 'Другое синтетическое подразделение')
+    other = create('schoolPreschoolGroups', 'Группа вне периметра', yearId=year, departmentId=outside)
+    child = create('schoolPeople', 'Воспитанник PRE')
+    namesake = create('schoolPeople', 'Воспитанник PRE')
+    third = create('schoolPeople', 'Воспитанник вне периметра')
+    if len({child, namesake, third}) != 3 or len({old, new, other}) != 3:
+        raise ValueError('Synthetic people or groups lost their distinct identities')
+
+    previous = create('schoolPreschoolEnrollments', 'До перевода', personId=child, groupId=old,
+                      startsOn=period['startsOn'], endsBefore='2026-12-31')
+    current = create('schoolPreschoolEnrollments', 'После перевода', personId=child, groupId=new,
+                     startsOn='2026-12-31', endsBefore=period['endsBefore'])
+    continuous = create('schoolPreschoolEnrollments', 'Без перевода', personId=namesake, groupId=old, **period)
+    create('schoolPreschoolEnrollments', 'В другом подразделении', personId=third, groupId=other, **period)
+    report = create('schoolReportPeriods', 'Декабрь PRE', startsOn='2026-12-01', endsBefore='2027-01-01')
+    draft = create('schoolReportDrafts', 'Синтетический срез PRE', periodId=report,
+                   scopeId=scope, definitionVersion='synthetic-preschool-v1')
+    # Resolve the stored references, not a site name or the record creation time.
+    saved = call('schoolReportDrafts:get', token=root, query={'filterByTk': draft})
+    if str(saved['scopeId']) != scope or str(saved['periodId']) != report:
+        raise ValueError('Unexpected report scope or period')
+    interval = call('schoolReportPeriods:get', token=root, query={'filterByTk': str(saved['periodId'])})
+    as_of = date.fromisoformat(interval['endsBefore']) - timedelta(days=1)
+    if not (key(interval) == report and as_of.isoformat() == '2026-12-31' and
+            interval['startsOn'] <= as_of.isoformat() and
+            scope_link['startsOn'] <= as_of.isoformat() < scope_link['endsBefore']):
+        raise ValueError('Report date outside the synthetic reporting scope')
+
+    def rows(collection, **filters):
+        result = call(collection + ':list', token=root, query={'filter': json.dumps(filters), 'pageSize': 200})
+        if not isinstance(result, list) or len(result) >= 200:
+            raise ValueError('Incomplete preschool fixture')
+        return result
+
+    groups = rows('schoolPreschoolGroups', yearId=year, departmentId=department)
+    if sorted(key(group) for group in groups) != sorted([old, new]):
+        raise ValueError('Unexpected groups in the synthetic reporting scope')
+    for day, expected in (
+        ('2026-08-31', []),
+        (period['startsOn'], [(previous, child, old), (continuous, namesake, old)]),
+        ((as_of - timedelta(days=1)).isoformat(), [(previous, child, old), (continuous, namesake, old)]),
+        (as_of.isoformat(), [(current, child, new), (continuous, namesake, old)]),
+        (period['endsBefore'], []),
+    ):
+        actual = []
+        for group in groups:
+            # Both dates are known in this fixture. No policy is inferred for
+            # missing dates or open intervals, which still require owner input.
+            enrollments = rows('schoolPreschoolEnrollments', groupId=key(group),
+                               startsOn={'$dateNotAfter': day}, endsBefore={'$dateAfter': day})
+            for enrollment in enrollments:
+                actual.append((key(enrollment), str(enrollment['personId']), str(enrollment['groupId'])))
+        if sorted(actual) != sorted(expected):
+            raise ValueError('Unexpected preschool membership on ' + day)
+    print('PRE/REPORT: native scoped transfer and draft period verified; same-name identities preserved')

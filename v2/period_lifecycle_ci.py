@@ -5,9 +5,8 @@ import re
 import subprocess
 import sys
 
-from domain_period_inventory import PERIOD_TABLES
-from period_migration_ci import CATALOG, check_catalog, table_snapshot
-from school_period_migration import migration_sql
+from period_migration_ci import BAD_LINKS, DOMAIN_CATALOG as CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
+from school_period_migration import school_checks_sql
 import period_model_reapply_ci as model_reapply
 
 SOURCE_DB = 'otkrytie_v2_ci'
@@ -20,9 +19,9 @@ def verify_lifecycle(pg, upgrade, *, reapply=None):
     """Caller pins pg and upgrade to the disposable database/runtime clone."""
     before = table_snapshot(pg)
     check_catalog(pg(CATALOG), ())
-    pg(migration_sql(ci_role=True))
+    pg(school_checks_sql(ci_role=True))
     installed = pg(CATALOG)
-    check_catalog(installed, PERIOD_TABLES)
+    check_catalog(installed, DOMAIN_CHECKS)
     if reapply is not None:
         reapply()
         if pg(CATALOG) != installed or table_snapshot(pg) != before:
@@ -31,12 +30,14 @@ def verify_lifecycle(pg, upgrade, *, reapply=None):
     if pg(CATALOG) != installed or table_snapshot(pg) != before:
         raise ValueError('Native upgrade changed school constraints or dated facts')
     pg(BAD_UPDATE, expected=('23514', 'ck_school_period'))
+    for sql in BAD_LINKS:
+        pg(sql, expected=('23514', 'ck_school_distinct_people'))
     if table_snapshot(pg) != before:
         raise ValueError('Post-upgrade invalid mutation changed records')
-    pg(migration_sql(ci_role=True))
+    pg(school_checks_sql(ci_role=True))
     if pg(CATALOG) != installed or table_snapshot(pg) != before:
         raise ValueError('Post-upgrade repeat migration changed evidence')
-    print('CORE/EDU/HR/SOC: native upgrade preserved period constraints, OIDs and dated records')
+    print('CORE/EDU/HR/SOC: native upgrade preserved period and person checks, OIDs and dated records')
 
 
 def pg(database, sql, *, expected=None):
