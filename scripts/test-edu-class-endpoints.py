@@ -40,6 +40,7 @@ class EndpointsTests(unittest.TestCase):
             self.assertIn(argument, command)
         self.assertIn(b'ISOLATION LEVEL REPEATABLE READ READ ONLY', source)
         self.assertIn(b'SET LOCAL row_security = off', source)
+        self.assertIn(b"backend_type IS DISTINCT FROM 'autovacuum worker'", source)
         self.assertNotIn(b'schoolPreschoolEnrollments', source)
         self.assertNotIn(b'schoolScopeDepartments', source)
         self.assertNotIn('PGPASSWORD', pg.call_args.kwargs['env'])

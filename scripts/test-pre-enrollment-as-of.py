@@ -62,6 +62,7 @@ class AsOfTests(unittest.TestCase):
         self.assertEqual(invocation.kwargs['env']['PGPASSFILE'], '/dev/null')
         self.assertIn(b'ISOLATION LEVEL REPEATABLE READ READ ONLY', invocation.kwargs['input'])
         self.assertIn(b'SET LOCAL row_security = off', invocation.kwargs['input'])
+        self.assertIn(b"backend_type IS DISTINCT FROM 'autovacuum worker'", invocation.kwargs['input'])
 
     def test_rejected_or_malformed_pg_output_never_exposes_data(self):
         for raw, safe_code in [
