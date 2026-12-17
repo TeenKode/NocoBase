@@ -136,6 +136,8 @@ jobs:
         run: python3 scripts/test-edu-class-endpoints.py
       - name: Validate HR assignment count command guards
         run: python3 scripts/test-hr-assignment-as-of.py
+      - name: Validate SOC meal coverage command guards
+        run: python3 scripts/test-soc-meal-coverage-as-of.py
       - name: Install native CI dependencies with job-local signed APT sources
         run: |
           python3 scripts/test-ci-native-apt.py
