@@ -5,12 +5,16 @@ import period_lifecycle_ci as lifecycle
 
 class LifecycleTests(unittest.TestCase):
     def fake(self, mode='correct'):
-        state = {'catalog': b'', 'data': b'baseline', 'applies': 0, 'rejected': False}
-        complete = '\n'.join(f'{i+1}|{n}|t|CHECK (test)' for i, n in enumerate(sorted(lifecycle.PERIOD_TABLES))).encode()
+        state = {'catalog': b'', 'data': b'baseline', 'applies': 0, 'rejected': False, 'links': []}
+        complete = '\n'.join(f'{i+1}|{n}|t|CHECK (test)' for i, n in enumerate(sorted(lifecycle.DOMAIN_CHECKS))).encode()
         def pg(sql, *, expected=None):
             if sql == lifecycle.CATALOG: return state['catalog']
             if sql.startswith('SELECT count(*)'): return state['data']
-            if sql.startswith('BEGIN;'):
+            if sql in lifecycle.BAD_LINKS:
+                self.assertEqual(expected, ('23514', 'ck_school_distinct_people'))
+                state['links'].append(sql)
+                if mode == 'bad_link': state['data'] = b'changed'
+            elif sql.startswith('BEGIN;'):
                 state['applies'] += 1
                 if state['applies'] == 1: state['catalog'] = complete
                 elif mode == 'recreated': state['catalog'] = complete.replace(b'1|', b'999|', 1)
@@ -30,9 +34,11 @@ class LifecycleTests(unittest.TestCase):
         lifecycle.verify_lifecycle(pg, upgrade)
         self.assertEqual(state['applies'], 2)
         self.assertTrue(state['rejected'])
+        self.assertEqual(len(state['links']), 2)
+        self.assertEqual(set(state['links']), set(lifecycle.BAD_LINKS))
 
     def test_lost_constraint_changed_record_or_recreate_detected(self):
-        for mode in ('lost_constraint', 'changed_data', 'bad_mutation', 'recreated'):
+        for mode in ('lost_constraint', 'changed_data', 'bad_mutation', 'bad_link', 'recreated'):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 pg, upgrade, _ = self.fake(mode)
                 lifecycle.verify_lifecycle(pg, upgrade)

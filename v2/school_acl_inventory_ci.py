@@ -20,7 +20,7 @@ def exercise(call, root, reader, registries):
             result[str(record_id)] = row
         return result
 
-    covered = 0
+    empty = []
     for name in names:
         before = snapshot(name)
         rows = list(before.values())
@@ -33,7 +33,8 @@ def exercise(call, root, reader, registries):
             sample = call(name + ':get', token=root, query=query)
             if not isinstance(sample, dict) or str(sample.get('id')) != str(record_id):
                 raise ValueError('Native record unavailable')
-            covered += 1
+        else:
+            empty.append(name)
         for token in (None, reader):
             scoped_reader = token is not None and name == 'schoolSites'
             if not scoped_reader:
@@ -54,4 +55,6 @@ def exercise(call, root, reader, registries):
             after = call(name + ':get', token=root, query=query)
             if after != sample:
                 raise ValueError('Denied request changed native record')
-    print(f'SEC-01: native default-deny list/create/export across {len(names)} collections; direct ID mutation and read coverage {covered} populated collections')
+    if empty:
+        raise ValueError('Missing direct ID fixture for ' + ', '.join(empty))
+    print(f'SEC-01: native default-deny list/create/export and direct ID checks across all {len(names)} school collections')

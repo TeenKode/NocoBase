@@ -6,9 +6,14 @@ import domain_period_inventory as inventory
 
 class PeriodInventoryTests(unittest.TestCase):
     def fixture(self):
-        return [(name, name, [('startsOn', 'С', 'dateOnly'),
-                              ('endsBefore', 'По', 'dateOnly')], [])
-                for name in inventory.PERIOD_TABLES] + [('schoolPeople', 'Люди', [], [])]
+        records = [('schoolPeople', 'Люди', [], [])]
+        for name in inventory.PERIOD_TABLES:
+            other = dict(inventory.PEOPLE_LINKS).get(name)
+            links = [('person', 'Человек', 'schoolPeople'),
+                     (other.removesuffix('Id'), 'Другое лицо', 'schoolPeople')] if other else []
+            records.insert(0, (name, name, [('startsOn', 'С', 'dateOnly'),
+                                          ('endsBefore', 'По', 'dateOnly')], links))
+        return records
 
     def validate(self, records):
         with tempfile.TemporaryDirectory() as temp:
@@ -22,6 +27,22 @@ class PeriodInventoryTests(unittest.TestCase):
         self.assertEqual(len(sql), 21)
         self.assertEqual(len(set(sql)), 21)
         self.assertTrue(all(inventory.PERIOD in row for row in sql))
+
+    def test_person_links_must_target_distinct_native_fields_of_people(self):
+        self.assertEqual(self.validate_model(), 21)
+        for table, other in inventory.PEOPLE_LINKS:
+            for mode in ('missing', 'duplicate', 'wrong_target', 'shadow_field'):
+                records = self.fixture()
+                _, _, fields, links = next(r for r in records if r[0] == table)
+                if mode == 'missing': links.pop(0)
+                if mode == 'duplicate': links.append(links[1])
+                if mode == 'wrong_target': links[1] = (links[1][0], '', 'schoolSites')
+                if mode == 'shadow_field': fields.append((other, '', 'input'))
+                with self.subTest(table=table, mode=mode), self.assertRaisesRegex(ValueError, 'person link'):
+                    self.validate(records)
+
+    def validate_model(self):
+        return inventory.validate_inventory(Path(__file__).with_name('school-model.py'))
 
     def test_missing_and_new_period_refused(self):
         for records in (self.fixture()[1:], self.fixture() + [

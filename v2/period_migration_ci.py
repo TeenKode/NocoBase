@@ -1,5 +1,5 @@
 """Test clean apply, conflict rollback and exact repeat on a disposable clone."""
-from domain_period_inventory import PERIOD_TABLES
+from domain_period_inventory import PEOPLE_LINKS, PERIOD_TABLES
 from school_period_migration import migration_sql
 
 CONFLICT_TABLE = sorted(PERIOD_TABLES)[-1]
@@ -8,6 +8,17 @@ FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
 JOIN pg_namespace n ON n.oid=t.relnamespace
 WHERE n.nspname='public' AND c.conname='ck_school_period'
 ORDER BY t.relname;"""
+BAD_LINKS = tuple(
+    f'BEGIN; SET LOCAL ROLE otkrytie_v2_ci; UPDATE public."{table}" SET "{other}"="personId" '
+    'WHERE "personId" IS NOT NULL; ROLLBACK;' for table, other in PEOPLE_LINKS
+)
+DOMAIN_CHECKS = (*PERIOD_TABLES, *(name + '.ck_school_distinct_people' for name, _ in PEOPLE_LINKS))
+DOMAIN_CATALOG = """SELECT c.oid, CASE WHEN c.conname='ck_school_period' THEN t.relname::text
+       ELSE t.relname || '.' || c.conname END, c.convalidated, pg_get_constraintdef(c.oid,false)
+FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
+JOIN pg_namespace n ON n.oid=t.relnamespace
+WHERE n.nspname='public' AND c.conname IN ('ck_school_period', 'ck_school_distinct_people')
+ORDER BY t.relname,c.conname;"""
 RECORD = '''SELECT "startsOn","endsBefore" FROM public."schoolEnrollments" WHERE title='Первый период';'''
 ROLE = 'SET ROLE otkrytie_v2_ci; '
 

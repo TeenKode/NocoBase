@@ -1,4 +1,4 @@
-"""CI-only period constraint coverage for the fixed school model."""
+"""Static constraint inventory for the signed school model and CI."""
 import ast
 from pathlib import Path
 
@@ -14,6 +14,10 @@ PERIOD_TABLES = (
 PERIOD = 'CHECK ("startsOn" IS NULL OR "endsBefore" IS NULL OR "startsOn" < "endsBefore")'
 
 
+PEOPLE_LINKS = (('schoolPersonRelations', 'relatedPersonId'),
+                ('schoolRepresentationPeriods', 'representativeId'))
+
+
 def validate_inventory(path):
     source = ast.parse(Path(path).read_text(encoding='utf-8'))
     definitions = [node.value for node in source.body if isinstance(node, ast.Assign)
@@ -23,7 +27,7 @@ def validate_inventory(path):
         raise ValueError('Expected one literal registry inventory')
     names = set()
     periods = set()
-    for name, _, scalars, _ in ast.literal_eval(definitions[0]):
+    for name, _, scalars, associations in ast.literal_eval(definitions[0]):
         if name in names:
             raise ValueError('Duplicate registry')
         names.add(name)
@@ -36,7 +40,15 @@ def validate_inventory(path):
             if fields.get('startsOn') != 'dateOnly' or fields.get('endsBefore') != 'dateOnly':
                 raise ValueError('Incomplete or incompatible period fields')
             periods.add(name)
-    if periods != set(PERIOD_TABLES):
+        other = dict(PEOPLE_LINKS).get(name)
+        if other:
+            # The native m2o modeling API creates <link>Id. Do not bind the
+            # CHECK to a similarly named identifier targeting a different registry.
+            for key in ('personId', other):
+                targets = [target for link, _, target in associations if link + 'Id' == key]
+                if key in fields or targets != ['schoolPeople']:
+                    raise ValueError('Incompatible school person link')
+    if 'schoolPeople' not in names or periods != set(PERIOD_TABLES):
         raise ValueError('Period constraint coverage differs from native model')
     return len(periods)
 

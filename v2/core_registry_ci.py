@@ -31,11 +31,9 @@ def exercise(call, root):
                       departmentId=department, published=False))
     scope = key(create('schoolReportingScopes', 'Синтетический периметр', organizationId=organization, code='cf-scope'))
     linked('schoolOrganizationDepartments', 'Организация и подразделение', organizationId=organization, departmentId=department)
-    linked('schoolScopeDepartments', 'Подразделение в периметре', scopeId=scope, departmentId=department)
+    scope_link = linked('schoolScopeDepartments', 'Подразделение в периметре', scopeId=scope, departmentId=department)
     linked('schoolScopeSites', 'Площадка в периметре', scopeId=scope, siteId=site)
-    license_record = create('schoolLicenses', 'Синтетическая лицензия', organizationId=organization, number='CI-LICENSE')
-    verified_license = call('schoolLicenses:get', token=root, query={'filterByTk': key(license_record)})
-    assert str(verified_license['organizationId']) == organization and verified_license['number'] == 'CI-LICENSE'
+    linked('schoolLicenses', 'Синтетическая лицензия', organizationId=organization, number='CI-LICENSE')
     person = key(create('schoolPeople', 'Синтетическая запись CORE'))
     source = key(create('schoolIdentifierSources', 'Синтетический источник', code='ci-source'))
     for collection, field, target in (
@@ -45,3 +43,4 @@ def exercise(call, root):
     ):
         linked(collection, 'Синтетический внешний ID', sourceId=source, externalId='opaque-ci-id', **{field: target})
     print('CORE-01: native organization, scope, license and external ID relations round-tripped')
+    return scope_link

@@ -9,8 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from domain_period_inventory import PERIOD_TABLES
-from period_migration_ci import CATALOG, check_catalog, table_snapshot
+from period_migration_ci import DOMAIN_CATALOG as CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
 import period_migration_admission as admission
 
 SOURCE_DB = "otkrytie_v2_ci"
@@ -101,7 +100,7 @@ ExecStart=/usr/bin/true
 
         require(admission.execute() is True, "Native apply/verify did not complete")
         installed = psql(TARGET_DB, CATALOG)
-        check_catalog(installed, PERIOD_TABLES)
+        check_catalog(installed, DOMAIN_CHECKS)
         require(table_snapshot(lambda sql: psql(TARGET_DB, sql)) == before,
                 "Native admission changed synthetic school records")
         require(admission.execute(verify_only=True) is True, "Independent verify-only failed")
@@ -112,7 +111,7 @@ ExecStart=/usr/bin/true
                 "Repeated admission changed synthetic school records")
         require(table_snapshot(lambda sql: psql(SOURCE_DB, sql)) == source_snapshot,
                 "Admission changed the original NocoBase CI database")
-        print(f"Native offline admission: actual NocoBase schema, {len(PERIOD_TABLES)} CHECKs, "
+        print(f"Native offline admission: actual NocoBase schema, {len(DOMAIN_CHECKS)} CHECKs, "
               "systemd stopped-state gate, unchanged rows/OIDs and repeat verified")
     finally:
         if unit_created:

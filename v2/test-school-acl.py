@@ -43,9 +43,9 @@ def check():
     }, token=root, expected=(200, 201))
     reader = call("auth:signIn", values={"account": account, "password": password})["token"]
     import core_registry_ci
-    core_registry_ci.exercise(call, root)
+    scope_link = core_registry_ci.exercise(call, root)
     import domain_registry_ci
-    domain_registry_ci.exercise(call, root)
+    domain_registry_ci.exercise(call, root, scope_link=scope_link)
     import domain_validation_ci
     domain_validation_ci.exercise(call, root)
     import domain_race_ci

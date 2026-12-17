@@ -1,6 +1,6 @@
-"""Preparation: narrow offline production CHECK migration admission.
+"""Offline CHECK migration admission for signed school installations and updates.
 
-Not a standalone CLI or an installed hook. A future signed installer/updater
+Not a standalone CLI. The signed installer/updater
 must hold its operation lock, keep the gateway closed, stop the native service,
 and own rollback before calling this helper. No arbitrary DB names or SQL.
 """
@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 
 from domain_period_inventory import validate_inventory
-from school_period_migration import migration_sql
+from school_period_migration import school_checks_sql
 
 HERE = Path(__file__).resolve().parent
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
@@ -42,7 +42,7 @@ SET LOCAL ROLE otkrytie;
 
 
 def scoped_sql(*, verify_only):
-    sql = migration_sql(verify_only=verify_only)
+    sql = school_checks_sql(verify_only=verify_only)
     anchor = 'SET LOCAL search_path = pg_catalog, pg_temp;\n'
     if sql.count(anchor) != 1:
         raise ValueError('Unexpected period SQL contract')
