@@ -14,6 +14,7 @@ import time
 import edu_class_ci
 import edu_form_readiness_ci
 from period_restore_ci import RESTORED
+import person_external_id_overlap_ci
 import pre_as_of_ci
 import soc_meal_coverage_ci
 
@@ -80,6 +81,8 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
     classroom = lookup(f"""SELECT id FROM public."schoolClasses" WHERE title='{edu_class_ci.PREFIX}selected'""")
     form_class = lookup(f"""SELECT id FROM public."schoolClasses" WHERE title='{edu_form_readiness_ci.PREFIX}selected'""")
     meal_department = lookup(f"SELECT id FROM public.departments WHERE title='{soc_meal_coverage_ci.PREFIX}selected'")
+    person_id_source = lookup('SELECT id FROM public."schoolIdentifierSources" '
+                              f"WHERE code='{person_external_id_overlap_ci.HEALTHY_SOURCE_CODE}'")
     day = pre_as_of_ci.DAY
     scripts = Path(__file__).resolve().parents[1] / 'scripts'
 
@@ -118,6 +121,10 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
             ('SOC', scripts / 'soc_meal_coverage_as_of.sql',
              {'department_id': meal_department, 'observed_on': soc_meal_coverage_ci.DAY},
              soc_meal_coverage_ci.ACTIVE_METRICS),
+            ('CORE person IDs', scripts / 'person_external_id_overlap.sql',
+             {'source_id': person_id_source, 'window_start': person_external_id_overlap_ci.HEALTHY_START,
+              'window_end': person_external_id_overlap_ci.HEALTHY_END},
+             person_external_id_overlap_ci.HEALTHY_METRICS),
         )
 
         def check_reports(*, masked_pid=None):
@@ -211,4 +218,4 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         check_receipt('verify', current, status='aggregate_match')
         if set(private.iterdir()) != set(states) or any(receipt_state(path) != state for path, state in states.items()):
             raise ValueError('Busy snapshot or stale replay changed PRE receipt files')
-    print('PRE, EDU endpoints and form readiness, SOC: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
+    print('PRE, EDU endpoints and form readiness, SOC and CORE person IDs: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
