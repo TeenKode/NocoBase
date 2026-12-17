@@ -101,6 +101,7 @@ import zipfile
 
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parent))
 import backup_attachment_ci
+import backup_failures_ci
 import backup_modes_ci
 import native_restore_ci
 
@@ -193,6 +194,16 @@ finally:
     # Keep the exact verified archive only inside the disposable work directory for CF-02 restore.
 print("CF-02: native Backup Manager API, guest denial, ZIP integrity and separate PostgreSQL restore verified")
 backup_modes_ci.exercise(call, opener, api["BASE"], token)
+def source_query(sql):
+    return pg(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie_v2_ci", "-c", sql], capture=True)
+
+baseline = native_restore_ci.read_evidence(work)["tables"]
+if (source_query(f"SELECT count(*) FROM public.storages WHERE id={backup_failures_ci.MISSING_STORAGE}").strip() != b"0"
+        or native_restore_ci.snapshot(source_query) != baseline):
+    raise ValueError("Unexpected password-backup source fixture")
+backup_failures_ci.exercise(call, opener, api["BASE"], token, work)
+if native_restore_ci.snapshot(source_query) != baseline:
+    raise ValueError("Password-backup source data changed")
 PYTHON_CORE_BACKUP
 # Restart with the same external runtime configuration and database.
 kill -- "-$pid"

@@ -3,12 +3,17 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
+import backup_failures_ci as failures
 import native_restore_ci as restore
 
 
 class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        # Unit doubles are not evidence from the native runtime.
+        self.enterContext(patch("builtins.print"))
+
     def test_evidence_round_trip_and_archive_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -35,38 +40,69 @@ class RestoreTests(unittest.TestCase):
                     restore.read_evidence(work)
 
     def test_restore_effects_and_failure(self):
-        for fail in (False, True):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp:
+        for failure in (None, "missing", "wrong", "opaque", "lost-file", "plain", "changed"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 root = work / "core-first-activation"
                 upload = root / "storage/uploads/test.txt"
                 upload.parent.mkdir(parents=True)
                 upload.write_bytes(restore.PAYLOAD)
                 (work / restore.ARCHIVE).write_bytes(b"native backup")
-                state = {"modified":False}
+                if failure != "missing":
+                    blob = b"downloaded bytes"
+                    (work / failures.ENCRYPTED).write_bytes(blob)
+                    (work / failures.EVIDENCE).write_text(json.dumps({
+                        "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest(),
+                    }))
+                state = {"modified": False}
+                attempts = []
+
                 def pg(sql):
                     if sql.startswith("WITH changed AS (UPDATE"):
                         state["modified"] = True
                         return b"1\n"
                     return (sql + (" changed" if state["modified"] and '"departments"' in sql else "")).encode()
+
                 restore.save_evidence(work, "uploads/test.txt", pg)
+
                 def cli(action, path, expected=0):
                     self.assertEqual(action, "restore")
+                    attempts.append(Path(path).name)
+                    self.assertTrue(state["modified"])
+                    self.assertFalse(upload.exists())
                     if expected is None:
-                        self.assertFalse(upload.exists())
+                        if failure == "changed":
+                            state["modified"] = False
                         return SimpleNamespace(returncode=0)
-                    elif not fail:
+                    if failure != "plain":
                         state["modified"] = False
                         upload.write_bytes(restore.PAYLOAD)
-                if fail:
-                    with self.assertRaises(ValueError): restore.exercise(work, root, pg=pg, cli=cli)
+
+                def password_restore(*, wrong):
+                    attempts.append("wrong" if wrong else "correct")
+                    if wrong and failure == "wrong":
+                        upload.write_bytes(restore.PAYLOAD)
+                    elif not wrong and failure != "opaque":
+                        state["modified"] = False
+                        if failure != "lost-file":
+                            upload.write_bytes(restore.PAYLOAD)
+
+                options = dict(pg=pg, cli=cli, password_restore=password_restore)
+                if failure:
+                    with self.assertRaises(ValueError):
+                        restore.exercise(work, root, **options)
+                    if failure == "missing":
+                        self.assertFalse(attempts)
+                        self.assertFalse(state["modified"])
                 else:
-                    restore.exercise(work, root, pg=pg, cli=cli)
+                    restore.exercise(work, root, **options)
                     self.assertEqual(upload.read_bytes(), restore.PAYLOAD)
+                    self.assertEqual(attempts, ["invalid-restore.nbdata", failures.ENCRYPTED,
+                                               "wrong", "correct", restore.ARCHIVE])
 
     def test_wrong_clone_refused(self):
         pg, cli = Mock(), Mock()
-        with self.assertRaises(ValueError): restore.exercise(Path("/tmp/source"), Path("/tmp/source"), pg=pg, cli=cli)
+        with self.assertRaises(ValueError): restore.exercise(Path("/tmp/source"), Path("/tmp/source"), pg=pg, cli=cli, password_restore=Mock())
         pg.assert_not_called()
         cli.assert_not_called()
 
