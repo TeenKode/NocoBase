@@ -46,6 +46,8 @@ def check():
     scope_link = core_registry_ci.exercise(call, root)
     import domain_registry_ci
     domain_registry_ci.exercise(call, root, scope_link=scope_link)
+    import pre_as_of_ci
+    pre_as_of_ci.seed(call, root, scope_link)
     import domain_validation_ci
     domain_validation_ci.exercise(call, root)
     import domain_race_ci
