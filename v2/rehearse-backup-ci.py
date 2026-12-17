@@ -6,6 +6,7 @@ No real school data or application version switch. Separate synthetic fixture
 DBs exercise real rename/reconciliation after injected journal interruptions.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import uuid
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import period_restore_ci
@@ -293,48 +295,65 @@ def rehearse_interrupted_restore(work):
         interruption_scenario(work / ("interrupt-" + str(index)), phase, boundary, action)
 
 
+def school_rehearsal(work, *, project_workbook):
+    from period_migration_ci import DOMAIN_CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
+    import edu_class_ci
+    import edu_form_readiness_ci
+    import edu_transfer_rehearsal_ci
+    import hr_assignment_ci
+    import person_external_id_overlap_ci
+    import pre_as_of_ci
+    import report_snapshot_ci
+    import soc_meal_coverage_ci
+
+    projection = None
+
+    def verify_school_restored(source, target):
+        nonlocal projection
+        period_restore_ci.verify_restored(
+            pg, source, target, names=DOMAIN_CHECKS, catalog_query=DOMAIN_CATALOG,
+            check_catalog=check_catalog, snapshot=table_snapshot)
+        period_restore_ci.verify_report_restored(pg, source, target)
+        before_schema, before_inventory = schema(target), inventory(target, work)
+        projection = pre_as_of_ci.verify_restored(pg, target, project_workbook=project_workbook)
+        edu_class_ci.verify_restored(pg, target)
+        edu_form_readiness_ci.verify_restored(pg, target)
+        edu_transfer_rehearsal_ci.verify_restored(pg, target)
+        hr_assignment_ci.verify_restored(pg, target)
+        soc_meal_coverage_ci.verify_restored(pg, target)
+        hr_assignment_ci.verify_masked_backend(pg, target)
+        report_snapshot_ci.verify_masked_backends(pg, target, project_workbook=project_workbook)
+        person_external_id_overlap_ci.verify_independent_fixture(
+            pg, target, work, schema=schema, inventory=inventory)
+        if schema(target) != before_schema or inventory(target, work) != before_inventory:
+            raise ValueError("School read-only commands changed restored snapshot")
+
+    rehearsal(work, source=period_restore_ci.SOURCE, verify_restored=verify_school_restored)
+    print("Verified offline restore of school lifecycle clone", flush=True)
+    return projection
+
+
 def main():
     if (os.geteuid() != 0 or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
         raise SystemExit("Disposable native GitHub runner only")
     args = sys.argv[1:]
-    if args not in ([], ["--period-lifecycle"]):
+    if args not in ([], ["--period-lifecycle"], ["--period-lifecycle", "--pre-workbook"]):
         raise SystemExit("Unexpected rehearsal mode")
     os.umask(0o077)
     try:
         with tempfile.TemporaryDirectory(prefix=".otkrytie-rehearsal-", dir="/root") as directory:
             work = Path(directory)
             if args:
-                from period_migration_ci import DOMAIN_CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
-                def verify_school_restored(source, target):
-                    period_restore_ci.verify_restored(
-                        pg, source, target, names=DOMAIN_CHECKS, catalog_query=DOMAIN_CATALOG,
-                        check_catalog=check_catalog, snapshot=table_snapshot)
-                    period_restore_ci.verify_report_restored(pg, source, target)
-                    import edu_class_ci
-                    import edu_form_readiness_ci
-                    import edu_transfer_rehearsal_ci
-                    import hr_assignment_ci
-                    import person_external_id_overlap_ci
-                    import pre_as_of_ci
-                    import report_snapshot_ci
-                    import soc_meal_coverage_ci
-                    before_schema, before_inventory = schema(target), inventory(target, work)
-                    pre_as_of_ci.verify_restored(pg, target)
-                    edu_class_ci.verify_restored(pg, target)
-                    edu_form_readiness_ci.verify_restored(pg, target)
-                    edu_transfer_rehearsal_ci.verify_restored(pg, target)
-                    hr_assignment_ci.verify_restored(pg, target)
-                    soc_meal_coverage_ci.verify_restored(pg, target)
-                    hr_assignment_ci.verify_masked_backend(pg, target)
-                    report_snapshot_ci.verify_masked_backends(pg, target)
-                    person_external_id_overlap_ci.verify_independent_fixture(
-                        pg, target, work, schema=schema, inventory=inventory)
-                    if schema(target) != before_schema or inventory(target, work) != before_inventory:
-                        raise ValueError("School read-only commands changed restored snapshot")
-
-                rehearsal(work, source=period_restore_ci.SOURCE, verify_restored=verify_school_restored)
-                print("Verified offline restore of school lifecycle clone", flush=True)
+                if args[-1] == "--pre-workbook":
+                    from pre_workbook_ci import checked_rows
+                    # The parent captures stdout, never the receipts or selectors.
+                    # No projection leaves this process before restore checks finish.
+                    with redirect_stdout(sys.stderr):
+                        projected = checked_rows(school_rehearsal(work, project_workbook=True))
+                    print(json.dumps(projected, sort_keys=True))
+                else:
+                    school_rehearsal(work, project_workbook=False)
                 return
             rehearsal(work)
             original_schema = schema(SOURCE)

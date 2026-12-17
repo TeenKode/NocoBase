@@ -165,7 +165,8 @@ def capture(args, directory, name):
     return 'receipt_created'
 
 
-def verify(args, directory, name):
+def replay(args, directory, name):
+    """Return the recomputed metrics after checking the same once-loaded receipt."""
     doc = read_receipt(directory, name)
     observed = doc['observation']
     if any(observed[key] != value for key, value in coordinates(args).items()):
@@ -173,6 +174,11 @@ def verify(args, directory, name):
     actual, _ = pre.evaluate(args, expected_query_sha256=doc['publicQuerySha256'])
     if actual != {key: observed[key] for key in pre.METRICS}:
         raise Refused('aggregate_mismatch')
+    return actual
+
+
+def verify(args, directory, name):
+    replay(args, directory, name)
     return 'aggregate_match'
 
 
