@@ -52,6 +52,8 @@ def check():
     edu_class_ci.seed(call, root)
     import hr_assignment_ci
     hr_assignment_ci.seed(call, root)
+    import soc_meal_coverage_ci
+    soc_meal_coverage_ci.seed(call, root)
     import domain_validation_ci
     domain_validation_ci.exercise(call, root)
     import domain_race_ci

@@ -1,4 +1,4 @@
-"""PRE/EDU concealed-peer checks on the already verified synthetic PG17 restore."""
+"""PRE/EDU/SOC concealed-peer checks on the already verified synthetic PG17 restore."""
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import tempfile
 import edu_class_ci
 from period_restore_ci import RESTORED
 import pre_as_of_ci
+import soc_meal_coverage_ci
 
 
 # Exact public PRE statement at the 0.1.40 baseline. Represent an old receipt
@@ -36,6 +37,7 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
     year = lookup(f"""SELECT id FROM public."schoolAcademicYears" WHERE title='{pre_as_of_ci.YEAR}'""")
     scope = lookup(f"""SELECT id FROM public."schoolReportingScopes" WHERE code='{pre_as_of_ci.PREFIX}valid'""")
     classroom = lookup(f"""SELECT id FROM public."schoolClasses" WHERE title='{edu_class_ci.PREFIX}selected'""")
+    meal_department = lookup(f"SELECT id FROM public.departments WHERE title='{soc_meal_coverage_ci.PREFIX}selected'")
     day = pre_as_of_ci.DAY
     scripts = Path(__file__).resolve().parents[1] / 'scripts'
 
@@ -68,6 +70,9 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
             ('EDU', scripts / 'edu_class_endpoints.sql',
              {'class_id': classroom, 'year_id': year, 'first_date': '2027-01-10', 'second_date': '2027-01-11'},
              EDU_METRICS),
+            ('SOC', scripts / 'soc_meal_coverage_as_of.sql',
+             {'department_id': meal_department, 'observed_on': soc_meal_coverage_ci.DAY},
+             soc_meal_coverage_ci.ACTIVE_METRICS),
         )
 
         def check_reports(*, masked_pid=None):
@@ -154,4 +159,4 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         check_receipt('verify', current, status='aggregate_match')
         if set(private.iterdir()) != set(states) or any(receipt_state(path) != state for path, state in states.items()):
             raise ValueError('Busy snapshot or stale replay changed PRE receipt files')
-    print('PRE and EDU: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
+    print('PRE, EDU and SOC: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
