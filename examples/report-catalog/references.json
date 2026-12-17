@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "formCode": "INTERNAL-SYNTHETIC",
+  "formVersion": "demo-v1",
+  "sourceFields": {
+    "toy.id": "Стабильный ID вымышленной записи.",
+    "toy.group": "Условная группа вымышленной записи.",
+    "toy.active": "Синтетическая отметка активности."
+  },
+  "dataOwnerRoles": {"demo-editor": "Условный автор учебного макета; не штатная роль или право доступа."},
+  "normativeReferences": {"demo-spec": "Описание вымышленного макета в docs/report-catalog.md. Нормативным актом не является."},
+  "validationRuleIds": {"demo-nonnegative": "Контроль учебного примера: число неотрицательно."},
+  "testCaseIds": {
+    "demo-three-records": "Для записей a, b, c ожидается 3.",
+    "demo-one-group": "Для двух синтетических записей той же группы ожидается 1 группа."
+  }
+}

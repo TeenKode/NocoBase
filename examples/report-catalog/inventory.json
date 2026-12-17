@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "formCode": "INTERNAL-SYNTHETIC",
+  "formVersion": "demo-v1",
+  "provenance": {"kind": "synthetic", "description": "Отдельная учебная опись: шесть позиций вымышленного макета. Не бланк учреждения и не официальная форма."},
+  "cells": [
+    {"section": "DEMO", "rowCode": "01", "columnCode": "TOY", "applicability": "applicable"},
+    {"section": "DEMO", "rowCode": "1", "columnCode": "TOY", "applicability": "applicable"},
+    {"section": "DEMO", "rowCode": "ACTIVE", "columnCode": "TOY", "applicability": "applicable"},
+    {"section": "DEMO", "rowCode": "PLAN", "columnCode": "TOY", "applicability": "applicable"},
+    {"section": "DEMO", "rowCode": "OUTSIDE", "columnCode": "TOY", "applicability": "notApplicable", "reason": "Учебное описание исключает этот показатель для данного условного респондента.", "normativeReference": "demo-spec"},
+    {"section": "DEMO", "rowCode": "CLOSED", "columnCode": "TOY", "applicability": "closed", "reason": "В учебном макете эта позиция закрыта для заполнения.", "normativeReference": "demo-spec"}
+  ]
+}
