@@ -1,4 +1,4 @@
-"""Offline CHECK migration admission for signed school installations and updates.
+"""Offline school-integrity migration admission for signed school installations and updates.
 
 Not a standalone CLI. The signed installer/updater
 must hold its operation lock, keep the gateway closed, stop the native service,
@@ -8,8 +8,8 @@ import os
 from pathlib import Path
 import subprocess
 
-from domain_period_inventory import validate_inventory
-from school_period_migration import school_checks_sql
+from domain_period_inventory import validate_inventory, validate_report_inventory
+from school_period_migration import school_integrity_sql
 
 HERE = Path(__file__).resolve().parent
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
@@ -42,7 +42,7 @@ SET LOCAL ROLE otkrytie;
 
 
 def scoped_sql(*, verify_only):
-    sql = school_checks_sql(verify_only=verify_only)
+    sql = school_integrity_sql(verify_only=verify_only)
     anchor = 'SET LOCAL search_path = pg_catalog, pg_temp;\n'
     if sql.count(anchor) != 1:
         raise ValueError('Unexpected period SQL contract')
@@ -75,6 +75,7 @@ def execute(*, verify_only=False, runner=None):
     if type(verify_only) is not bool or os.geteuid() != 0:
         raise ValueError('Expected root offline period migration mode')
     validate_inventory(HERE / 'school-model.py')
+    validate_report_inventory(HERE / 'school-model.py')
     runner = subprocess.run if runner is None else runner
     modes = (True,) if verify_only else (False, True)
     for mode in modes:

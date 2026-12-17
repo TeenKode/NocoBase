@@ -46,6 +46,29 @@ class MigrationSQLTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 migration.migration_sql(verify_only=invalid)
 
+    def test_report_guard_is_additive_and_verify_only_never_writes(self):
+        from domain_period_inventory import REPORT_PAIR, REPORT_REFS
+        earlier = migration.school_checks_sql()
+        candidate = migration.school_integrity_sql()
+        self.assertTrue(candidate.startswith(earlier.removesuffix('COMMIT;\n')))
+        self.assertEqual(candidate.count('BEGIN;'), 1)
+        self.assertEqual(candidate.count('COMMIT;'), 1)
+        self.assertIn('ON DELETE RESTRICT', candidate)
+        self.assertIn('UNIQUE ("draftId", "formDefinitionId")', candidate)
+        self.assertIn("confdeltype='r'", candidate)
+        self.assertIn("c.relowner=current_user::regrole", candidate)
+        self.assertIn('AND attnotnull', candidate)
+        self.assertNotIn('DROP CONSTRAINT', candidate)
+        self.assertNotIn('UNIQUE ("draftId")', candidate)
+        self.assertTrue(all(name in candidate for _, _, name in REPORT_REFS))
+        self.assertIn(REPORT_PAIR, candidate)
+        verify = migration.school_integrity_sql(verify_only=True)
+        self.assertIn("Missing required report pair constraint", verify)
+        self.assertNotIn('ALTER TABLE', verify)
+        self.assertNotIn('ACCESS EXCLUSIVE', verify)
+        with self.assertRaises(ValueError):
+            migration.report_selection_sql(ci_role=False, verify_only=False)
+
     def test_only_explicit_fixed_ci_role(self):
         self.assertIn('SET LOCAL ROLE otkrytie_v2_ci;\n', migration.migration_sql(ci_role=True))
         for invalid in (None, 1, 'postgres', []):

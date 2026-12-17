@@ -54,7 +54,7 @@ class ModelTests(unittest.TestCase):
 
     def test_dated_domain_types_and_distinct_representation(self):
         definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
-        self.assertEqual(len(definitions), 40)
+        self.assertEqual(len(definitions), 41)
         def field(collection, name):
             return next(f for f in definitions[collection]["fields"] if f["name"] == name)
         self.assertEqual(field("schoolRepresentationPeriods", "representative")["target"], "schoolPeople")
@@ -104,6 +104,31 @@ class ModelTests(unittest.TestCase):
             self.assertIsNone(re.search(regex, invalid))
         from report_versions_ci import OLD_DRAFT
         self.assertEqual(definitions['schoolReportDrafts'], school.collection(*OLD_DRAFT))
+
+    def test_form_links_create_only_native_scalar_fields(self):
+        definitions = {entry[0]: school.collection(*entry) for entry in school.REGISTRIES}
+        bridge = definitions[school.REPORT_SELECTIONS]
+        fields = {f["name"]: f for f in bridge["fields"]}
+        self.assertEqual(set(fields), {"title", "draftId", "formDefinitionId"})
+        for key in ("draftId", "formDefinitionId"):
+            field = fields[key]
+            self.assertEqual((field["interface"], field["type"]), ("integer", "bigInt"))
+            self.assertIs(field["allowNull"], False)
+            self.assertEqual(field["validation"], {"type": "string"})
+            self.assertEqual([v["name"] for v in field["validators"]], ["required", "pattern"])
+            self.assertIs(field["uiSchema"]["x-component-props"]["stringMode"], True)
+            for unsupported in ("unique", "target", "reverseField", "references"):
+                self.assertNotIn(unsupported, field)
+        self.assertFalse(any(f.get("target") == school.REPORT_SELECTIONS
+                             for registry in definitions.values() for f in registry["fields"]))
+
+    def test_report_link_id_acceptance_catches_unsafe_json_numbers(self):
+        from report_selection_ci import id_text
+        self.assertEqual(id_text("9007199254741001"), "9007199254741001")
+        self.assertEqual(id_text(713701), "713701")
+        for bad in (9007199254741001, 0, -1, True, {}, "1.2", " 1", "9223372036854775808"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                id_text(bad)
 
     def test_form_permissions_defaults_are_narrow_and_replay_preserves_existing(self):
         resource = {'name': school.REPORT_FORMS, 'dataSourceKey': 'main',

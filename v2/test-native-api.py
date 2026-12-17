@@ -42,7 +42,9 @@ def call(action, *, token=None, values=None, query=None, expected=(200,), post=F
         status, body = error.code, error.read()
     if status not in expected:
         raise AssertionError(f"{action}: status {status}, expected {expected}")
-    data = None if status >= 400 or not body else json.loads(body).get("data")
+    payload = None if status >= 400 or not body else json.loads(body)
+    # Native analytical actions can respond with a raw array.
+    data = payload.get("data") if isinstance(payload, dict) else payload
     return (status, data) if with_status else data
 
 def key(record):

@@ -386,36 +386,39 @@ for path in "${generated[@]}"; do
 done
 sudo chown "root:$(id -g)" "$APP_ENV_PATH"
 sudo chmod 0640 "$APP_ENV_PATH"
+start_restricted_fixture() {
+  sudo systemd-run --unit="$unit" --uid="$(id -u)" --gid="$(id -g)" \
+    --working-directory="$PWD" \
+    --setenv="PATH=$PATH" --setenv="HOME=$STORAGE_PATH" \
+    --setenv="APP_ENV_PATH=$APP_ENV_PATH" --setenv="STORAGE_PATH=$STORAGE_PATH" \
+    --setenv=APP_HOST=127.0.0.1 --setenv=APP_PORT=13000 --setenv=APP_ENV=production \
+    --property=ProtectSystem=strict --property=ProtectHome=yes --property=PrivateTmp=yes \
+    --property=NoNewPrivileges=yes --property=UMask=0077 --property=KillMode=control-group \
+    --property=CapabilityBoundingSet= \
+    --property="ReadWritePaths=$STORAGE_PATH $PWD/${generated[0]} $PWD/${generated[1]} $PWD/${generated[2]}" \
+    "$(command -v node)" "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" start --launch-mode node
+  ready=0
+  for attempt in $(seq 1 120); do
+    if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13000/ -o "$work/index.html"; then
+      test -s "$work/index.html"
+      sudo systemctl is-active --quiet "$unit"
+      ready=1
+      break
+    fi
+    if sudo systemctl is-failed --quiet "$unit"; then
+      echo 'Restricted systemd service failed; inspect permission diagnostics' >&2
+      # No raw runtime journal export: startup logs may contain credentials.
+      exit 1
+    fi
+    sleep 2
+  done
+  [[ "$ready" == 1 ]] || { echo 'Restricted systemd service readiness timeout' >&2; exit 1; }
+  [[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == '127.0.0.1:13000' ]]
+  python3 "$source_dir/api-readiness.py" --port 13000
+  python3 "$source_dir/test-native-api.py" --verify-restart
+}
 unit=otkrytie-v2-smoke.service
-sudo systemd-run --unit="$unit" --uid="$(id -u)" --gid="$(id -g)" \
-  --working-directory="$PWD" \
-  --setenv="PATH=$PATH" --setenv="HOME=$STORAGE_PATH" \
-  --setenv="APP_ENV_PATH=$APP_ENV_PATH" --setenv="STORAGE_PATH=$STORAGE_PATH" \
-  --setenv=APP_HOST=127.0.0.1 --setenv=APP_PORT=13000 --setenv=APP_ENV=production \
-  --property=ProtectSystem=strict --property=ProtectHome=yes --property=PrivateTmp=yes \
-  --property=NoNewPrivileges=yes --property=UMask=0077 --property=KillMode=control-group \
-  --property=CapabilityBoundingSet= \
-  --property="ReadWritePaths=$STORAGE_PATH $PWD/${generated[0]} $PWD/${generated[1]} $PWD/${generated[2]}" \
-  "$(command -v node)" "$PWD/node_modules/@nocobase/cli-v1/bin/index.js" start --launch-mode node
-ready=0
-for attempt in $(seq 1 120); do
-  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:13000/ -o "$work/index.html"; then
-    test -s "$work/index.html"
-    sudo systemctl is-active --quiet "$unit"
-    ready=1
-    break
-  fi
-  if sudo systemctl is-failed --quiet "$unit"; then
-    echo 'Restricted systemd service failed; inspect permission diagnostics' >&2
-    # No raw runtime journal export: startup logs may contain credentials.
-    exit 1
-  fi
-  sleep 2
-done
-[[ "$ready" == 1 ]] || { echo 'Restricted systemd service readiness timeout' >&2; exit 1; }
-[[ "$(ss -H -ltn 'sport = :13000' | awk '{print $4}')" == '127.0.0.1:13000' ]]
-python3 "$source_dir/api-readiness.py" --port 13000
-python3 "$source_dir/test-native-api.py" --verify-restart
+start_restricted_fixture
 echo 'Restricted non-root systemd startup and persisted API checks passed'
 # Test the actual HTTPS proxy against the protected native service.
 # Only the diagnostics filesystem is synthetic; the HTTP endpoint, ACL and
@@ -676,6 +679,29 @@ rm -- "$work/initial-login.tmp"
 sudo python3 "$source_dir/api-readiness.py" --port 18443 --ca "$work/trusted.crt" --initial-login "$work/initial-login.txt"
 sudo rm -- "$work/initial-login.txt"
 NOCOBASE_TEST_HTTPS_CA="$work/trusted.crt" python3 "$source_dir/report_versions_ci.py"
+# API/role tests that follow exercise real SQL constraints over HTTPS.
+# The dated/people migration remains uninstalled on this source fixture.
+sudo systemctl stop "$unit"
+[[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+assert_report_sql() {
+  python3 -B - "$source_dir" "$1" <<'PYTHON_REPORT_SQL'
+import os
+import sys
+if ((os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted')
+        or sys.argv[2] not in ('apply', 'verify')):
+    raise ValueError('Only the fixed native report CI fixture is supported')
+sys.path.insert(0, sys.argv[1])
+from school_period_migration import report_selection_sql
+print(report_selection_sql(ci_role=True, verify_only=(sys.argv[2] == 'verify')), end='')
+PYTHON_REPORT_SQL
+}
+report_target=(sudo -u postgres psql -XqAt -v ON_ERROR_STOP=1 -d otkrytie_v2_ci)
+[[ "$("${report_target[@]}" -c "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()")" == 0 ]]
+assert_report_sql apply | "${report_target[@]}"
+assert_report_sql verify | "${report_target[@]}"
+unit=otkrytie-v2-smoke-report.service
+start_restricted_fixture
+
 openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=localhost' \
   -addext 'subjectAltName=IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
   -keyout "$work/replacement.key" -out "$work/replacement.crt" >/dev/null 2>&1

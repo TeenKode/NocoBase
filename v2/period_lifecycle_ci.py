@@ -6,7 +6,8 @@ import subprocess
 import sys
 
 from period_migration_ci import BAD_LINKS, DOMAIN_CATALOG as CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
-from school_period_migration import school_checks_sql
+from school_period_migration import report_selection_sql, school_checks_sql, school_integrity_sql
+import report_selection_ci as report_links
 import period_model_reapply_ci as model_reapply
 
 SOURCE_DB = 'otkrytie_v2_ci'
@@ -103,10 +104,28 @@ def main(work):
         contract = [(root / 'app' / name).read_bytes() for name in ('package.json', 'yarn.lock')]
         if model_reapply.snapshot(target, names) != source_school:
             raise ValueError('Lifecycle clone school inventory differs')
-        verify_lifecycle(target, lambda: native.cli(root, 'upgrade', '--skip-code-update'),
-                         reapply=lambda: model_reapply.verify_reapply(
-                             target, lambda: model_reapply.reapply_on_clone(root, native, target, model),
-                             names=names, catalog_query=CATALOG, bad_update=BAD_UPDATE))
+        report_oid = report_links.verify_physical(target)
+        report_rows = report_links.report_snapshot(target)
+
+        def check_report():
+            target(report_selection_sql(ci_role=True, verify_only=True))
+            if target(report_links.CATALOG) != report_oid or report_links.report_snapshot(target) != report_rows:
+                raise ValueError('Native lifecycle changed report FK identities or link/parent rows')
+
+        def reapply():
+            model_reapply.verify_reapply(target, lambda: model_reapply.reapply_on_clone(root, native, target, model),
+                                        names=names, catalog_query=CATALOG, bad_update=BAD_UPDATE)
+            check_report()
+
+        def upgrade():
+            native.cli(root, 'upgrade', '--skip-code-update')
+            check_report()
+
+        verify_lifecycle(target, upgrade, reapply=reapply)
+        target(school_integrity_sql(ci_role=True))
+        check_report()
+        report_links.verify_physical(target)
+        print('REPORT: repeated admission and native modeling/upgrade preserved FK OIDs and report rows')
         if [(root / 'app' / name).read_bytes() for name in ('package.json', 'yarn.lock')] != contract:
             raise ValueError('Native upgrade changed dependency contract')
         if native.run(['ss', '-H', '-ltn', 'sport = :13002'], capture=True).strip():
