@@ -11,6 +11,10 @@ import plugin_activation_ci as fixture
 
 
 class FixtureTests(unittest.TestCase):
+    def setUp(self):
+        # Unit doubles are not evidence from the native runtime.
+        self.enterContext(patch("builtins.print"))
+
     def test_local_package_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,6 +67,51 @@ class FixtureTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError): fixture.run(["fake"])
                 else:
                     self.assertEqual(fixture.run(["fake"], capture=True), b"fixture")
+
+    def test_restore_manager_requires_exact_evidence(self):
+        script = Path(__file__).resolve().parent / "fixtures/restore-password-ci.cjs"
+        subprocess.run(["node", "--check", str(script)], capture_output=True, check=True)
+        # Outside the isolated /opt clone, reject before loading any dependencies.
+        self.assertNotEqual(subprocess.run(["node", str(script), "correct"], capture_output=True).returncode, 0)
+        for wrong, marker in ((False, b"CF02_RESTORE_RETURNED"), (True, b"CF02_PASSWORD_REFUSED")):
+            result = SimpleNamespace(returncode=0, stdout=marker)
+            with self.subTest(wrong=wrong), patch.object(fixture, "node_on_clone", return_value=result) as node:
+                fixture.restore_password(Path("/tmp/clone"), wrong=wrong)
+                self.assertNotIn(fixture.backup_failures_ci.PASSWORD, str(node.call_args.args))
+                self.assertEqual(node.call_args.kwargs["payload"].endswith(b"-wrong"), wrong)
+                for invalid in (b"", marker + b"\n" + marker, b"unrelated"):
+                    result.stdout = invalid
+                    with self.assertRaises(ValueError):
+                        fixture.restore_password(Path("/tmp/clone"), wrong=wrong)
+
+    def test_restore_manager_exposes_only_allowed_failure_stages(self):
+        for code, expected in ((b"modules", "modules"), (b"private-diagnostic", "runner")):
+            result = SimpleNamespace(returncode=1, stdout=b"private\nCF02_FAILURE:" + code + b"\n")
+            with patch.object(fixture, "node_on_clone", return_value=result), \
+                    self.assertRaisesRegex(RuntimeError, "^Native password check failed at stage: " + expected + "$"):
+                fixture.restore_password(Path("/tmp/clone"), wrong=False)
+
+    def test_reject_failed_migration_with_unexpected_state(self):
+        for issue in (None, "missing-marker", "row", "version", "disabled"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "storage").mkdir()
+                row = b"3|synthetic|partial" if issue != "row" else b"8|synthetic|partial"
+                meta = {"version": b"0.0.3|t|t", "disabled": b"0.0.2|f|t"}.get(issue, b"0.0.2|t|t")
+
+                def cli(directory, command, *args, **kwargs):
+                    if command == "upgrade" and issue != "missing-marker":
+                        (directory / "storage/cf01-upgrade-ran").write_bytes(b"ran")
+                    return SimpleNamespace(returncode=0)
+
+                with patch.object(fixture, "cli", cli), patch.object(fixture, "check_plugin"), \
+                        patch.object(fixture, "pg", side_effect=[row, meta]) as pg:
+                    if issue:
+                        with self.assertRaises(ValueError):
+                            fixture.exercise_failed_migration(root, b"3|synthetic")
+                    else:
+                        fixture.exercise_failed_migration(root, b"3|synthetic")
+                    self.assertTrue(all(call.args[1].startswith("SELECT") for call in pg.call_args_list))
 
     def test_real_host_refused(self):
         with patch.dict(fixture.os.environ, {"GITHUB_ACTIONS":"false"}), patch.object(fixture,"run") as run:

@@ -434,7 +434,7 @@ class UpdateTests(unittest.TestCase):
                     run.assert_not_called()
 
 
-    def exercise_reuse(self, changed=None, failure=None, legacy_target=False):
+    def exercise_reuse(self, changed=None, failure=None, legacy_target=False, period_admission=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             sandbox = Path(tmp)
             # Model the production layout: the backup destination must be
@@ -446,7 +446,8 @@ class UpdateTests(unittest.TestCase):
             current = root / "releases/0.1.0/app"
             boot = current.parent / "bootstrap"
             bundle = sandbox / "bundle"
-            target_version = "0.1.1" if legacy_target else "0.1.4"
+            target_version = ("0.1.28" if period_admission else
+                              ("0.1.1" if legacy_target else "0.1.4"))
             candidate = root / "releases" / target_version / "app"
             backup_dir = (root if changed == "backup" else sandbox) / "backups"
             for path in (etc, data, current / "node_modules/example",
@@ -462,6 +463,10 @@ class UpdateTests(unittest.TestCase):
                 (bundle / "v2" / relative).write_text(
                     "changed" if changed == relative else "pinned " + relative)
             (bundle / ".node-version").write_text("24.22.3\n")
+            if period_admission:
+                for name in ("school-model.py", "domain_period_inventory.py",
+                             "school_period_migration.py", "period_migration_admission.py"):
+                    (bundle / "v2" / name).write_text("signed synthetic " + name)
             for relative in updater.INERT_COMPONENTS:
                 source = bundle / relative
                 source.parent.mkdir(parents=True, exist_ok=True)
@@ -479,7 +484,9 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "ensure_start_guard"))
             stack.enter_context(patch.object(updater, "issue_start_permit"))
             stack.enter_context(patch.object(updater, "issue_rollback_start_permit"))
-            stack.enter_context(patch.object(updater, "start_with_permit", side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
+            start_permit = stack.enter_context(patch.object(
+                updater, "start_with_permit",
+                side_effect=lambda issue: (issue(), updater.run("systemctl", "start", updater.SERVICE))))
             if failure == "progress_log":
                 def fail_progress(event, *args):
                     if event == "migrating":
@@ -531,7 +538,8 @@ class UpdateTests(unittest.TestCase):
                 nonlocal readiness_calls
                 readiness_calls += 1
                 self.assertIn((etc / "gateway.conf").read_bytes(), (b"old blocked", b"new blocked"))
-                if readiness_calls == 1 and failure in ("migration", "restore"):
+                if (readiness_calls == 1 and failure in ("migration", "restore")
+                        or readiness_calls == 2 and failure == "period_restart"):
                     raise ValueError("startup failed")
             stack.enter_context(patch.object(updater, "ready", side_effect=ready_check))
             def probe(*args, expected_status=200, **kwargs):
@@ -545,6 +553,23 @@ class UpdateTests(unittest.TestCase):
             stack.enter_context(patch.object(updater, "wait_for_gateway", side_effect=probe))
             stack.enter_context(patch.object(updater, "protected", side_effect=lambda p: p))
             stack.enter_context(patch.object(updater, "staged_bundle", return_value=bundle))
+            admission_module = None
+            if period_admission:
+                profile = Path(__file__).with_name("plugin-profile.json").read_bytes()
+                (boot / "plugin-profile.json").write_bytes(profile)
+                (bundle / "v2/plugin-profile.json").write_bytes(profile)
+                stack.enter_context(patch.object(updater, "require_signed_target_updater"))
+                real_load_local = updater.load_local
+                admission_module = SimpleNamespace(execute=Mock(return_value=True))
+                def load_local(name):
+                    if name == "period_migration_admission":
+                        return admission_module
+                    return real_load_local(name)
+                stack.enter_context(patch.object(updater, "load_local", side_effect=load_local))
+                if failure == "period_admission":
+                    admission_module.execute.side_effect = ValueError("synthetic period admission refusal")
+                elif failure == "period_no_evidence":
+                    admission_module.execute.return_value = False
             original = tempfile.TemporaryDirectory
             def temporary(*args, **kwargs):
                 if kwargs.get("dir") == "/root":
@@ -570,6 +595,23 @@ class UpdateTests(unittest.TestCase):
                     shutil.copytree(args[3], args[4], symlinks=True)
                 return SimpleNamespace(stdout="v24.22.2\n" if changed == "node" else "v24.22.3\n")
             run = stack.enter_context(patch.object(updater, "run", side_effect=execute))
+            if period_admission:
+                original_admission = admission_module.execute.side_effect
+                def check_admission_order():
+                    commands = [c.args for c in run.call_args_list]
+                    model_calls = [i for i, cmd in enumerate(commands)
+                                   if cmd[0] == "python3" and Path(cmd[1]).name == "school-model.py"]
+                    self.assertEqual(len(model_calls), 1)
+                    self.assertEqual(commands[-1], ("systemctl", "stop", updater.SERVICE))
+                    self.assertLess(model_calls[0], len(commands) - 1)
+                    self.assertEqual(start_permit.call_count, 1)
+                    self.assertEqual(readiness_calls, 1)
+                    self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
+                    self.assertEqual(update_operation.OperationStore(etc).read()["phase"], "migrating")
+                    if original_admission is not None:
+                        raise original_admission
+                    return admission_module.execute.return_value
+                admission_module.execute.side_effect = check_admission_order
             if failure == "publish_sync_ambiguous":
                 actual_sync = updater.sync_directory
                 def fail_after_publish(path):
@@ -679,7 +721,7 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
                     self.assertFalse((boot / "units").exists())
                     restore.assert_not_called()
-                elif failure == "migration":
+                elif failure in ("migration", "period_admission", "period_no_evidence", "period_restart"):
                     self.assertIsNone(marker)
                     self.assertEqual((root / "current").resolve(), current)
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old normal")
@@ -688,6 +730,11 @@ class UpdateTests(unittest.TestCase):
                     restore.assert_called_once()
                     self.assertEqual([c.args[0] for c in records.call_args_list],
                                      ["started", "isolated", "backed_up", "migrating", "rolling_back", "rolled_back"])
+                    self.assertEqual((etc / "VERSION").read_text(), "0.1.0\n")
+                    if period_admission:
+                        admission_module.execute.assert_called_once_with()
+                        self.assertEqual(readiness_calls, 3 if failure == "period_restart" else 2)
+                        self.assertEqual(start_permit.call_count, 3 if failure == "period_restart" else 2)
                 elif failure == "restore":
                     self.assertEqual(marker["phase"], "rollback_failed")
                     self.assertEqual((etc / "gateway.conf").read_bytes(), b"old blocked")
@@ -722,6 +769,10 @@ class UpdateTests(unittest.TestCase):
                                  ["started", "isolated", "backed_up", "migrating", "verified", "committed", "updated"])
                 self.assertEqual(len({c.args[4] for c in records.call_args_list}), 1)
                 restore.assert_not_called()
+                if period_admission:
+                    admission_module.execute.assert_called_once_with()
+                    self.assertEqual(readiness_calls, 3)
+                    self.assertEqual(start_permit.call_count, 2)
                 if args.log_access:
                     prepare.assert_called_once()
                     grants.create.assert_called_once()
@@ -730,7 +781,20 @@ class UpdateTests(unittest.TestCase):
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(commands[0], "/opt/otkrytie-node/bin/node")
                 self.assertEqual(commands.count("cp"), 1)
-                self.assertTrue(all(cmd in ("systemctl", "cp") for cmd in commands[1:]))
+                allowed = ("systemctl", "cp", "python3") if period_admission else ("systemctl", "cp")
+                self.assertTrue(all(cmd in allowed for cmd in commands[1:]))
+
+    def test_period_admission_success_uses_second_permit_and_readiness(self):
+        self.exercise_reuse(period_admission=True)
+
+    def test_period_admission_refusal_rolls_back_database_and_routes(self):
+        self.exercise_reuse(failure="period_admission", period_admission=True)
+
+    def test_period_admission_without_completion_evidence_rolls_back(self):
+        self.exercise_reuse(failure="period_no_evidence", period_admission=True)
+
+    def test_period_admission_restart_readiness_failure_rolls_back(self):
+        self.exercise_reuse(failure="period_restart", period_admission=True)
 
     def test_legacy_target_without_inert_inventory_still_supported(self):
         self.exercise_reuse(legacy_target=True)
@@ -1966,6 +2030,71 @@ class UpdateTests(unittest.TestCase):
         admission.execute.assert_called_once_with()
         start.assert_not_called()
         ready.assert_not_called()
+
+    def test_period_admission_stop_failure_never_loads_helper_or_restarts(self):
+        with (
+            patch.object(updater, "run", side_effect=OSError("synthetic stop failure")) as run,
+            patch.object(updater, "load_local") as load,
+            patch.object(updater, "start_with_permit") as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(OSError, "synthetic stop failure"):
+                updater.apply_period_admission("readiness", Mock())
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        load.assert_not_called()
+        start.assert_not_called()
+        ready.assert_not_called()
+
+    def test_period_admission_start_failure_skips_readiness(self):
+        admission = SimpleNamespace(execute=Mock(return_value=True))
+        issue = Mock()
+        with (
+            patch.object(updater, "run") as run,
+            patch.object(updater, "load_local", return_value=admission),
+            patch.object(updater, "start_with_permit",
+                         side_effect=OSError("synthetic restart failure")) as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(OSError, "synthetic restart failure"):
+                updater.apply_period_admission("readiness", issue)
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        admission.execute.assert_called_once_with()
+        start.assert_called_once_with(issue)
+        ready.assert_not_called()
+
+    def test_period_admission_helper_load_failure_never_restarts(self):
+        issue = Mock()
+        with (
+            patch.object(updater, "run") as run,
+            patch.object(updater, "load_local",
+                         side_effect=ImportError("synthetic helper load failure")) as load,
+            patch.object(updater, "start_with_permit") as start,
+            patch.object(updater, "ready") as ready,
+        ):
+            with self.assertRaisesRegex(ImportError, "synthetic helper load failure"):
+                updater.apply_period_admission("readiness", issue)
+        run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+        load.assert_called_once_with("period_migration_admission")
+        start.assert_not_called()
+        issue.assert_not_called()
+        ready.assert_not_called()
+
+    def test_period_admission_requires_literal_true_completion(self):
+        for evidence in (None, False, 1, "true"):
+            with self.subTest(evidence=evidence):
+                admission = SimpleNamespace(execute=Mock(return_value=evidence))
+                with (
+                    patch.object(updater, "run") as run,
+                    patch.object(updater, "load_local", return_value=admission),
+                    patch.object(updater, "start_with_permit") as start,
+                    patch.object(updater, "ready") as ready,
+                ):
+                    with self.assertRaisesRegex(ValueError, "no completion evidence"):
+                        updater.apply_period_admission("readiness", Mock())
+                run.assert_called_once_with("systemctl", "stop", updater.SERVICE)
+                admission.execute.assert_called_once_with()
+                start.assert_not_called()
+                ready.assert_not_called()
 
     def test_update_runs_period_admission_after_model_and_before_gateway_verification(self):
         source = Path(__file__).with_name("update-v2.py").read_text()

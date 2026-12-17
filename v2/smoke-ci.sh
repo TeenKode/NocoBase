@@ -194,7 +194,16 @@ finally:
     # Keep the exact verified archive only inside the disposable work directory for CF-02 restore.
 print("CF-02: native Backup Manager API, guest denial, ZIP integrity and separate PostgreSQL restore verified")
 backup_modes_ci.exercise(call, opener, api["BASE"], token)
+def source_query(sql):
+    return pg(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "otkrytie_v2_ci", "-c", sql], capture=True)
+
+baseline = native_restore_ci.read_evidence(work)["tables"]
+if (source_query(f"SELECT count(*) FROM public.storages WHERE id={backup_failures_ci.MISSING_STORAGE}").strip() != b"0"
+        or native_restore_ci.snapshot(source_query) != baseline):
+    raise ValueError("Unexpected password-backup source fixture")
 backup_failures_ci.exercise(call, opener, api["BASE"], token, work)
+if native_restore_ci.snapshot(source_query) != baseline:
+    raise ValueError("Password-backup source data changed")
 PYTHON_CORE_BACKUP
 # Restart with the same external runtime configuration and database.
 kill -- "-$pid"
@@ -437,7 +446,7 @@ printf 'Diagnostics fixture version validated: %s\n' "$OTKRYTIE_CI_VERSION"
 status_fixture=1
 sudo install -d -m 0755 "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/"{app,bootstrap} /etc/otkrytie /var/lib/otkrytie
 printf 'Diagnostics fixture directories created\n'
-sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
+sudo install -m 0644 "$source_dir/"{gateway.py,gateway_tls.py,gateway_tls_web.py,update_status.py,release_metadata.py,web_update.py,update_status_web.py,update-web.html,update-web.js,update-web.css,update_broker.py,update_auth.py,update_operation.py,maintenance_gateway.py,initial_login.py,update-v2.py,update_log_access.py,update_log_web.py,update_verify_web.py} "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/bootstrap/"
 printf 'Verification bridge bootstrap files installed\n'
 sudo ln -s "/opt/otkrytie/releases/$OTKRYTIE_CI_VERSION/app" /opt/otkrytie/current
 printf '%s\n' "$OTKRYTIE_CI_VERSION" | sudo tee /etc/otkrytie/VERSION >/dev/null

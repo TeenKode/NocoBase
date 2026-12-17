@@ -6,6 +6,7 @@ import re
 import shutil
 
 from backup_attachment_ci import PAYLOAD
+from backup_failures_ci import copy_encrypted
 
 TABLES = ("departments", "roles", "users", "attachments")
 ARCHIVE = "core-first-backup.nbdata"
@@ -61,7 +62,7 @@ def read_evidence(work):
     return record
 
 
-def exercise(work, root, *, pg, cli):
+def exercise(work, root, *, pg, cli, password_restore):
     """Caller proved the clone configuration; callbacks are scoped to it."""
     work, root = Path(work), Path(root)
     if root != work / "core-first-activation" or root.resolve(strict=True) != root:
@@ -73,35 +74,53 @@ def exercise(work, root, *, pg, cli):
         shutil.copyfileobj(source, target)
     if digest(archive) != evidence["archive_sha256"]:
         raise ValueError("Cloned archive changed")
-    storage = root / "storage"
-    attachment = storage / evidence["attachment"]
-    if attachment.is_symlink() or attachment.resolve(strict=True) != attachment or attachment.read_bytes() != PAYLOAD:
-        raise ValueError("Unexpected cloned attachment")
-    # Modify only known synthetic data inside the clone; no source writes.
-    changed = pg("WITH changed AS (UPDATE public.departments SET title='cf-restore-sentinel' WHERE title='Переименованный корпус' RETURNING id) SELECT count(*) FROM changed")
-    if changed.strip() != b"1":
-        raise ValueError("Synthetic department mutation did not affect exactly one row")
-    attachment.unlink()
-    modified = snapshot(pg)
-    if modified["departments"] == evidence["tables"]["departments"]:
-        raise ValueError("Restore fixture was not changed")
+    sealed = copy_encrypted(work, root)
+    attachment = root / "storage" / evidence["attachment"]
+
+    def has_attachment():
+        return (not attachment.is_symlink() and attachment.is_file()
+                and attachment.resolve(strict=True) == attachment and attachment.read_bytes() == PAYLOAD)
+
+    def invalidate_clone():
+        if not has_attachment():
+            raise ValueError("Unexpected cloned attachment")
+        changed = pg("WITH changed AS (UPDATE public.departments SET title='cf-restore-sentinel' "
+                     "WHERE title='Переименованный корпус' RETURNING id) SELECT count(*) FROM changed")
+        if changed.strip() != b"1":
+            raise ValueError("Synthetic department mutation did not affect exactly one row")
+        attachment.unlink()
+        modified = snapshot(pg)
+        if modified["departments"] == evidence["tables"]["departments"]:
+            raise ValueError("Restore fixture was not changed")
+        return modified
+
+    def unchanged():
+        if snapshot(pg) != modified or attachment.exists() or attachment.is_symlink():
+            raise ValueError("Rejected restore changed the clone")
+
+    def recovered():
+        if snapshot(pg) != evidence["tables"] or not has_attachment():
+            raise ValueError("Native restore did not recover expected database and attachment bytes")
+
+    modified = invalidate_clone()
     bad = root / "invalid-restore.nbdata"
-    bad.write_bytes(b"not a native backup")
+    with bad.open("xb") as stream:
+        stream.write(b"not a native backup")
     rejected = cli("restore", str(bad), expected=None)
     if rejected.returncode == 0:
         print("CF-02 GAP: malformed native restore returned exit zero; verify actual restored state")
-    if snapshot(pg) != modified or attachment.exists():
-        raise ValueError("Invalid archive changed the clone")
-    encrypted = work / "cf02-encrypted.nbdata"
-    if encrypted.is_file():
-        sealed = root / encrypted.name
-        shutil.copyfile(encrypted, sealed)
-        refused = cli("restore", str(sealed), expected=None)
-        print(f"CF-02 OBSERVED: restore of password backup without password exit={refused.returncode}")
-        if snapshot(pg) != modified or attachment.exists():
-            raise ValueError("Password backup was restored without a password")
+    unchanged()
+    refused = cli("restore", str(sealed), expected=None)
+    print(f"CF-02 OBSERVED: restore of password backup without password exit={refused.returncode}")
+    unchanged()
+    password_restore(wrong=True)
+    unchanged()
+    password_restore(wrong=False)
+    recovered()
+    print("CF-02: native manager rejected wrong password and recovered four tables and attachment with correct password")
+
+    # Force another real recovery: the earlier success may not satisfy the CLI test.
+    modified = invalidate_clone()
     cli("restore", str(archive))
-    # Native tolerant restore may swallow errors. Exit 0 is not evidence.
-    if snapshot(pg) != evidence["tables"] or attachment.is_symlink() or not attachment.is_file() or attachment.read_bytes() != PAYLOAD:
-        raise ValueError("Native restore did not recover expected database and attachment bytes")
+    recovered()
     print("CF-02: offline native restore recovered synthetic database and attachment; corrupt archive left clone unchanged")

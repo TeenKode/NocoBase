@@ -8,6 +8,8 @@ let busy = false;
 let runSerial = 0;
 let pollTimer = null;
 let sessionEpoch = 0;
+let offered = null;
+let applying = null;
 const services = {"otkrytie.service":"NocoBase","otkrytie-gateway.service":"HTTPS-шлюз","postgresql.service":"PostgreSQL"};
 const states = {active:"Работает",inactive:"Остановлена",failed:"Ошибка",activating:"Запускается",deactivating:"Останавливается",reloading:"Перезапускается",maintenance:"Обслуживание",refreshing:"Обновляется"};
 const events = {started:"Начато",updated:"Обновлено",rolled_back:"Выполнен откат",rollback_failed:"Ошибка отката"};
@@ -35,6 +37,7 @@ function clear() {
   dashboard.hidden = true;
   byId("login-panel").hidden = false;
   token = null;
+  applying = null;
   for (const id of ["version","consistency","checked","history-message"]) setText(id,"—");
   for (const id of ["services","disk","history","operation-state","verification-state"]) byId(id).replaceChildren();
   clearRelease();
@@ -97,6 +100,8 @@ function render(data) {
   dashboard.hidden = false;
 }
 function clearRelease() {
+  offered = null;
+  byId("apply-release").hidden = true;
   setText("release-state","Проверка не выполнялась.");
   for (const id of ["release-version","release-checked","release-notes"]) setText(id,"");
 }
@@ -121,6 +126,10 @@ async function checkRelease() {
       setText("release-version",data.release.version);
       setText("release-notes",data.release.notes ?? "");
     }
+    if (data.state === "newer" && data.release) {
+      offered = data.release.version;
+      byId("apply-release").hidden = false;
+    }
     message.textContent = "Проверка сведений о релизах завершена.";
   } catch(error) {
     if (epoch !== sessionEpoch) return;
@@ -128,12 +137,25 @@ async function checkRelease() {
     throw error;
   }
 }
+async function applyRelease() {
+  const target = offered;
+  if (!target || !confirm("Установить версию " + target + "? Система будет недоступна несколько минут.")) return;
+  const response = await fetch("/_otkrytie/updates/releases", {
+    method:"POST",headers:{Authorization:"Bearer "+token,"X-Otkrytie-Apply":target},credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(35000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (response.status !== 202) throw new Error(data.message || "Обновление не запустилось.");
+  applying = {target, deadline: Date.now() + 1800000};
+  byId("apply-release").hidden = true;
+  message.textContent = "Обновление до " + target + " запущено. Не выключайте сервер.";
+}
 async function refresh({quiet=false}={}) {
   const epoch = sessionEpoch;
   const response = await fetch("/_otkrytie/updates/status", {
     method:"POST",headers:{Authorization:"Bearer "+token},credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(25000)
   });
   if (epoch !== sessionEpoch) return;
+  if (applying && Date.now() < applying.deadline && !response.ok) throw new Error("Идёт обновление, панель временно недоступна.");
   if (response.status === 403) { clear(); throw new Error("Требуется действующая роль root. Войдите снова."); }
   if (!response.ok) throw new Error("Диагностика временно недоступна.");
   const data = await response.json();
@@ -142,6 +164,13 @@ async function refresh({quiet=false}={}) {
   render(data);
   setText("poll-state","");
   if (!quiet) message.textContent = "Сведения обновлены.";
+  if (applying && data.installed_version === applying.target && !data.operation?.record) {
+    message.textContent = "Обновление до " + applying.target + " завершено. Обновите страницу.";
+    applying = null;
+  } else if (applying && data.history?.entries?.some(e => e.target === applying.target && ["rolled_back","rollback_failed"].includes(e.event))) {
+    message.textContent = "Обновление не выполнено, смотрите историю и журнал сервера.";
+    applying = null;
+  }
 }
 function schedulePoll() {
   if (pollTimer !== null) clearTimeout(pollTimer);
@@ -197,6 +226,7 @@ form.addEventListener("submit", event => {
   });
 });
 byId("refresh").addEventListener("click", () => run(refresh));
+byId("apply-release").addEventListener("click", () => run(applyRelease));
 byId("auto-refresh").addEventListener("change", schedulePoll);
 document.addEventListener("visibilitychange", schedulePoll);
 byId("check-release").addEventListener("click", () => run(checkRelease));
