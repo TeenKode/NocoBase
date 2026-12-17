@@ -50,6 +50,8 @@ def check():
     pre_as_of_ci.seed(call, root, scope_link)
     import edu_class_ci
     edu_class_ci.seed(call, root)
+    import edu_form_readiness_ci
+    edu_form_readiness_ci.seed(call, root)
     import hr_assignment_ci
     hr_assignment_ci.seed(call, root)
     import soc_meal_coverage_ci

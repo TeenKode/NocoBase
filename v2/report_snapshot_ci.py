@@ -9,8 +9,10 @@ import select
 import shutil
 import subprocess
 import tempfile
+import time
 
 import edu_class_ci
+import edu_form_readiness_ci
 from period_restore_ci import RESTORED
 import pre_as_of_ci
 import soc_meal_coverage_ci
@@ -22,6 +24,45 @@ PREVIOUS_PRE_SHA256 = 'ba886009403f4b14b5c999b57baafd1eec0792f3b6b57753dd32b2584
 PRE_METRICS = {'activeDepartments': 1, 'scopedGroups': 2, 'scopedGroupsWithDatedHistory': 2,
                'activeEnrollmentPeriods': 2, 'distinctEnrolledPeople': 2, 'groupsWithActiveEnrollments': 2}
 EDU_METRICS = {'first': 2, 'second': 2, 'both': 1, 'onlyFirst': 1, 'onlySecond': 1}
+
+
+def observed_restore_sessions(pg, database):
+    if not RESTORED.fullmatch(database):
+        raise ValueError('Report session observer requires a verified isolated restore')
+    # Use the maintenance DB so the administrative witness is not itself
+    # a client of the synthetic restore being checked.
+    rows = pg('psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', 'postgres', '-c', f"""
+        SELECT coalesce(jsonb_agg(jsonb_build_object('pid', pid, 'type', backend_type, 'state', state)
+                                  ORDER BY pid), '[]'::jsonb)
+        FROM pg_catalog.pg_stat_activity WHERE datname = '{database}'
+    """)
+    result = json.loads(rows)
+    if not isinstance(result, list) or any(
+            not isinstance(row, dict) or row.keys() != {'pid', 'type', 'state'}
+            or type(row['pid']) is not int or row['pid'] <= 0
+            or any(row[key] is not None and not isinstance(row[key], str) for key in ('type', 'state'))
+            for row in result):
+        raise ValueError('Unexpected synthetic restore session evidence')
+    return result
+
+
+def await_restore_idle(pg, database):
+    # Administrative evidence only: don't retry or bypass the actual product
+    # query. The stopped fixture may briefly have a closing session or a
+    # maintenance worker hidden from the ordinary reader.
+    deadline = time.monotonic() + 8
+    reported = False
+    while True:
+        peers = observed_restore_sessions(pg, database)
+        if not peers:
+            return
+        if not reported:
+            print('Synthetic restore waiting for observed sessions: ' + json.dumps(peers, sort_keys=True), flush=True)
+            reported = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('Synthetic restore did not become idle: ' + json.dumps(peers, sort_keys=True))
+        time.sleep(min(0.1, remaining))
 
 
 def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner=subprocess.run):
@@ -37,6 +78,7 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
     year = lookup(f"""SELECT id FROM public."schoolAcademicYears" WHERE title='{pre_as_of_ci.YEAR}'""")
     scope = lookup(f"""SELECT id FROM public."schoolReportingScopes" WHERE code='{pre_as_of_ci.PREFIX}valid'""")
     classroom = lookup(f"""SELECT id FROM public."schoolClasses" WHERE title='{edu_class_ci.PREFIX}selected'""")
+    form_class = lookup(f"""SELECT id FROM public."schoolClasses" WHERE title='{edu_form_readiness_ci.PREFIX}selected'""")
     meal_department = lookup(f"SELECT id FROM public.departments WHERE title='{soc_meal_coverage_ci.PREFIX}selected'")
     day = pre_as_of_ci.DAY
     scripts = Path(__file__).resolve().parents[1] / 'scripts'
@@ -70,6 +112,9 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
             ('EDU', scripts / 'edu_class_endpoints.sql',
              {'class_id': classroom, 'year_id': year, 'first_date': '2027-01-10', 'second_date': '2027-01-11'},
              EDU_METRICS),
+            ('EDU forms', scripts / 'edu_form_readiness_as_of.sql',
+             {'class_id': form_class, 'year_id': year, 'observed_on': edu_form_readiness_ci.DAY},
+             edu_form_readiness_ci.ACTIVE_METRICS),
             ('SOC', scripts / 'soc_meal_coverage_as_of.sql',
              {'department_id': meal_department, 'observed_on': soc_meal_coverage_ci.DAY},
              soc_meal_coverage_ci.ACTIVE_METRICS),
@@ -77,6 +122,8 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
 
         def check_reports(*, masked_pid=None):
             for label, path, variables, metrics in cases:
+                if masked_pid is None:
+                    await_restore_idle(pg, database)
                 response = query(path, variables, masked_pid=masked_pid)
                 expected = {'metrics': metrics}
                 if masked_pid is not None:
@@ -85,6 +132,9 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
                     response = response[1:]
                     expected = {'blockers': ['snapshot_not_admitted']}
                 if len(response) != 1 or json.loads(response[0]) != expected:
+                    if masked_pid is None:
+                        print(label + ' unexpected idle control; observed synthetic restore sessions: '
+                              + json.dumps(observed_restore_sessions(pg, database), sort_keys=True), flush=True)
                     raise ValueError(label + ' snapshot had unexpected idle/competing-peer admission')
 
         private = staging / 'receipts'
@@ -94,6 +144,8 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         current, previous, blocked = (private / name for name in ('current.json', 'previous.json', 'blocked.json'))
 
         def check_receipt(action, path, *, status=None, refusal=None):
+            if status:
+                await_restore_idle(pg, database)
             command = ['runuser', '-u', 'postgres', '--', 'python3', str(staging / 'pre_observation.py'), action,
                        '--receipt', str(path), '--snapshot-db', database, '--scope-id', scope, '--year-id', year,
                        '--observed-on', day]
@@ -159,4 +211,4 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         check_receipt('verify', current, status='aggregate_match')
         if set(private.iterdir()) != set(states) or any(receipt_state(path) != state for path, state in states.items()):
             raise ValueError('Busy snapshot or stale replay changed PRE receipt files')
-    print('PRE, EDU and SOC: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
+    print('PRE, EDU endpoints and form readiness, SOC: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')

@@ -134,6 +134,8 @@ jobs:
           python3 scripts/test-pre-observation.py
       - name: Validate EDU class endpoint command guards
         run: python3 scripts/test-edu-class-endpoints.py
+      - name: Validate EDU form readiness command guards
+        run: python3 scripts/test-edu-form-readiness-as-of.py
       - name: Validate HR assignment count command guards
         run: python3 scripts/test-hr-assignment-as-of.py
       - name: Validate SOC meal coverage command guards
