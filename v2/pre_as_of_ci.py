@@ -1,5 +1,8 @@
 """Synthetic PRE report setup and product CLI checks against a verified restore."""
+import hashlib
 import json
+import os
+import pwd
 from pathlib import Path
 import re
 import shutil
@@ -124,8 +127,8 @@ def verify_restored(pg, database, *, runner=subprocess.run):
     with tempfile.TemporaryDirectory(prefix='pre-asof-ci-', dir='/tmp') as staging:
         staging = Path(staging)
         staging.chmod(0o755)
-        for kind in ('py', 'sql'):
-            source = scripts / f'pre_enrollment_as_of.{kind}'
+        for filename in ('pre_enrollment_as_of.py', 'pre_enrollment_as_of.sql', 'pre_observation.py'):
+            source = scripts / filename
             dest = staging / source.name
             shutil.copyfile(source, dest)
             dest.chmod(0o644)
@@ -172,4 +175,69 @@ def verify_restored(pg, database, *, runner=subprocess.run):
             (PREFIX + 'unknown-group-year', 'unresolved_group_attribution'),
         ]:
             check(code, blocker=blocker)
+        observation_scopes = {kind: lookup(f"""SELECT id FROM public."schoolReportingScopes"
+                                                      WHERE code='{PREFIX}{kind}'""")
+                              for kind in ('valid', 'zero', 'missing-history')}
+        verify_private_observation(staging, database, year, observation_scopes, runner)
     print('PRE: exact-date internal aggregates, transfer, zero and refusals verified on read-only native restore')
+
+
+def verify_private_observation(staging, database, year, scopes, runner):
+    # Stage public code as above. Only the already authorized restore operator
+    # may access even this synthetic observation receipt.
+    private = staging / 'observations'
+    private.mkdir(mode=0o700)
+    actor = pwd.getpwnam('postgres') if os.geteuid() == 0 else pwd.getpwuid(os.geteuid())
+    os.chown(private, actor.pw_uid, actor.pw_gid)
+    program = staging / 'pre_observation.py'
+    receipt = private / 'original.json'
+
+    def check(action, path, *, scope='valid', on=DAY, status=None, refusal=None):
+        command = ['runuser', '-u', 'postgres', '--', 'python3', str(program), action,
+                   '--receipt', str(path), '--snapshot-db', database, '--scope-id', scopes[scope],
+                   '--year-id', year, '--observed-on', on]
+        result = runner(command, cwd=staging, capture_output=True, text=True, timeout=45)
+        if refusal:
+            if (result.returncode, result.stdout, result.stderr) != (
+                    1, '', f'PRE observation unavailable: {refusal}\n'):
+                raise ValueError('Expected private PRE receipt refusal: ' + refusal)
+        elif result.returncode or result.stderr or json.loads(result.stdout) != {
+                'status': status, 'sourceIdentityVerified': False}:
+            raise ValueError('Unexpected private PRE receipt result on verified restore')
+
+    check('capture', receipt, status='receipt_created')
+    capture_bytes = receipt.read_bytes()
+    observation = json.loads(capture_bytes)
+    public_query_sha = hashlib.sha256((staging / 'pre_enrollment_as_of.sql').read_bytes()).hexdigest()
+    if (receipt.stat().st_mode & 0o7777 != 0o600
+            or observation.keys() != {'format', 'basis', 'capturedAtUtc', 'publicQuerySha256', 'observation'}
+            or observation['publicQuerySha256'] != public_query_sha
+            or observation['observation'] != {
+                'scopeId': scopes['valid'], 'academicYearId': year, 'observedOn': DAY, 'activeDepartments': 1,
+                'activeEnrollmentPeriods': 2, 'distinctEnrolledPeople': 2, 'groupsWithActiveEnrollments': 2,
+                'scopedGroups': 2, 'scopedGroupsWithDatedHistory': 2}):
+        raise ValueError('Incorrect private PRE receipt contents or permissions')
+
+    check('verify', receipt, status='aggregate_match')
+    check('capture', receipt, refusal='receipt_exists')
+    check('verify', receipt, on='2026-12-30', refusal='observation_context_mismatch')
+
+    # Same eligible scope and headcount as the authentic test receipt, but one
+    # occupied group instead of two. This exercises all counters, not just people.
+    observation['observation']['groupsWithActiveEnrollments'] = 1
+    altered = private / 'altered.json'
+    altered.write_text(json.dumps(observation), encoding='utf-8')
+    altered.chmod(0o600)
+    os.chown(altered, actor.pw_uid, actor.pw_gid)
+    check('verify', altered, refusal='aggregate_mismatch')
+    zero = private / 'zero.json'
+    check('capture', zero, scope='zero', status='receipt_created')
+    known_zero = json.loads(zero.read_bytes())['observation']
+    if known_zero['distinctEnrolledPeople'] != 0 or known_zero['scopedGroupsWithDatedHistory'] != 1:
+        raise ValueError('PRE receipt confused a qualified zero with absent evidence')
+    check('verify', zero, scope='zero', status='aggregate_match')
+    check('capture', private / 'missing.json', scope='missing-history', refusal='missing_scoped_group_history')
+    if receipt.read_bytes() != capture_bytes or {path.name for path in private.iterdir()} != {
+            receipt.name, altered.name, zero.name}:
+        raise ValueError('PRE receipt replay or refusal modified published evidence')
+    print('PRE: private observation captured and aggregate replayed on verified restore; no-clobber and refusals proved')

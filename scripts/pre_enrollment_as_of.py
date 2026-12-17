@@ -1,6 +1,7 @@
 """Count recorded preschool enrollments on a verified local restore snapshot."""
 import argparse
 from datetime import date
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -87,20 +88,24 @@ def result_of(raw):
                 and sorted(set(issues)) == issues):
             raise Refused(', '.join(issues))
     if doc.keys() == {'metrics'}:
-        metrics = doc['metrics']
-        if (isinstance(metrics, dict) and metrics.keys() == METRICS
-                and all(type(value) is int and 0 <= value <= int(MAX_ID) for value in metrics.values())):
-            periods, people = metrics['activeEnrollmentPeriods'], metrics['distinctEnrolledPeople']
-            groups = metrics['groupsWithActiveEnrollments']
-            scoped = metrics['scopedGroups']
-            if (0 < metrics['activeDepartments'] <= scoped == metrics['scopedGroupsWithDatedHistory']
-                    and groups <= scoped and people == periods
-                    and (0 < groups <= periods or groups == periods == 0)):
-                return metrics
+        return validated_metrics(doc['metrics'])
     raise Refused('unexpected_snapshot_response')
 
 
-def count(args):
+def validated_metrics(metrics):
+    if (isinstance(metrics, dict) and metrics.keys() == METRICS
+            and all(type(value) is int and 0 <= value <= int(MAX_ID) for value in metrics.values())):
+        periods, people = metrics['activeEnrollmentPeriods'], metrics['distinctEnrolledPeople']
+        groups, scoped = metrics['groupsWithActiveEnrollments'], metrics['scopedGroups']
+        if (0 < metrics['activeDepartments'] <= scoped == metrics['scopedGroupsWithDatedHistory']
+                and groups <= scoped and people == periods
+                and (0 < groups <= periods or groups == periods == 0)):
+            return metrics
+    raise Refused('unexpected_snapshot_response')
+
+
+def evaluate(args, *, expected_query_sha256=None):
+    """Run the fixed SQL; fingerprint only the same public statement bytes."""
     psql = shutil.which('psql', path=ENV['PATH'])
     if psql is None:
         raise Refused('snapshot_query_failed')
@@ -110,23 +115,35 @@ def count(args):
                        ('observed_on', args.observed_on)]:
         command.extend(['-v', f'{key}={value}'])
     try:
-        proc = subprocess.run(command, input=SQL.read_bytes(), env=ENV, capture_output=True, timeout=35)
+        statement = SQL.read_bytes()
+        public_query_sha256 = hashlib.sha256(statement).hexdigest()
+        if expected_query_sha256 is not None and expected_query_sha256 != public_query_sha256:
+            raise Refused('query_version_mismatch')
+        proc = subprocess.run(command, input=statement, env=ENV, capture_output=True, timeout=35)
     except (OSError, subprocess.SubprocessError):
         raise Refused('snapshot_query_failed') from None
     if proc.returncode:
         # SQL/connection errors can include identifying data. Never echo them.
         raise Refused('snapshot_query_failed')
-    return result_of(proc.stdout)
+    return result_of(proc.stdout), public_query_sha256
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def count(args):
+    return evaluate(args)[0]
+
+
+def add_snapshot_arguments(parser):
     parser.add_argument('--snapshot-db', required=True, type=snapshot_name)
     parser.add_argument('--scope-id', required=True, type=exact_id)
     parser.add_argument('--year-id', required=True, type=exact_id)
     parser.add_argument('--observed-on', required=True, type=calendar_date)
     parser.add_argument('--local-endpoint', default='/var/run/postgresql', type=local_endpoint)
     parser.add_argument('--port', default='5432', type=pg_port)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_snapshot_arguments(parser)
     args = parser.parse_args(argv)
     try:
         metrics = count(args)
