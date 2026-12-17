@@ -14,9 +14,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Reject mutable action references
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          workflow = pathlib.Path(".github/workflows/nocobase-v2.yml")
+          refs = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", workflow.read_text(), re.M)
+          def validate(refs):
+              if not refs:
+                  raise ValueError("No action references found")
+              for ref in refs:
+                  if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                      raise ValueError(f"Unpinned action: {ref}")
+          validate(refs)
+          # Ensure the validator also accepts a complete immutable SHA.
+          validate(["actions/checkout@" + "a" * 40])
+          # Regression cases: reject mutable tags, branches and truncated SHAs.
+          for invalid in ([], ["actions/checkout@v4"], ["actions/checkout@main"], ["actions/checkout@11d5960"], ["actions/checkout@" + "g" * 40], ["actions/checkout@" + "a" * 41], ["actions/checkout@" + "a" * 40 + "/extra"]):
+              try:
+                  validate(invalid)
+              except ValueError:
+                  pass
+              else:
+                  raise RuntimeError(f"Invalid references accepted: {invalid}")
+          PY
       - name: Verify short bootstrap against immutable published preview
         run: |
           bash -n v2/install.sh
@@ -33,10 +58,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
       - run: npm install --global yarn@1.22.22
@@ -98,20 +123,12 @@ jobs:
           node --check v2/update-web.js
           node --test v2/test-update-log-ui.cjs
           node --test v2/test-update-session-ui.cjs
+      - name: Install native CI dependencies with job-local signed APT sources
+        run: |
+          python3 scripts/test-ci-native-apt.py
+          python3 scripts/ci_native_apt.py
       - name: Start native PostgreSQL 17
         run: |
-          if [[ ! -x /usr/lib/postgresql/17/bin/postgres ]]; then
-            # Ubuntu Noble does not ship PostgreSQL 17 in its default repositories.
-            key="$(mktemp)"
-            curl --fail --silent --show-error --location --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
-            fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="fpr" && !seen++ {print $10}')"
-            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
-            sudo install -m 0644 "$key" /usr/share/keyrings/postgresql-pgdg.asc
-            rm -f "$key"
-            echo 'deb [signed-by=/usr/share/keyrings/postgresql-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/otkrytie-pgdg.list >/dev/null
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17
-          fi
           while read -r version cluster; do
             sudo pg_ctlcluster "$version" "$cluster" stop
           done < <(pg_lsclusters --no-header | awk '$4 ~ /^online/ {print $1, $2}')
@@ -126,11 +143,7 @@ jobs:
       - name: Verify panel update unit hand-off on real systemd
         run: sudo env GITHUB_ACTIONS=true python3 v2/web_update_native_ci.py
       - name: Ensure native nginx is available
-        run: |
-          if ! command -v nginx >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends nginx
-          fi
+        run: nginx -v
       - name: Verify repository dependency snapshot
         run: |
           cd v2/dependencies
@@ -140,7 +153,7 @@ jobs:
         run: bash v2/smoke-ci.sh
       - name: Save public dependency manifest and lockfile for review
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nocobase-v2-dependencies
           path: ${{ runner.temp }}/nocobase-v2-dependencies/
@@ -188,14 +201,14 @@ jobs:
             echo 'Untrusted fingerprint accepted' >&2; exit 1
           fi
       - name: Save separately trusted launcher candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-preview-launcher
           path: ${{ runner.temp }}/preview-launcher/install-preview.sh
           if-no-files-found: error
           retention-days: 7
       - name: Save acceptance candidate (not a signed release)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-v2-preview
           path: ${{ runner.temp }}/v2-preview-bundle/
@@ -212,11 +225,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: otkrytie-v2-preview
           path: ${{ runner.temp }}/signed-preview
@@ -253,7 +266,7 @@ jobs:
           set -euo pipefail
           bundle="$RUNNER_TEMP/signed-preview"
           python3 v2/install-signed-preview.py --directory "$bundle" --public-key "$bundle/release.pub" --fingerprint "$EXPECTED_FINGERPRINT" --version "$(cat VERSION)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-signed-preview
           path: ${{ runner.temp }}/signed-preview/
@@ -261,7 +274,7 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: otkrytie-preview-launcher
           path: ${{ runner.temp }}/preview-launcher
@@ -277,7 +290,7 @@ jobs:
           (cd "$out" && sha256sum --strict -c DELIVERY.SHA256SUMS)
           bash "$out/otkrytie-$version-install.sh" --verify-only "$out/otkrytie-$version-signed.zip" "$version" "$EXPECTED_FINGERPRINT"
           sha256sum "$out/otkrytie-$version-install.sh"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: otkrytie-versioned-delivery
           path: ${{ runner.temp }}/versioned-delivery/
@@ -293,7 +306,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -314,7 +327,7 @@ jobs:
           fi
           test -z "$(git ls-remote --tags origin "refs/tags/v$version")"
           echo "version=$version" >>"$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.release.outputs.version != ''
         with:
           name: otkrytie-versioned-delivery
