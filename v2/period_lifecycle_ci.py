@@ -1,4 +1,5 @@
 """CI-only lifecycle of native PostgreSQL period checks across NocoBase upgrade."""
+import json
 import os
 from pathlib import Path
 import re
@@ -130,9 +131,16 @@ def main(work):
             raise ValueError('Native upgrade changed dependency contract')
         if native.run(['ss', '-H', '-ltn', 'sport = :13002'], capture=True).strip():
             raise ValueError('Native upgrade left a clone listener')
-        subprocess.run(['sudo', '--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT', 'python3', '-B',
-                        str(Path(__file__).with_name('rehearse-backup-ci.py')), '--period-lifecycle'],
-                       check=True, timeout=600)
+        result = subprocess.run(
+            ['sudo', '--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT', 'python3', '-B',
+             str(Path(__file__).with_name('rehearse-backup-ci.py')), '--period-lifecycle', '--pre-workbook'],
+            check=True, timeout=600, stdout=subprocess.PIPE)
+        import pre_workbook_runtime_ci
+        # Only the validated aggregate projection crosses into a separate
+        # freshly initialized export runtime. Don't pipe or log receipt bytes.
+        if not 0 < len(result.stdout) < 4096:
+            raise ValueError('Missing bounded synthetic workbook proof')
+        pre_workbook_runtime_ci.verify(root / 'app', json.loads(result.stdout.decode('utf-8')))
         if table_snapshot(lambda sql: pg(SOURCE_DB, sql)) != before or native.fingerprint(SOURCE_DB) != source_core:
             raise ValueError('Lifecycle experiment changed source data')
         if model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school:

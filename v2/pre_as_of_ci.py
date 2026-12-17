@@ -110,7 +110,7 @@ def seed(call, root, scope_link):
            scopeId=historical_site, siteId=site, startsOn='2026-09-01', endsBefore=DAY)
 
 
-def verify_restored(pg, database, *, runner=subprocess.run):
+def verify_restored(pg, database, *, runner=subprocess.run, project_workbook=False):
     if not RESTORED.fullmatch(database):
         raise ValueError('PRE aggregate test requires a verified isolated restore')
 
@@ -178,11 +178,13 @@ def verify_restored(pg, database, *, runner=subprocess.run):
         observation_scopes = {kind: lookup(f"""SELECT id FROM public."schoolReportingScopes"
                                                       WHERE code='{PREFIX}{kind}'""")
                               for kind in ('valid', 'zero', 'missing-history')}
-        verify_private_observation(staging, database, year, observation_scopes, runner)
+        projection = verify_private_observation(staging, database, year, observation_scopes, runner,
+                                                project_workbook=project_workbook)
     print('PRE: exact-date internal aggregates, transfer, zero and refusals verified on read-only native restore')
+    return projection
 
 
-def verify_private_observation(staging, database, year, scopes, runner):
+def verify_private_observation(staging, database, year, scopes, runner, *, project_workbook=False):
     # Stage public code as above. Only the already authorized restore operator
     # may access even this synthetic observation receipt.
     private = staging / 'observations'
@@ -192,8 +194,9 @@ def verify_private_observation(staging, database, year, scopes, runner):
     program = staging / 'pre_observation.py'
     receipt = private / 'original.json'
 
-    def check(action, path, *, scope='valid', on=DAY, status=None, refusal=None):
-        command = ['runuser', '-u', 'postgres', '--', 'python3', str(program), action,
+    def check(action, path, *, scope='valid', on=DAY, status=None, refusal=None, projection=False):
+        target = [str(staging / 'pre_workbook_ci.py')] if projection else [str(program), action]
+        command = ['runuser', '-u', 'postgres', '--', 'python3', *target,
                    '--receipt', str(path), '--snapshot-db', database, '--scope-id', scopes[scope],
                    '--year-id', year, '--observed-on', on]
         result = runner(command, cwd=staging, capture_output=True, text=True, timeout=45)
@@ -201,6 +204,10 @@ def verify_private_observation(staging, database, year, scopes, runner):
             if (result.returncode, result.stdout, result.stderr) != (
                     1, '', f'PRE observation unavailable: {refusal}\n'):
                 raise ValueError('Expected private PRE receipt refusal: ' + refusal)
+        elif projection:
+            if result.returncode or result.stderr:
+                raise ValueError('Qualified synthetic PRE receipt did not project')
+            return json.loads(result.stdout)
         elif result.returncode or result.stderr or json.loads(result.stdout) != {
                 'status': status, 'sourceIdentityVerified': False}:
             raise ValueError('Unexpected private PRE receipt result on verified restore')
@@ -241,3 +248,36 @@ def verify_private_observation(staging, database, year, scopes, runner):
             receipt.name, altered.name, zero.name}:
         raise ValueError('PRE receipt replay or refusal modified published evidence')
     print('PRE: private observation captured and aggregate replayed on verified restore; no-clobber and refusals proved')
+    if not project_workbook:
+        return None
+
+    from pre_workbook_ci import checked_rows
+    from report_snapshot_ci import PREVIOUS_PRE_SHA256, receipt_file_state
+    projector = staging / 'pre_workbook_ci.py'
+    shutil.copyfile(Path(__file__).with_name(projector.name), projector)
+    projector.chmod(0o644)
+
+    def fixture(name, raw):
+        path = private / name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        os.chown(path, actor.pw_uid, actor.pw_gid)
+        return path
+
+    original = json.loads(capture_bytes)
+    old = fixture('older-query.json', json.dumps(dict(original, publicQuerySha256=PREVIOUS_PRE_SHA256)).encode())
+    unqualified = fixture('missing-history-receipt.json', json.dumps(dict(
+        original, observation=dict(original['observation'], scopeId=scopes['missing-history']))).encode())
+    invalid = fixture('invalid.json', b'{"format":"invalid","format":"duplicate"}')
+    before = {path: receipt_file_state(path) for path in private.iterdir()}
+    check('verify', invalid, projection=True, refusal='invalid_receipt')
+    check('verify', old, projection=True, refusal='query_version_mismatch')
+    check('verify', altered, projection=True, refusal='aggregate_mismatch')
+    check('verify', receipt, projection=True, on='2026-12-30', refusal='observation_context_mismatch')
+    check('verify', unqualified, projection=True, scope='missing-history', refusal='missing_scoped_group_history')
+    rows = checked_rows([check('verify', receipt, projection=True),
+                         check('verify', zero, scope='zero', projection=True)])
+    if before != {path: receipt_file_state(path) for path in private.iterdir()}:
+        raise ValueError('Synthetic workbook projection changed existing private receipts')
+    print('PRE XLSX: missing history, old query, mismatch, wrong coordinates and invalid receipt emitted no projection', flush=True)
+    return rows

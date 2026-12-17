@@ -66,7 +66,14 @@ def await_restore_idle(pg, database):
         time.sleep(min(0.1, remaining))
 
 
-def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner=subprocess.run):
+def receipt_file_state(path):
+    info = path.stat()
+    return (path.read_bytes(), info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_ctime_ns, info.st_mtime_ns)
+
+
+def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner=subprocess.run,
+                           project_workbook=False):
     if not RESTORED.fullmatch(database):
         raise ValueError('Report session check requires a verified isolated restore')
 
@@ -109,6 +116,10 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         for name in ('pre_enrollment_as_of.py', 'pre_enrollment_as_of.sql', 'pre_observation.py'):
             shutil.copyfile(scripts / name, staging / name)
             (staging / name).chmod(0o644)
+        if project_workbook:
+            projection = staging / 'pre_workbook_ci.py'
+            shutil.copyfile(Path(__file__).with_name(projection.name), projection)
+            projection.chmod(0o644)
         pre_sql = staging / 'pre_enrollment_as_of.sql'
         cases = (
             ('PRE', pre_sql, {'scope_id': scope, 'year_id': year, 'observed_on': day}, PRE_METRICS),
@@ -150,10 +161,11 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         os.chown(private, actor.pw_uid, actor.pw_gid)
         current, previous, blocked = (private / name for name in ('current.json', 'previous.json', 'blocked.json'))
 
-        def check_receipt(action, path, *, status=None, refusal=None):
+        def check_receipt(action, path, *, status=None, refusal=None, project=False):
             if status:
                 await_restore_idle(pg, database)
-            command = ['runuser', '-u', 'postgres', '--', 'python3', str(staging / 'pre_observation.py'), action,
+            target = [str(projection)] if project else [str(staging / 'pre_observation.py'), action]
+            command = ['runuser', '-u', 'postgres', '--', 'python3', *target,
                        '--receipt', str(path), '--snapshot-db', database, '--scope-id', scope, '--year-id', year,
                        '--observed-on', day]
             result = runner(command, cwd=staging, capture_output=True, text=True, timeout=45)
@@ -165,11 +177,6 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
                     'status': status, 'sourceIdentityVerified': False}:
                 raise ValueError('Unexpected PRE receipt result in the competing-peer case')
 
-        def receipt_state(path):
-            info = path.stat()
-            return (path.read_bytes(), info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
-                    info.st_ctime_ns, info.st_mtime_ns)
-
         check_reports()
         check_receipt('capture', current, status='receipt_created')
         receipt = json.loads(current.read_bytes())
@@ -179,7 +186,7 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
         previous.write_text(json.dumps(receipt, sort_keys=True) + '\n', encoding='ascii')
         previous.chmod(0o600)
         os.chown(previous, actor.pw_uid, actor.pw_gid)
-        states = {path: receipt_state(path) for path in (current, previous)}
+        states = {path: receipt_file_state(path) for path in (current, previous)}
         check_receipt('verify', current, status='aggregate_match')
         check_receipt('verify', previous, refusal='query_version_mismatch')
         check_receipt('capture', previous, refusal='receipt_exists')
@@ -204,6 +211,8 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
                 check_receipt('capture', blocked, refusal='snapshot_not_admitted')
                 check_receipt('verify', current, refusal='snapshot_not_admitted')
                 check_receipt('verify', previous, refusal='query_version_mismatch')
+                if project_workbook:
+                    check_receipt('verify', current, refusal='snapshot_not_admitted', project=True)
             finally:
                 try:
                     peer.communicate(b'\\q\n', timeout=10)
@@ -216,6 +225,6 @@ def verify_masked_backends(pg, database, *, peer_runner=subprocess.Popen, runner
 
         check_reports()
         check_receipt('verify', current, status='aggregate_match')
-        if set(private.iterdir()) != set(states) or any(receipt_state(path) != state for path, state in states.items()):
+        if set(private.iterdir()) != set(states) or any(receipt_file_state(path) != state for path, state in states.items()):
             raise ValueError('Busy snapshot or stale replay changed PRE receipt files')
     print('PRE, EDU endpoints and form readiness, SOC and CORE person IDs: ordinary-role masked peer refused; busy and stale PRE receipts preserved on native restore')
