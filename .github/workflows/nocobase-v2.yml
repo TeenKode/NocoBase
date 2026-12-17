@@ -142,6 +142,8 @@ jobs:
         run: python3 scripts/test-hr-assignment-as-of.py
       - name: Validate SOC meal coverage command guards
         run: python3 scripts/test-soc-meal-coverage-as-of.py
+      - name: Validate CORE person external-ID diagnostic guards
+        run: python3 scripts/test-person-external-id-overlap.py
       - name: Install native CI dependencies with job-local signed APT sources
         run: |
           python3 scripts/test-ci-native-apt.py

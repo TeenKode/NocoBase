@@ -315,6 +315,7 @@ def main():
                     import edu_form_readiness_ci
                     import edu_transfer_rehearsal_ci
                     import hr_assignment_ci
+                    import person_external_id_overlap_ci
                     import pre_as_of_ci
                     import report_snapshot_ci
                     import soc_meal_coverage_ci
@@ -327,6 +328,8 @@ def main():
                     soc_meal_coverage_ci.verify_restored(pg, target)
                     hr_assignment_ci.verify_masked_backend(pg, target)
                     report_snapshot_ci.verify_masked_backends(pg, target)
+                    person_external_id_overlap_ci.verify_independent_fixture(
+                        pg, target, work, schema=schema, inventory=inventory)
                     if schema(target) != before_schema or inventory(target, work) != before_inventory:
                         raise ValueError("School read-only commands changed restored snapshot")
 
