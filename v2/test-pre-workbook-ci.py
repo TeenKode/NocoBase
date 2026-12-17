@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,6 +15,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import pre_observation as observation
 import pre_workbook_ci as workbook
+import pre_workbook_runtime_ci as runtime
 
 
 NUMBERS = (1, 1, 1, 0, 0, 0)
@@ -193,6 +195,94 @@ class WorkbookChecks(unittest.TestCase):
                        dict(before_sheet='<?xml-stylesheet type="text/xsl" href="https://example.test/x"?>')):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 workbook.check_workbook(self.package(**kwargs), [('Синтетика', 0)])
+
+
+class HostedDiagnostics(unittest.TestCase):
+    def test_emits_only_a_closed_reason_and_fixed_status_fields(self):
+        secret = b'DB_PASSWORD=private-fixture-data /private/runtime.env'
+        diagnostic = runtime.launch_failure(
+            'install', 1, secret, 'present', b'EROFS: read-only file system: ' + secret,
+            b'LoadState=loaded\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\nPrivate=' + secret)
+        self.assertEqual(diagnostic,
+                         'Native PRE workbook install failed: launcher=1, unit=exit-code, main=1/1, '
+                         'cause-class=read-only-filesystem, private-log=present')
+        for sample, expected in ((b'Failed to load environment files: ' + secret, 'environment-file'),
+                                 (b'Failed to connect to system scope bus: ' + secret, 'manager-unavailable'),
+                                 (b"Yarn hasn't been able to find a cache folder " + secret, 'yarn-cache'),
+                                 (b'28P01 password authentication failed ' + secret, 'database-login'),
+                                 (secret, 'unclassified')):
+            with self.subTest(expected=expected):
+                out = runtime.launch_failure('profile', None, sample, 'bad-log-state', b'',
+                                             b'LoadState=not-found\nResult=success\nExecMainStatus=' + secret)
+                self.assertEqual(out, 'Native PRE workbook profile failed: launcher=timeout, unit=unobserved, '
+                                 f'main=?/?, cause-class={expected}, private-log=unavailable')
+        duplicate = runtime.launch_failure('install', 1, b'', 'empty', b'',
+                                           b'LoadState=loaded\nResult=success\nResult=exit-code\nExecMainStatus=1')
+        self.assertEqual(duplicate, 'Native PRE workbook install failed: launcher=1, unit=unobserved, '
+                         'main=?/?, cause-class=unclassified, private-log=empty')
+
+    def test_log_reader_is_bounded_and_does_not_follow_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            native = Path(directory) / 'private.log'
+            self.assertEqual(runtime.private_log_tail(native, (0, 0)), ('absent', b''))
+            native.touch(mode=0o600)
+            info = native.stat()
+            identity = (info.st_dev, info.st_ino)
+            self.assertEqual(runtime.private_log_tail(native, identity), ('empty', b''))
+            native.write_bytes(b'x' * runtime.LOG_TAIL + b'REFUSED')
+            self.assertEqual(runtime.private_log_tail(native, identity),
+                             ('present', b'x' * (runtime.LOG_TAIL - 7) + b'REFUSED'))
+            with patch.object(runtime.os, 'geteuid', return_value=info.st_uid + 1):
+                self.assertEqual(runtime.private_log_tail(native, identity), ('unavailable', b''))
+            link = Path(directory) / 'alias.log'
+            link.symlink_to(native)
+            self.assertEqual(runtime.private_log_tail(link, identity), ('unavailable', b''))
+            link.unlink()
+            os.link(native, link)
+            self.assertEqual(runtime.private_log_tail(native, identity), ('unavailable', b''))
+            link.unlink()
+            for mode in (0o644, 0o700):
+                native.chmod(mode)
+                self.assertEqual(runtime.private_log_tail(native, identity), ('unavailable', b''))
+            replacement = Path(directory) / 'replacement.log'
+            replacement.touch(mode=0o600)
+            replacement.replace(native)
+            self.assertEqual(runtime.private_log_tail(native, identity), ('unavailable', b''))
+            native.unlink()
+            os.mkfifo(native, 0o600)
+            self.assertEqual(runtime.private_log_tail(native, identity), ('unavailable', b''))
+
+    def test_only_a_stopped_nonce_unit_with_no_remaining_job_allows_cleanup(self):
+        unit = 'otkrytie-pre-xlsx-ci-0123456789abcdef-install.service'
+        def state(load, active, pid=0, control=0):
+            return f'LoadState={load}\nActiveState={active}\nMainPID={pid}\nControlPID={control}\n'.encode('ascii')
+        for code, fields, jobs, allowed in (
+                (0, state('loaded', 'failed'), b'', True),
+                (0, state('loaded', 'inactive'), b'', True),
+                (5, b'LoadState=not-found\nActiveState=inactive\n', b'', True),
+                (1, state('loaded', 'inactive'), b'', False),
+                (0, state('loaded', 'activating', 88), b'', False),
+                (0, state('loaded', 'inactive', 88), b'', False),
+                (0, state('loaded', 'inactive', control=88), b'', False),
+                (0, state('loaded', 'inactive'), b'job remains', False),
+                (5, state('not-found', 'inactive'), b'job remains', False),
+                (0, state('loaded', 'inactive') + b'ActiveState=failed\n', b'', False),
+                (0, b'', b'', False),
+        ):
+            with self.subTest(code=code, fields=fields, jobs=jobs), patch.object(
+                    runtime, 'run', side_effect=[code, fields, jobs, 0]) as run:
+                self.assertIs(runtime.stop_fixture_unit(unit), allowed)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([cmd[2] for cmd in commands[:3]], ['stop', 'show', 'list-jobs'])
+                self.assertTrue(all(cmd[-1] == unit and '--force' not in cmd for cmd in commands))
+                self.assertEqual(len(commands), 4 if allowed and b'ActiveState=failed' in fields else 3)
+        with patch.object(runtime, 'run', side_effect=OSError('private wording')) as run:
+            self.assertFalse(runtime.stop_fixture_unit(unit))
+            run.assert_called_once()
+        with patch.object(runtime, 'run') as run:
+            with self.assertRaises(ValueError):
+                runtime.stop_fixture_unit('postgresql.service')
+            run.assert_not_called()
 
 
 if __name__ == '__main__':

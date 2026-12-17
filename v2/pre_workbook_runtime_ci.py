@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -18,6 +20,23 @@ NATIVE_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
               'PGCONNECT_TIMEOUT': '5', 'PGPASSFILE': '/dev/null'}
 TEMP_MARKER = 'ci-pre-temp-unavailable'
 TEMP_BYTES = b'ci-pre-private-byte-sentinel-ca4b'
+LOG_TAIL = 32 * 1024
+FAILURE_KINDS = (
+    ('manager-unavailable', (b'failed to connect to bus', b'failed to connect to system scope bus')),
+    ('transient-property', (b'unknown assignment', b'cannot set property', b'failed to set unit properties')),
+    ('environment-file', (b'failed to load environment files', b'failed to read environment file')),
+    ('filesystem-sandbox', (b'failed to set up mount namespacing', b'failed to apply mount namespace')),
+    ('read-only-filesystem', (b'erofs', b'read-only file system')),
+    ('workdir', (b'changing to the requested working directory failed', b'step chdir')),
+    ('command-exec', (b'failed to locate executable', b'failed to find executable', b'step exec', b'error command not found')),
+    ('yarn-cache', (b'yarn hasn\'t been able to find a cache folder',)),
+    ('database-login', (b'28p01', b'password authentication failed', b'no pg_hba.conf entry')),
+    ('database-permission', (b'42501', b'permission denied to create extension')),
+    ('database-connection', (b'econnrefused', b'could not connect to server')),
+    ('module-load', (b'module_not_found', b'cannot find module')),
+    ('missing-file', (b'enoent', b'no such file or directory')),
+    ('permission', (b'eacces', b'permission denied', b'operation not permitted')),
+)
 
 
 def run(args, *, data=None, timeout=60, must_pass=True):
@@ -25,6 +44,98 @@ def run(args, *, data=None, timeout=60, must_pass=True):
     if must_pass and result.returncode:
         raise ValueError('Unexpected native PRE workbook runtime command result')
     return result.stdout if must_pass else result.returncode
+
+
+def private_log_tail(path, identity):
+    """Read bounded evidence, never expose a native request, env value or path."""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        with os.fdopen(os.open(path, flags), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                    or identity != (info.st_dev, info.st_ino)):
+                return 'unavailable', b''
+            stream.seek(max(info.st_size - LOG_TAIL, 0))
+            tail = stream.read(LOG_TAIL)
+            return ('present' if tail else 'empty'), tail
+    except FileNotFoundError:
+        return 'absent', b''
+    except OSError:
+        return 'unavailable', b''
+
+
+def unit_properties(raw, allowed):
+    if len(raw) > 4096:
+        return {}
+    found = {}
+    for line in raw.splitlines():
+        name, separator, value = line.partition(b'=')
+        if name in allowed:
+            if not separator or name in found:
+                return {}
+            found[name] = value
+    return found
+
+
+def launch_failure(phase, launcher, service, log_state, log, unit):
+    # Evidence crosses the CI log boundary only as these fixed labels and
+    # process numbers. Keep the full stderr and service output private.
+    if phase not in ('install', 'profile', 'server'):
+        raise ValueError('Unknown native PRE runtime phase')
+    result_codes = {b'exit-code', b'signal', b'timeout', b'resources', b'protocol',
+                    b'core-dump', b'watchdog', b'oom-kill', b'start-limit-hit', b'success'}
+    observed = unit_properties(unit, {b'LoadState', b'Result', b'ExecMainCode', b'ExecMainStatus'})
+    safe = {}
+    if observed.get(b'LoadState') == b'loaded':
+        result = observed.get(b'Result')
+        if result in result_codes:
+            safe[b'Result'] = result.decode('ascii')
+        for name in (b'ExecMainCode', b'ExecMainStatus'):
+            if re.fullmatch(rb'[0-9]{1,3}', observed.get(name, b'')):
+                safe[name] = str(int(observed[name]))
+    evidence = (service[-LOG_TAIL:] + b'\n' + log[-LOG_TAIL:]).lower()
+    kind = next((label for label, matches in FAILURE_KINDS if any(term in evidence for term in matches)), 'unclassified')
+    if log_state not in ('present', 'empty', 'absent', 'unavailable'):
+        log_state = 'unavailable'
+    if launcher is None:
+        code = 'timeout'
+    elif type(launcher) is int and -255 <= launcher <= 255:
+        code = str(launcher)
+    else:
+        code = 'unknown'
+    return (f'Native PRE workbook {phase} failed: launcher={code}, '
+            f'unit={safe.get(b"Result", "unobserved")}, '
+            f'main={safe.get(b"ExecMainCode", "?")}/{safe.get(b"ExecMainStatus", "?")}, '
+            f'cause-class={kind}, private-log={log_state}')
+
+
+def stop_fixture_unit(name):
+    # A timeout in systemd-run kills the waiter, not its transient service.
+    # Never touch the fixture database until this exact service/job is gone.
+    if not re.fullmatch(r'otkrytie-pre-xlsx-ci-[0-9a-f]{16}-(install|profile|server)\.service', name):
+        raise ValueError('Invalid native PRE workbook fixture unit')
+    try:
+        stopped = run(['sudo', 'systemctl', 'stop', name], timeout=40, must_pass=False)
+        state = run(['sudo', 'systemctl', 'show', '--property=LoadState,ActiveState,MainPID,ControlPID', name],
+                    timeout=10)
+        jobs = run(['sudo', 'systemctl', 'list-jobs', '--no-pager', '--no-legend', '--full', name], timeout=10)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    fields = unit_properties(state, {b'LoadState', b'ActiveState', b'MainPID', b'ControlPID'})
+    load, active = fields.get(b'LoadState'), fields.get(b'ActiveState')
+    if jobs.strip() or active not in (b'inactive', b'failed'):
+        return False
+    if load == b'not-found':
+        return active == b'inactive' and all(fields.get(key, b'0') == b'0' for key in (b'MainPID', b'ControlPID'))
+    if load != b'loaded' or stopped != 0 or any(fields.get(key) != b'0' for key in (b'MainPID', b'ControlPID')):
+        return False
+    if active == b'failed':
+        try:
+            run(['sudo', 'systemctl', 'reset-failed', name], timeout=10, must_pass=False)
+        except (OSError, subprocess.SubprocessError):
+            pass  # Its inactivity was independently confirmed above.
+    return True
 
 
 def postgres(*args, data=None):
@@ -130,25 +241,62 @@ def verify(code, rows):
     environ = {'PATH': os.environ['PATH'], 'HOME': str(home), 'TMPDIR': str(temporary),
                'APP_ENV_PATH': str(runtime), 'STORAGE_PATH': str(storage),
                'APP_ENV': 'production', 'APP_HOST': '127.0.0.1', 'APP_PORT': str(PORT), 'CI': 'true'}
+    pending = set()
 
     def launch(label, args, *, server=False, first=False):
         executable = shutil.which(args[0], path=environ['PATH'])
         if not executable or not Path(executable).is_absolute():
             raise ValueError('Missing pinned native PRE executable')
-        command = ['sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + unit + '-' + label,
+        name = unit + '-' + label + '.service'
+        logfile = fixture / (label + '.log')
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            with os.fdopen(os.open(logfile, flags, 0o600), 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                info = os.fstat(stream.fileno())
+                identity = (info.st_dev, info.st_ino)
+        except OSError:
+            raise ValueError('Could not initialize private native PRE workbook launch evidence') from None
+        command = ['sudo', 'systemd-run', '--quiet', '--unit=' + name,
                    '--uid=' + str(os.getuid()), '--gid=' + str(os.getgid()), '--working-directory=' + str(app),
                    '--property=IPAddressDeny=any', '--property=IPAddressAllow=localhost',
                    '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
                    '--property=PrivateTmp=yes', '--property=ProtectSystem=strict',
                    '--property=ReadWritePaths=' + str(fixture), '--property=RuntimeMaxSec=240',
-                   '--property=StandardOutput=append:' + str(fixture / (label + '.log')),
+                   '--property=KillMode=control-group',
+                   '--property=StandardOutput=append:' + str(logfile),
                    '--property=StandardError=inherit', '--property=UMask=0077']
-        if not server:
+        if server:
+            command.append('--collect')
+        else:
+            # Keep a failed synchronous unit until its exact exit status has
+            # been recorded. It is reset below, always with the fresh nonce.
             command.append('--wait')
         if first:
             command.append('--property=EnvironmentFile=' + str(initial))
         command.extend('--setenv=' + key + '=' + value for key, value in environ.items())
-        run([*command, executable, *args[1:]], timeout=260 if not server else 30)
+        pending.add(name)
+        try:
+            launched = subprocess.run([*command, executable, *args[1:]], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, timeout=260 if not server else 30, check=False)
+            if launched.returncode == 0:
+                if not server:
+                    pending.remove(name)  # --wait confirmed the successful exit.
+                return
+            status = launched.returncode
+            output = launched.stdout + launched.stderr
+        except subprocess.TimeoutExpired as exc:
+            status = None
+            output = (exc.stdout or b'') + (exc.stderr or b'')
+        except OSError:
+            raise ValueError(f'Could not spawn native PRE workbook {label} launcher') from None
+        kind, private = private_log_tail(logfile, identity)
+        try:
+            unit_data = run(['sudo', 'systemctl', 'show', '--property=LoadState,Result,ExecMainCode,ExecMainStatus',
+                             name], timeout=10)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            unit_data = b''
+        raise ValueError(launch_failure(label, status, output, kind, private, unit_data))
 
     owned_role = owned_db = server_started = False
     try:
@@ -176,11 +324,8 @@ def verify(code, rows):
         exercise_runtime(workbook.Native(PORT), login, rows, storage,
                          lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
     finally:
-        if server_started:
-            run(['sudo', 'systemctl', 'stop', unit + '-server.service'], must_pass=False)
-            if listener(PORT) or run(['sudo', 'systemctl', 'is-active', '--quiet', unit + '-server.service'],
-                                     must_pass=False) == 0:
-                raise ValueError('Native PRE workbook fixture listener did not stop')
+        if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
+            raise ValueError('Native PRE workbook fixture stop unverified; synthetic database retained')
         if owned_db:
             postgres('dropdb', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
         if owned_role:
