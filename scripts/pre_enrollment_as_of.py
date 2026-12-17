@@ -67,7 +67,7 @@ def pg_port(value):
     return value
 
 
-def result_of(raw):
+def snapshot_metrics(raw, blocker_codes):
     def unique_keys(pairs):
         result = {}
         for name, value in pairs:
@@ -76,20 +76,26 @@ def result_of(raw):
             result[name] = value
         return result
 
+    if not isinstance(raw, bytes):
+        raise Refused('unexpected_snapshot_response')
     try:
-        doc = json.loads(raw, object_pairs_hook=unique_keys)
+        doc = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_keys)
     except (UnicodeError, ValueError, RecursionError):
         raise Refused('unexpected_snapshot_response') from None
     if not isinstance(doc, dict):
         raise Refused('unexpected_snapshot_response')
     if doc.keys() == {'blockers'}:
         issues = doc['blockers']
-        if (isinstance(issues, list) and issues and all(isinstance(code, str) and code in BLOCKERS for code in issues)
+        if (isinstance(issues, list) and issues and all(isinstance(code, str) and code in blocker_codes for code in issues)
                 and sorted(set(issues)) == issues):
             raise Refused(', '.join(issues))
     if doc.keys() == {'metrics'}:
-        return validated_metrics(doc['metrics'])
+        return doc['metrics']
     raise Refused('unexpected_snapshot_response')
+
+
+def result_of(raw):
+    return validated_metrics(snapshot_metrics(raw, BLOCKERS))
 
 
 def validated_metrics(metrics):
@@ -104,18 +110,17 @@ def validated_metrics(metrics):
     raise Refused('unexpected_snapshot_response')
 
 
-def evaluate(args, *, expected_query_sha256=None):
-    """Run the fixed SQL; fingerprint only the same public statement bytes."""
+def run_fixed_query(args, statement_path, parameters, *, expected_query_sha256=None):
+    """Run the caller's repository-fixed SQL, never an operator-supplied query."""
     psql = shutil.which('psql', path=ENV['PATH'])
     if psql is None:
         raise Refused('snapshot_query_failed')
     command = [psql, '-XqAtw', '--host', args.local_endpoint, '--port', args.port,
                '--dbname', args.snapshot_db, '-v', 'ON_ERROR_STOP=1']
-    for key, value in [('snapshot', args.snapshot_db), ('scope_id', args.scope_id), ('year_id', args.year_id),
-                       ('observed_on', args.observed_on)]:
+    for key, value in [('snapshot', args.snapshot_db), *parameters]:
         command.extend(['-v', f'{key}={value}'])
     try:
-        statement = SQL.read_bytes()
+        statement = statement_path.read_bytes()
         public_query_sha256 = hashlib.sha256(statement).hexdigest()
         if expected_query_sha256 is not None and expected_query_sha256 != public_query_sha256:
             raise Refused('query_version_mismatch')
@@ -125,20 +130,31 @@ def evaluate(args, *, expected_query_sha256=None):
     if proc.returncode:
         # SQL/connection errors can include identifying data. Never echo them.
         raise Refused('snapshot_query_failed')
-    return result_of(proc.stdout), public_query_sha256
+    return proc.stdout, public_query_sha256
+
+
+def evaluate(args, *, expected_query_sha256=None):
+    """Run PRE SQL; fingerprint only the same public statement bytes."""
+    parameters = [('scope_id', args.scope_id), ('year_id', args.year_id), ('observed_on', args.observed_on)]
+    result, digest = run_fixed_query(args, SQL, parameters, expected_query_sha256=expected_query_sha256)
+    return result_of(result), digest
 
 
 def count(args):
     return evaluate(args)[0]
 
 
-def add_snapshot_arguments(parser):
+def add_local_snapshot_arguments(parser):
     parser.add_argument('--snapshot-db', required=True, type=snapshot_name)
+    parser.add_argument('--local-endpoint', default='/var/run/postgresql', type=local_endpoint)
+    parser.add_argument('--port', default='5432', type=pg_port)
+
+
+def add_snapshot_arguments(parser):
+    add_local_snapshot_arguments(parser)
     parser.add_argument('--scope-id', required=True, type=exact_id)
     parser.add_argument('--year-id', required=True, type=exact_id)
     parser.add_argument('--observed-on', required=True, type=calendar_date)
-    parser.add_argument('--local-endpoint', default='/var/run/postgresql', type=local_endpoint)
-    parser.add_argument('--port', default='5432', type=pg_port)
 
 
 def main(argv=None):
