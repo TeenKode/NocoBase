@@ -31,8 +31,10 @@ jobs:
                   if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                       raise ValueError(f"Unpinned action: {ref}")
           validate(refs)
+          # Ensure the validator also accepts a complete immutable SHA.
+          validate(["actions/checkout@" + "a" * 40])
           # Regression cases: reject mutable tags, branches and truncated SHAs.
-          for invalid in ([], ["actions/checkout@v4"], ["actions/checkout@main"], ["actions/checkout@11d5960"]):
+          for invalid in ([], ["actions/checkout@v4"], ["actions/checkout@main"], ["actions/checkout@11d5960"], ["actions/checkout@" + "g" * 40], ["actions/checkout@" + "a" * 41], ["actions/checkout@" + "a" * 40 + "/extra"]):
               try:
                   validate(invalid)
               except ValueError:
