@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import tempfile
@@ -161,3 +162,56 @@ def verify_restored(pg, database, *, runner=subprocess.run):
         check(exact_id=MISSING, blockers='missing_joined_assignment_history, unknown_department')
 
     print('HR: recorded assignments and distinct people, historical zero and refusals verified on read-only native restore')
+
+
+def verify_masked_backend(pg, database, *, peer_runner=subprocess.Popen):
+    """Prove the ordinary fixture role refuses a peer whose backend type is hidden."""
+    if not RESTORED.fullmatch(database):
+        raise ValueError('HR session check requires a verified isolated restore')
+    department = pg('psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d', database, '-c',
+                    """SELECT id FROM public.departments WHERE title='CI HR: selected'""").strip()
+    if not re.fullmatch(rb'[1-9][0-9]{0,18}', department):
+        raise ValueError('Unexpected HR session-check department')
+    statement = (Path(__file__).resolve().parents[1] / 'scripts' / 'hr_assignment_as_of.sql').read_bytes()
+    as_fixture_role = b'SET ROLE otkrytie_v2_ci;\n'
+
+    def query(prefix=b''):
+        with tempfile.TemporaryFile() as command:
+            command.write(as_fixture_role + prefix + statement)
+            command.seek(0)
+            return pg('psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1', '-d', database,
+                      '-v', 'snapshot=' + database, '-v', 'department_id=' + department.decode('ascii'),
+                      '-v', 'observed_on=' + DAY, stdin=command)
+
+    if json.loads(query()) != {'metrics': {'activeAssignmentRecords': 3, 'distinctAssignedPeople': 2}}:
+        raise ValueError('HR ordinary-role control did not admit the idle restore')
+    command = ['runuser', '-u', 'postgres', '--', 'psql', '-XqAtw', '-v', 'ON_ERROR_STOP=1',
+               '--host', '/var/run/postgresql', '--port', '5432', '-d', database]
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'PGCONNECT_TIMEOUT': '5',
+           'PGPASSFILE': '/dev/null'}
+    with peer_runner(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
+        try:
+            peer.stdin.write(b'SELECT pg_backend_pid();\n')
+            peer.stdin.flush()
+            if not select.select([peer.stdout], [], [], 10)[0]:
+                raise ValueError('Synthetic HR peer did not respond')
+            pid = peer.stdout.readline().strip()
+            if not re.fullmatch(rb'[1-9][0-9]{0,9}', pid):
+                raise ValueError('Unexpected synthetic HR peer PID')
+            prefix = (b"SELECT current_user = 'otkrytie_v2_ci' AND usename = 'postgres' "
+                      b"AND backend_type IS NULL FROM pg_stat_activity "
+                      b"WHERE datname = current_database() AND pid = " + pid + b";\n")
+            result = query(prefix).splitlines()
+            if len(result) != 2 or result[0] != b't' or json.loads(result[1]) != {
+                    'blockers': ['snapshot_not_admitted']}:
+                raise ValueError('HR snapshot admitted or did not prove a masked competing backend')
+        finally:
+            try:
+                peer.communicate(b'\\q\n', timeout=10)
+            except subprocess.TimeoutExpired:
+                peer.kill()
+                peer.communicate(timeout=5)
+                raise ValueError('Synthetic HR peer did not close cleanly') from None
+    if json.loads(query()) != {'metrics': {'activeAssignmentRecords': 3, 'distinctAssignedPeople': 2}}:
+        raise ValueError('HR ordinary-role control did not recover after the peer left')
+    print('HR: ordinary-role test proved a hidden competing backend is refused on native restore')

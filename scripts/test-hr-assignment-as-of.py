@@ -37,6 +37,8 @@ class HrTests(unittest.TestCase):
         self.assertIn('observed_on=2027-12-31', command)
         self.assertEqual(command[command.index('--host') + 1], '127.0.0.1')
         self.assertIn(b'ISOLATION LEVEL REPEATABLE READ READ ONLY', source)
+        # PostgreSQL conceals other-role backend types as NULL for ordinary readers.
+        self.assertIn(b"backend_type IS DISTINCT FROM 'autovacuum worker'", source)
         self.assertIn(b'ONLY public."schoolEmploymentPeriods"', source)
         self.assertNotIn(b'"schoolWorkloadFacts"', source)
         self.assertNotIn(b'"schoolEmploymentKinds"', source)
