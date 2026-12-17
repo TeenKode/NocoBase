@@ -113,7 +113,6 @@ jobs:
           python3 v2/test-period-model-reapply-ci.py
           python3 v2/test-period-restore-ci.py
           python3 v2/test-domain-governance-ci.py
-          python3 scripts/test-report-catalog.py
           python3 v2/test-update-v2.py
           python3 v2/test-web-update.py
           python3 v2/test-start-guard.py
@@ -125,6 +124,10 @@ jobs:
           node --check v2/update-web.js
           node --test v2/test-update-log-ui.cjs
           node --test v2/test-update-session-ui.cjs
+      - name: Validate offline report catalog packs and version changes
+        run: |
+          python3 scripts/test-report-catalog.py
+          python3 scripts/test-report-catalog-diff.py
       - name: Install native CI dependencies with job-local signed APT sources
         run: |
           python3 scripts/test-ci-native-apt.py
