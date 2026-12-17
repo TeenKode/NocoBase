@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from period_migration_ci import BAD_LINKS
+import report_selection_ci as report_links
 
 BASE_SOURCE = 'otkrytie_v2_ci'
 SOURCE = 'otkrytie_v2_period_lifecycle'
@@ -63,3 +64,37 @@ def verify_restored(pg, source, restored, *, names, catalog_query, check_catalog
             or query(source, catalog_query) != source_catalog):
         raise ValueError('Restored period check changed evidence')
     print('CORE/EDU/HR/SOC: offline restore preserved CHECK definitions and rejected invalid period and self-links')
+
+
+def verify_report_restored(pg, source, restored):
+    if source != SOURCE or not isinstance(restored, str) or not RESTORED.fullmatch(restored):
+        raise ValueError('Expected isolated report restore databases')
+
+    def query(db, sql):
+        return pg('psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose',
+                  '-d', db, '-c', sql).strip()
+
+    def on_restored(sql, *, expected=None):
+        if expected is None:
+            return query(restored, sql)
+        state, evidence = expected
+        try:
+            query(restored, sql)
+        except subprocess.CalledProcessError as error:
+            if (error.returncode == 0 or not isinstance(error.stderr, bytes)
+                    or not re.search(rb'ERROR:\s+' + state.encode() + rb':', error.stderr)
+                    or ('"' + evidence + '"').encode() not in error.stderr):
+                raise ValueError('Expected exact restored report constraint refusal') from None
+        else:
+            raise ValueError('Restored database allowed a forbidden report operation')
+
+    previous = query(source, report_links.CATALOG)
+    rows = report_links.report_snapshot(lambda sql: query(source, sql))
+    if report_links.report_snapshot(on_restored) != rows:
+        raise ValueError('Restored report link or parent rows differ')
+    got = report_links.verify_physical(on_restored)
+    if (report_links.constraint_definitions(got) != report_links.constraint_definitions(previous)
+            or query(source, report_links.CATALOG) != previous
+            or report_links.report_snapshot(lambda sql: query(source, sql)) != rows):
+        raise ValueError('Restored report constraint definitions or source evidence differ')
+    print('REPORT: offline restore preserved link rows, parents and physical constraint behavior')

@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from domain_period_inventory import REPORT_SELECTIONS
 from initial_login import read_login
 from update_auth import read_session, require_root
 
@@ -86,6 +87,8 @@ REGISTRIES = [
       ("catalogSha256", "SHA-256 каталога", "input")], []),
     ("schoolReportDrafts", "Черновики отчётов", [("definitionVersion", "Версия определения", "input")],
      [("period", "Период", "schoolReportPeriods"), ("scope", "Периметр", "schoolReportingScopes")]),
+    ("schoolReportDraftFormLinks", "Ссылки черновиков на версии форм",
+     [("draftId", "ID черновика", "integer"), ("formDefinitionId", "ID версии формы", "integer")], []),
     ("schoolOrganizationDepartments", "Подразделения юридических лиц",
      [("startsOn", "С", "dateOnly"), ("endsBefore", "По (исключая)", "dateOnly")],
      [("organization", "Юридическое лицо", "schoolOrganizations"), ("department", "Подразделение", "departments")]),
@@ -147,6 +150,19 @@ def collection(name, title, scalars, relations):
             {"key": "r_school_report_catalog_sha", "name": "pattern",
              "args": {"regex": r"^[0-9a-f]{64}(?![\s\S])"}}
         ])
+    if name == REPORT_SELECTIONS:
+        # Deliberately scalar: a native association could resolve access
+        # against the target (an already readable legacy draft).
+        for field in fields[1:]:
+            key = field["name"]
+            field.update(type="bigInt", allowNull=False,
+                         validation={"type": "string"},
+                         validators=[
+                             {"key": f"r_school_report_{key}_required", "name": "required"},
+                             {"key": f"r_school_report_{key}_decimal", "name": "pattern",
+                              "args": {"regex": r"^[1-9][0-9]{0,18}(?![\s\S])"}},
+                         ],
+                         uiSchema={"x-component-props": {"stringMode": True, "precision": 0, "min": "1"}})
     if name == "schoolWorkloadFacts":
         rate = next(field for field in fields if field["name"] == "rate")
         rate.update(type="decimal", precision=10, scale=4,
@@ -273,10 +289,12 @@ def configure_reader(api, group_id, page_id):
     api.call(f"roles/{READER_ROLE}/desktopRoutes:set", [group_id, page_id])
 
 
-def configure_report_defaults(api):
+def configure_report_defaults(api, resource=REPORT_FORMS):
     """Deny the new data resource under built-in generic actions by default."""
+    if resource not in (REPORT_FORMS, REPORT_SELECTIONS):
+        raise ValueError("Unexpected protected REPORT resource")
     params = {
-        "filter": json.dumps({"name": REPORT_FORMS, "dataSourceKey": "main"}),
+        "filter": json.dumps({"name": resource, "dataSourceKey": "main"}),
         "appends": "actions", "pageSize": 2,
     }
 
@@ -284,7 +302,7 @@ def configure_report_defaults(api):
         response = api.call(f"roles/{role}/resources:list", **params)
         result = response.get("data") if isinstance(response, dict) else None
         if (not isinstance(result, list) or len(result) > 1 or
-                any(not isinstance(row, dict) or row.get("name") != REPORT_FORMS
+                any(not isinstance(row, dict) or row.get("name") != resource
                     or row.get("dataSourceKey") != "main"
                     or not isinstance(row.get("usingActionsConfig"), bool)
                     or not isinstance(row.get("actions"), list) for row in result)):
@@ -296,7 +314,7 @@ def configure_report_defaults(api):
             # Do not silently replace owner-configured permissions on reapply.
             continue
         api.call("roles:applyDataPermissions", {"dataSourceKey": "main", "resources": [{
-            "name": REPORT_FORMS, "usingActionsConfig": True, "actions": [],
+            "name": resource, "usingActionsConfig": True, "actions": [],
         }]}, filterByTk=role)
         rows = lookup(role)
         if len(rows) != 1 or rows[0]["usingActionsConfig"] is not True or rows[0]["actions"]:
@@ -308,8 +326,8 @@ def configure(api):
         print(f"Штатная коллекция: {entry[1]}", flush=True)
         definition = collection(*entry)
         verify_collection(definition, api.call("collections:apply", definition))
-        if entry[0] == REPORT_FORMS:
-            configure_report_defaults(api)
+        if entry[0] in (REPORT_FORMS, REPORT_SELECTIONS):
+            configure_report_defaults(api, entry[0])
     targets = api.call("flowSurfaces:listNavigationTargets", {})
     catalog = targets.get("data", targets)
     if catalog["capabilities"]["multiPortal"]:

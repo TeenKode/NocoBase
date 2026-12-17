@@ -6,6 +6,7 @@ import secrets
 import subprocess
 import sys
 
+from domain_period_inventory import REPORT_SELECTIONS
 from period_model_reapply_ci import load_module
 
 FORMS = 'schoolReportFormVersions'
@@ -49,9 +50,9 @@ def rows(call, token, resource, **kwargs):
     return result
 
 
-def acl_snapshot(call, root, role, *, include_forms=False):
+def acl_snapshot(call, root, role, *, exclude=()):
     resources = rows(call, root, f'roles/{role}/resources', pageSize=100, appends='actions')
-    included = [r for r in resources if include_forms or r['name'] != FORMS]
+    included = [r for r in resources if r['name'] not in exclude]
     built_in = rows(call, root, 'roles', **query(name=role))
     if len(built_in) != 1 or built_in[0]['name'] != role:
         raise ValueError('Missing built-in NocoBase role')
@@ -62,11 +63,17 @@ def legacy_then_bootstrap(call, root, api, model, bootstrap):
     """Use the old native payload first; updating the current payload twice isn't an upgrade."""
     if rows(call, root, 'collections', **query(name=FORMS)) or rows(call, root, 'collections', **query(name=DRAFTS)):
         raise ValueError('REPORT upgrade fixture was not fresh')
-    prereqs = {'schoolOrganizations', 'schoolReportingScopes', 'schoolReportPeriods'}
+    if rows(call, root, 'collections', **query(name=REPORT_SELECTIONS)):
+        raise ValueError('Upgrade fixture unexpectedly already has the report bridge')
+    prereqs = {'schoolOrganizations', 'schoolReportingScopes', 'schoolReportPeriods', FORMS}
     for entry in model.REGISTRIES:
         if entry[0] in prereqs:
             definition = model.collection(*entry)
             model.verify_collection(definition, api.call('collections:apply', definition))
+    model.configure_report_defaults(api, FORMS)
+    prior_form = key(call(FORMS + ':create', token=root, values=dict(FORM_DATA, title='Версия из прежнего bootstrap (CI)'),
+                          expected=(200, 201)))
+    form_before = get(call, root, FORMS, prior_form)
     draft = model.collection(*OLD_DRAFT)
     model.verify_collection(draft, api.call('collections:apply', draft))
     # Simulate an operator field using the same native API, not SQL that
@@ -103,7 +110,7 @@ def legacy_then_bootstrap(call, root, api, model, bootstrap):
         'name': DRAFTS, 'usingActionsConfig': True,
         'actions': [{'name': 'view', 'fields': ['id', 'title']}],
     }]}, filterByTk='member')
-    policies = {role: acl_snapshot(call, root, role) for role in ROLE_NAMES}
+    policies = {role: acl_snapshot(call, root, role, exclude=(REPORT_SELECTIONS,)) for role in ROLE_NAMES}
     if not any(row['name'] == DRAFTS and row['actions'] for row in policies['member'][1].values()):
         raise ValueError('Missing positive preservation control for prior school permissions')
     bootstrap()
@@ -113,9 +120,12 @@ def legacy_then_bootstrap(call, root, api, model, bootstrap):
     if old_surface != api.call('flowSurfaces:get', **surface_params)['data']:
         raise ValueError('Current bootstrap replaced existing report page')
     for role in ROLE_NAMES:
-        if acl_snapshot(call, root, role) != policies[role]:
+        if acl_snapshot(call, root, role, exclude=(REPORT_SELECTIONS,)) != policies[role]:
             raise ValueError('Bootstrap changed unrelated role permissions')
-    print('REPORT: old draft, IDs, period/scope, free text, custom field and native page survived current bootstrap')
+    if (form_before != get(call, root, FORMS, prior_form)
+            or rows(call, root, REPORT_SELECTIONS)):
+        raise ValueError('Bootstrap rewrote metadata or inferred a report bridge row')
+    print('REPORT: old draft, form metadata, IDs, period/scope, free text, custom field and page preserved; no inferred links')
 
 
 def exercise(call, root):
@@ -172,6 +182,7 @@ def exercise(call, root):
         call(FORMS + ':update', token=root, query=query_id, values={field: value}, expected=CASE_REJECTION)
         unchanged()
 
+    accounts = {}
     for role in ROLE_NAMES:
         resources = rows(call, root, f'roles/{role}/resources', appends='actions', **query(name=FORMS, dataSourceKey='main'))
         if (len(resources) != 1 or resources[0]['usingActionsConfig'] is not True or resources[0]['actions'] != []):
@@ -191,6 +202,7 @@ def exercise(call, root):
             if (key(own_draft_policy) != key(old) or own_draft_policy['title'] != OLD_TITLE
                     or 'definitionVersion' in own_draft_policy or 'catalogSha256' in own_draft_policy):
                 raise ValueError('Existing draft permission changed')
+        accounts[role] = token
         actions = (
             ('list', {'query': query(formVersion=FORM_DATA['formVersion'])}),
             ('get', {'query': query_id}),
@@ -203,6 +215,7 @@ def exercise(call, root):
             call(FORMS + ':' + action, role=role, token=token, expected=EXPECTED_DENIAL, **kwargs)
             unchanged()
     print('REPORT: native form-version metadata, exact catalog digest, legacy draft and built-in data denials verified')
+    return accounts
 
 
 def main():

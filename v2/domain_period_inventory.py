@@ -14,20 +14,31 @@ PERIOD_TABLES = (
 PERIOD = 'CHECK ("startsOn" IS NULL OR "endsBefore" IS NULL OR "startsOn" < "endsBefore")'
 
 
+REPORT_SELECTIONS = 'schoolReportDraftFormLinks'
+REPORT_PAIR = 'uq_school_report_selection_pair'
+REPORT_REFS = (
+    ('draftId', 'schoolReportDrafts', 'fk_school_form_selection_draft'),
+    ('formDefinitionId', 'schoolReportFormVersions', 'fk_school_form_selection_definition'),
+)
+
 PEOPLE_LINKS = (('schoolPersonRelations', 'relatedPersonId'),
                 ('schoolRepresentationPeriods', 'representativeId'))
 
 
-def validate_inventory(path):
+def _registry_definitions(path):
     source = ast.parse(Path(path).read_text(encoding='utf-8'))
     definitions = [node.value for node in source.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == 'REGISTRIES'
                            for target in node.targets)]
     if len(definitions) != 1:
         raise ValueError('Expected one literal registry inventory')
+    return ast.literal_eval(definitions[0])
+
+
+def validate_inventory(path):
     names = set()
     periods = set()
-    for name, _, scalars, associations in ast.literal_eval(definitions[0]):
+    for name, _, scalars, associations in _registry_definitions(path):
         if name in names:
             raise ValueError('Duplicate registry')
         names.add(name)
@@ -51,6 +62,21 @@ def validate_inventory(path):
     if 'schoolPeople' not in names or periods != set(PERIOD_TABLES):
         raise ValueError('Period constraint coverage differs from native model')
     return len(periods)
+
+
+def validate_report_inventory(path):
+    entries = _registry_definitions(path)
+    names = {entry[0] for entry in entries}
+    required = {REPORT_SELECTIONS, *(target for _, target, _ in REPORT_REFS)}
+    selected = [entry for entry in entries if entry[0] == REPORT_SELECTIONS]
+    if not required <= names or len(names) != len(entries) or len(selected) != 1:
+        raise ValueError('Missing exact native report selection inventory')
+    _, _, scalars, associations = selected[0]
+    expected = {key: 'integer' for key, _, _ in REPORT_REFS}
+    if {name: kind for name, _, kind in scalars} != expected or len(scalars) != len(expected) or associations:
+        raise ValueError('Unexpected scalar report selection model')
+    if any(target == REPORT_SELECTIONS for _, _, _, associations in entries for _, _, target in associations):
+        raise ValueError('Existing collections cannot project report selections')
 
 
 def migration_statements():

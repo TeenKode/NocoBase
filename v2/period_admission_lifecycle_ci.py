@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from domain_period_inventory import REPORT_PAIR, REPORT_REFS, REPORT_SELECTIONS
+import report_selection_ci as report_links
 from period_migration_ci import DOMAIN_CATALOG as CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
 import period_migration_admission as admission
 
@@ -82,6 +84,18 @@ def main(work):
         before = table_snapshot(lambda sql: psql(TARGET_DB, sql))
         require(before == source_snapshot, "Synthetic clone rows differ from the NocoBase source")
         check_catalog(psql(TARGET_DB, CATALOG), ())
+        source_report = psql(SOURCE_DB, report_links.CATALOG)
+        expected_report = report_links.constraint_definitions(source_report)
+        source_report_rows = report_links.report_snapshot(lambda sql: psql(SOURCE_DB, sql))
+        require(report_links.report_snapshot(lambda sql: psql(TARGET_DB, sql)) == source_report_rows,
+                "Report link/parent rows differ before offline admission")
+        # The HTTPS source fixture was guarded to test actual API errors.
+        # Rehearse first physical admission on the cloned *native* shape,
+        # dropping only the exact three constraints in this fresh clone.
+        exact = tuple(name for _, _, name in REPORT_REFS) + (REPORT_PAIR,)
+        removals = ', '.join(f'DROP CONSTRAINT "{name}"' for name in exact)
+        psql(TARGET_DB, f'ALTER TABLE public."{REPORT_SELECTIONS}" {removals};')
+        require(psql(TARGET_DB, report_links.CATALOG) == b'', "Report template was not reset in disposable clone")
 
         fd = os.open(UNIT_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
         unit_created = True
@@ -101,6 +115,9 @@ ExecStart=/usr/bin/true
         require(admission.execute() is True, "Native apply/verify did not complete")
         installed = psql(TARGET_DB, CATALOG)
         check_catalog(installed, DOMAIN_CHECKS)
+        installed_report = psql(TARGET_DB, report_links.CATALOG)
+        require(report_links.constraint_definitions(installed_report) == expected_report,
+                "Actual offline admission differs from verified report definitions")
         require(table_snapshot(lambda sql: psql(TARGET_DB, sql)) == before,
                 "Native admission changed synthetic school records")
         require(admission.execute(verify_only=True) is True, "Independent verify-only failed")
@@ -111,7 +128,12 @@ ExecStart=/usr/bin/true
                 "Repeated admission changed synthetic school records")
         require(table_snapshot(lambda sql: psql(SOURCE_DB, sql)) == source_snapshot,
                 "Admission changed the original NocoBase CI database")
-        print(f"Native offline admission: actual NocoBase schema, {len(DOMAIN_CHECKS)} CHECKs, "
+        require(psql(TARGET_DB, report_links.CATALOG) == installed_report
+                and psql(SOURCE_DB, report_links.CATALOG) == source_report
+                and report_links.report_snapshot(lambda sql: psql(TARGET_DB, sql)) == source_report_rows
+                and report_links.report_snapshot(lambda sql: psql(SOURCE_DB, sql)) == source_report_rows,
+                "Actual offline admission changed original report data or repeated FK identities")
+        print(f"Native offline admission: actual NocoBase schema, {len(DOMAIN_CHECKS)} CHECKs and report links/pair, "
               "systemd stopped-state gate, unchanged rows/OIDs and repeat verified")
     finally:
         if unit_created:

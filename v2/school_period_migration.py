@@ -121,3 +121,104 @@ END;
 $distinct_people_migration$;
 COMMIT;
 '''
+
+
+def _report_selection_block(*, verify_only):
+    from domain_period_inventory import REPORT_PAIR, REPORT_REFS, REPORT_SELECTIONS
+
+    lock = 'ACCESS SHARE' if verify_only else 'ACCESS EXCLUSIVE'
+    parents = ',\n    '.join(f'public."{parent}"' for _, parent, _ in REPORT_REFS)
+    specs = ',\n        '.join(f"('{column}', '{parent}', '{constraint}')" for column, parent, constraint in REPORT_REFS)
+    missing = """RAISE EXCEPTION 'Missing required report foreign key: %', spec.constraint_name;""" if verify_only else """
+            EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT %I FOREIGN KEY (%I)
+                            REFERENCES public.%I (id) ON DELETE RESTRICT',
+                           selection_name, spec.constraint_name, spec.source_column, spec.target_table);"""
+    missing_pair = f"RAISE EXCEPTION 'Missing required report pair constraint: {REPORT_PAIR}';" if verify_only else f'''
+        ALTER TABLE public."{REPORT_SELECTIONS}" ADD CONSTRAINT {REPORT_PAIR}
+            UNIQUE ("draftId", "formDefinitionId");'''
+    return f'''LOCK TABLE {parents}, public."{REPORT_SELECTIONS}" IN {lock} MODE;
+DO $report_selection_integrity$
+DECLARE
+    selection_name constant text := '{REPORT_SELECTIONS}';
+    selected_table oid;
+    target_oid oid;
+    source_key smallint;
+    draft_key smallint;
+    definition_key smallint;
+    target_key smallint;
+    spec record;
+BEGIN
+    SELECT c.oid INTO STRICT selected_table FROM pg_class c
+     WHERE c.relnamespace='public'::regnamespace AND c.relname=selection_name
+       AND c.relkind='r' AND NOT c.relispartition AND c.relowner=current_user::regrole;
+    FOR spec IN SELECT * FROM (VALUES
+        {specs}
+    ) AS links(source_column, target_table, constraint_name) LOOP
+        SELECT c.oid INTO STRICT target_oid FROM pg_class c
+         WHERE c.relnamespace='public'::regnamespace AND c.relname=spec.target_table
+           AND c.relkind='r' AND NOT c.relispartition AND c.relowner=current_user::regrole;
+        SELECT attnum INTO STRICT source_key FROM pg_attribute
+         WHERE attrelid=selected_table AND attname=spec.source_column AND attnum>0
+           AND atttypid='pg_catalog.int8'::regtype AND attnotnull AND NOT attisdropped;
+        SELECT attnum INTO STRICT target_key FROM pg_attribute
+         WHERE attrelid=target_oid AND attname='id' AND attnum>0
+           AND atttypid='pg_catalog.int8'::regtype AND attnotnull AND NOT attisdropped;
+        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=target_oid
+                         AND contype='p' AND conkey=ARRAY[target_key] AND convalidated) THEN
+            RAISE EXCEPTION 'Unexpected report target key: %', spec.target_table;
+        END IF;
+        IF spec.source_column='draftId' THEN
+            draft_key := source_key;
+        ELSE
+            definition_key := source_key;
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=selected_table
+                            AND conname=spec.constraint_name) THEN
+            {missing}
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_constraint
+                         WHERE conrelid=selected_table AND conname=spec.constraint_name
+                           AND contype='f' AND convalidated AND conislocal AND coninhcount=0
+                           AND conparentid=0 AND NOT condeferrable AND NOT condeferred
+                           AND confrelid=target_oid AND conkey=ARRAY[source_key] AND confkey=ARRAY[target_key]
+                           AND confdeltype='r' AND confupdtype='a' AND confmatchtype='s') THEN
+            RAISE EXCEPTION 'Unknown or unvalidated report foreign key: %', spec.constraint_name;
+        END IF;
+    END LOOP;
+    -- Reject duplicated edges only; independent draft/version references
+    -- do not establish which version was used, or a current selection.
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=selected_table
+                        AND conname='{REPORT_PAIR}') THEN
+        {missing_pair}
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_constraint c JOIN pg_index i ON i.indexrelid=c.conindid
+                     WHERE c.conrelid=selected_table AND c.conname='{REPORT_PAIR}'
+                       AND c.contype='u' AND c.conkey=ARRAY[draft_key,definition_key]
+                       AND c.convalidated AND c.conislocal AND c.coninhcount=0
+                       AND c.conparentid=0 AND NOT c.condeferrable AND NOT c.condeferred
+                       AND i.indrelid=selected_table AND i.indisvalid AND i.indisready AND i.indislive
+                       AND i.indisunique AND i.indimmediate AND i.indnatts=2 AND i.indnkeyatts=2
+                       AND i.indpred IS NULL AND i.indexprs IS NULL) THEN
+        RAISE EXCEPTION 'Unknown or unvalidated report pair constraint: {REPORT_PAIR}';
+    END IF;
+END;
+$report_selection_integrity$;
+'''
+
+
+def report_selection_sql(*, ci_role, verify_only):
+    """The report fragment alone, used by the segregated native CI fixture."""
+    if ci_role is not True or type(verify_only) is not bool:
+        raise ValueError('Expected the explicit synthetic report role')
+    return ("BEGIN;\nSET LOCAL lock_timeout = '10s';\nSET LOCAL statement_timeout = '120s';\n"
+            "SET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL ROLE otkrytie_v2_ci;\n"
+            + _report_selection_block(verify_only=verify_only) + 'COMMIT;\n')
+
+
+def school_integrity_sql(*, ci_role=False, verify_only=False):
+    """Install all period, people and report guards in one offline transaction."""
+    checks = school_checks_sql(ci_role=ci_role, verify_only=verify_only)
+    end = 'COMMIT;\n'
+    if checks.count(end) != 1 or not checks.endswith(end):
+        raise ValueError('Unexpected school migration transaction')
+    return checks[:-len(end)] + _report_selection_block(verify_only=verify_only) + end

@@ -227,6 +227,14 @@
       "sensitivity": "restricted-personal",
       "access": "root-only"
     },
+    "schoolReportDraftFormLinks": {
+      "module": "REPORT",
+      "proposedOwner": "reporting",
+      "authoritativeSource": "Явная ссылка сотрудника на черновик и версию формы",
+      "qualityRule": "Ссылки должны существовать, точный повтор пары запрещён; связь не означает применение версии",
+      "sensitivity": "restricted-personal",
+      "access": "root-only"
+    },
     "schoolOrganizationDepartments": {
       "module": "CORE",
       "proposedOwner": "administration",

@@ -306,10 +306,13 @@ def main():
             work = Path(directory)
             if args:
                 from period_migration_ci import DOMAIN_CATALOG, DOMAIN_CHECKS, check_catalog, table_snapshot
-                rehearsal(work, source=period_restore_ci.SOURCE,
-                          verify_restored=lambda source, target: period_restore_ci.verify_restored(
-                              pg, source, target, names=DOMAIN_CHECKS, catalog_query=DOMAIN_CATALOG,
-                              check_catalog=check_catalog, snapshot=table_snapshot))
+                def verify_school_restored(source, target):
+                    period_restore_ci.verify_restored(
+                        pg, source, target, names=DOMAIN_CHECKS, catalog_query=DOMAIN_CATALOG,
+                        check_catalog=check_catalog, snapshot=table_snapshot)
+                    period_restore_ci.verify_report_restored(pg, source, target)
+
+                rehearsal(work, source=period_restore_ci.SOURCE, verify_restored=verify_school_restored)
                 print("Verified offline restore of school lifecycle clone", flush=True)
                 return
             rehearsal(work)
