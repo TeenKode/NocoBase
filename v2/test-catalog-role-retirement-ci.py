@@ -19,10 +19,11 @@ import catalog_role_retirement_ci as ci
 CA = '/opt/otkrytie-v2-ci.Ab123z/replacement.crt'
 ENV = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'OTKRYTIE_TEST_VERIFY_HTTPS': '1',
        'NOCOBASE_TEST_HTTPS_CA': CA, 'INIT_ROOT_PASSWORD': 'fake-root-only-for-tests-not-secret'}
-ACTOR, PEER, ADMIN = '11', '12', '1'
+ACTOR, PEER, CONTROL, ADMIN = '11', '12', '13', '1'
 PUBLIC = {'id': '21', 'title': 'Синтетическая площадка', 'code': 'internal', 'published': True}
 HIDDEN = {'id': '22', 'title': 'Закрытая площадка', 'code': 'closed', 'published': False}
 AUTH = {'id': ACTOR, 'username': ci.ACTOR}
+UPDATE_AUTH = {'id': CONTROL, 'username': ci.UPDATE_AUTH_READER}
 PASSWORD = 'fake-actor-only-for-unit-test-not-a-credential'
 ROOT = 'fake-native-root'
 ISSUED, SIGNED, EXP = 100_000, 100_351, 500_000
@@ -70,9 +71,16 @@ class Fixture:
         self.bindings = {
             (ADMIN, 'root'): (True, 'time', 'time'),
             (ACTOR, ci.ROLE): (None, 'time', 'time'),
+            (CONTROL, ci.ROLE): (None, 'time', 'time'),
             ('15', 'member'): (False, 'time', 'time'),
         }
-        self.issued = {ACTOR: [1], PEER: []}
+        self.issued = {ACTOR: [1], PEER: [], CONTROL: [4]}
+        if fault == 'unknown-actor-jti':
+            self.issued[ACTOR].append(9)
+        if fault == 'unknown-peer-jti':
+            self.issued[PEER].append(8)
+        if fault == 'missing-update-control-role':
+            del self.bindings[(CONTROL, ci.ROLE)]
         self.stale_token = jwt(ACTOR, 1, SIGNED + ci.CLOCK_MARGIN_MS + 500) if fault == 'expired' else jwt(ACTOR, 1)
         self.revoked = False
         self.role_state = ({}, {ci.ROLE: {'1001'}}, [], [])
@@ -94,8 +102,9 @@ class Fixture:
         now = SIGNED + 5 * len(self.sqls)
         if self.revoked and self.fault == 'late-expiry':
             now = EXP
-        issued = [[key, jti(n), SIGNED, SIGNED, 'basic']
-                  for key, numbers in self.issued.items() for n in numbers]
+        # The SQL query selects all issued rows for both tested subjects,
+        # not just known JTI values. The update-auth control is a third user.
+        issued = [[key, jti(n), SIGNED, SIGNED, 'basic'] for key in (ACTOR, PEER) for n in self.issued[key]]
         if self.revoked and self.fault == 'replacement':
             issued[0][1] = jti(55)
         if self.revoked and self.fault == 'silent-session-deletion':
@@ -149,8 +158,8 @@ class Fixture:
             self.bindings[(PEER, ci.ROLE)] = (None, 'time', 'time')
             return reply({'data': {'id': PEER, 'username': ci.PEER}})
         if action == 'users:list':
-            return reply(self.page([AUTH] if not self.has_peer and self.fault != 'peer-exists'
-                                   else [AUTH, {'id': PEER, 'username': ci.PEER}]))
+            return reply(self.page([AUTH, UPDATE_AUTH] if not self.has_peer and self.fault != 'peer-exists'
+                                   else [AUTH, UPDATE_AUTH, {'id': PEER, 'username': ci.PEER}]))
         if action.endswith('/roles:list'):
             who = action.split('/')[1]
             return reply(self.page([{'name': role} for user, role in self.bindings if user == who]))
@@ -162,6 +171,8 @@ class Fixture:
                 del self.bindings[(ACTOR, ci.ROLE)]
             if self.fault == 'wrong-scope':
                 del self.bindings[(PEER, ci.ROLE)]
+            if self.fault == 'lost-update-control-role':
+                del self.bindings[(CONTROL, ci.ROLE)]
             if self.fault == 'regrant':
                 self.bindings[(ACTOR, 'member')] = (None, 'time', 'time')
             if self.fault == 'unrelated-row':
@@ -224,7 +235,8 @@ class RetirementTests(unittest.TestCase):
                 raise ValueError('invalid fake unit workbook')
         with patch.dict(os.environ, env), patch.object(ci.sites, 'role_state', return_value=fixture.role_state), patch.object(
                 ci.workbook, 'check_workbook', side_effect=validate_wb), patch('builtins.print') as printed:
-            ci.exercise(fixture, ROOT, AUTH, PASSWORD, fixture.stale_token, PUBLIC, HIDDEN, query=fixture.query)
+            ci.exercise(fixture, ROOT, AUTH, PASSWORD, fixture.stale_token, PUBLIC, HIDDEN,
+                        update_auth_reader=UPDATE_AUTH, query=fixture.query)
         printed.assert_called_once()
 
     def mutations(self, f):
@@ -246,12 +258,22 @@ class RetirementTests(unittest.TestCase):
         self.assertTrue(all(ex == exports[0] for ex in exports))
         self.assertEqual(json.loads(exports[0][0]['filter'][0]), {'id': {'$in': [PUBLIC['id'], HIDDEN['id']]}})
         self.assertTrue(any(row[2] == jwt(PEER,3) for row in after))
-        self.assertEqual(set(f.bindings), {(ADMIN,'root'),(PEER,ci.ROLE),('15','member')})
+        self.assertEqual(set(f.bindings), {(ADMIN,'root'),(PEER,ci.ROLE),(CONTROL,ci.ROLE),('15','member')})
+        self.assertEqual(f.issued, {ACTOR:[1,2],PEER:[3],CONTROL:[4]})
+
+    def test_third_actor_or_unrecognized_peer_session_stops_before_removal(self):
+        for fault in ('unknown-actor-jti', 'unknown-peer-jti'):
+            with self.subTest(fault=fault):
+                f = Fixture(fault)
+                with self.assertRaisesRegex(ValueError, 'unexpected/replaced issued session'):
+                    self.run_fixture(f)
+                self.assertEqual(self.mutations(f), [])
 
     def test_bad_scope_empty_records_and_no_positive_export_never_remove(self):
         for fault in ('empty-positive', 'empty-peer', 'async-export', 'invalid-workbook',
                       'duplicate', 'expired', 'peer-exists', 'actor-department', 'peer-department',
-                      'orphan-main-department', 'non-default-role-mode', 'effective-mode-mismatch'):
+                      'orphan-main-department', 'non-default-role-mode', 'effective-mode-mismatch',
+                      'missing-update-control-role'):
             with self.subTest(fault=fault):
                 f = Fixture(fault)
                 with self.assertRaises(ValueError):
@@ -272,7 +294,7 @@ class RetirementTests(unittest.TestCase):
     def test_http_ack_without_exact_persisted_single_edge_and_readback_cannot_pass(self):
         for fault in ('noop', 'wrong-scope', 'regrant', 'unrelated-row', 'replacement',
                       'silent-session-deletion', 'async-task', 'bad-ack', 'remove-uncertain',
-                      'route-row-changed', 'role-mode-changed', 'new-department'):
+                      'route-row-changed', 'role-mode-changed', 'new-department', 'lost-update-control-role'):
             with self.subTest(fault=fault):
                 f = Fixture(fault)
                 with self.assertRaises(ValueError):

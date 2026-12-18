@@ -20,6 +20,7 @@ BASE = 'https://127.0.0.1:18443/api/'
 DATABASE = 'otkrytie_v2_ci'
 ACTOR = 'school_reader_ci'
 PEER = 'school_reader_peer_ci'
+UPDATE_AUTH_READER = 'school_reader_update_probe_ci'
 ROLE = sites.READER
 RESOURCE = sites.SITES
 REMOVE = f'roles/{ROLE}/users:remove'
@@ -261,10 +262,12 @@ def remove_once(client, root, actor, private):
                 and sessions.document(body) in ({}, {'data': None}), 'uncertain association response; no replay')
 
 
-def exercise(native, root, user, actor_password, reader, public, hidden, *, query=pg_query):
+def exercise(native, root, user, actor_password, reader, public, hidden, *, update_auth_reader, query=pg_query):
     client = Native(native)
     actor = sites.identity(user.get('id'))
-    require(user.get('username') == ACTOR and isinstance(actor_password, str) and len(actor_password) >= 32
+    control = sites.identity(update_auth_reader.get('id'))
+    require(user.get('username') == ACTOR and update_auth_reader.get('username') == UPDATE_AUTH_READER
+            and actor != control and isinstance(actor_password, str) and len(actor_password) >= 32
             and sites.identity(public['id']) != sites.identity(hidden['id'])
             and (public.get('title'), public.get('code'), public.get('published')) ==
                 ('Синтетическая площадка', 'internal', True)
@@ -278,7 +281,7 @@ def exercise(native, root, user, actor_password, reader, public, hidden, *, quer
         role_grant(json_call('roles:check', principal=principal), role)
     role_read(root_principal, 'root')
     root_id = sessions.subject(sessions.data(json_call('auth:check')))
-    require(root_id != actor, 'fixture would target root')
+    require(root_id not in (actor, control), 'fixture would target root')
 
     # Reuse the native positive collection, pre-existing catalog route and ACL.
     def desktop_routes():
@@ -303,11 +306,14 @@ def exercise(native, root, user, actor_password, reader, public, hidden, *, quer
         require(rows.keys() == expected, 'native API membership differs')
 
     roles_of(actor, {ROLE})
-    condition = {'username': {'$in': [ACTOR, PEER]}}
+    roles_of(control, {ROLE})
+    condition = {'username': {'$in': [ACTOR, PEER, UPDATE_AUTH_READER]}}
     by_name = inventory(json_call('users:list', query=[*READ.items(), ('fields[]', 'id'), ('fields[]', 'username'),
                                                       ('filter', json.dumps(condition))]), 'username')
-    require(by_name.keys() == {ACTOR} and sites.identity(by_name[ACTOR].get('id')) == actor,
-            'synthetic peer already exists or actor differs; no replay')
+    require(by_name.keys() == {ACTOR, UPDATE_AUTH_READER}
+            and sites.identity(by_name[ACTOR].get('id')) == actor
+            and sites.identity(by_name[UPDATE_AUTH_READER].get('id')) == control,
+            'synthetic peer already exists or actor/update control differs; no replay')
     peer_password = secrets.token_hex(32)
     require(peer_password not in private, 'synthetic password collided')
     private.append(peer_password)
@@ -316,7 +322,7 @@ def exercise(native, root, user, actor_password, reader, public, hidden, *, quer
         'password': peer_password, 'roles': [ROLE],
     }))
     peer = sessions.subject(created)
-    require(peer not in (root_id, actor) and created.get('username') == PEER, 'wrong synthetic peer')
+    require(peer not in (root_id, actor, control) and created.get('username') == PEER, 'wrong synthetic peer')
 
     def add_session(name, password, key):
         reply = sessions.data(sessions.response(client, 'auth:signIn', 200, sign_in=True, private=private,
@@ -335,6 +341,7 @@ def exercise(native, root, user, actor_password, reader, public, hidden, *, quer
     before = live_state()
     sole(before, actor)
     sole(before, peer)
+    sole(before, control)
     roles_of(peer, {ROLE})
 
     export = export_request(public, hidden)
@@ -375,6 +382,7 @@ def exercise(native, root, user, actor_password, reader, public, hidden, *, quer
             sessions.refused(client, action, 401, code=REVOKED, private=denial_private, **who, **args)
     roles_of(actor, set())
     roles_of(peer, {ROLE})
+    roles_of(control, {ROLE})
     permitted(b, peer)
     role_read(root_principal, 'root')
     require(sessions.subject(sessions.data(json_call('auth:check'))) == root_id, 'root control changed')

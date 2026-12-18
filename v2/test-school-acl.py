@@ -75,10 +75,22 @@ def check():
     school_acl_inventory_ci.exercise(call, root, reader, model.REGISTRIES)
     assert status_web.root_authorized("Bearer " + root), "Native root denied"
     assert not status_web.root_authorized("Bearer " + reader), "Reader granted host administration"
+    import catalog_role_retirement_ci
+    catalog_role_retirement_ci.owned(native)
+    # authenticate first signs in and issues a bearer, even if require_root
+    # then correctly denies the update session. Isolate that issuance from
+    # the reader whose complete two-session inventory will be witnessed.
+    update_reader_name = catalog_role_retirement_ci.UPDATE_AUTH_READER
+    update_reader_password = secrets.token_hex(24)
+    update_reader = call("users:create", values={
+        "username": update_reader_name, "nickname": update_reader_name,
+        "email": update_reader_name + "@example.test", "password": update_reader_password, "roles": [role],
+    }, token=root, expected=(200, 201))
     try:
-        update_auth.authenticate(account, password)
-    except ValueError:
-        pass
+        update_auth.authenticate(update_reader_name, update_reader_password)
+    except ValueError as error:
+        if str(error) != "Требуется действующая штатная роль root":
+            raise AssertionError("Reader update denial did not reach native root validation") from None
     else:
         raise AssertionError("Reader granted update session")
     denied = subprocess.run(command, input=reader.encode("ascii"), capture_output=True, timeout=30)
@@ -148,8 +160,8 @@ def check():
          token=reader, expected=(401, 403))
     import site_selection_ci
     site_selection_ci.exercise(native, root, reader, public, private)
-    import catalog_role_retirement_ci
-    catalog_role_retirement_ci.exercise(native, root, user, password, reader, public, private)
+    catalog_role_retirement_ci.exercise(native, root, user, password, reader, public, private,
+                                        update_auth_reader=update_reader)
     print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")
 
 
