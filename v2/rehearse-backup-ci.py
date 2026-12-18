@@ -308,6 +308,7 @@ def school_rehearsal(work, *, project_workbook):
     import edu_graduation_roster_ci
     import edu_graduation_batch_ci
     import edu_transfer_rehearsal_ci
+    import edu_transfer_workflow_ci
     import hr_assignment_ci
     import hr_workload_ci
     import person_external_id_overlap_ci
@@ -333,6 +334,7 @@ def school_rehearsal(work, *, project_workbook):
         edu_graduation_roster_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
         edu_graduation_batch_ci.verify_restored(pg, source, target)
         edu_transfer_rehearsal_ci.verify_restored(pg, target)
+        edu_transfer_workflow_ci.verify_restored(pg, source, target)
         hr_assignment_ci.verify_restored(pg, target)
         hr_workload_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
         soc_meal_coverage_ci.verify_restored(pg, target)

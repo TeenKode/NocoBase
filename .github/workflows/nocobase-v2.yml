@@ -152,7 +152,9 @@ jobs:
           python3 scripts/test-edu-graduation-roster.py
           python3 v2/test-edu-graduation-batch-ci.py
       - name: Validate native EDU transfer rehearsal guards
-        run: python3 v2/test-edu-transfer-rehearsal-ci.py
+        run: |
+          python3 v2/test-edu-transfer-rehearsal-ci.py
+          python3 v2/test-edu-transfer-workflow-ci.py
       - name: Validate HR assignment and workload command guards
         run: |
           python3 scripts/test-hr-assignment-as-of.py
