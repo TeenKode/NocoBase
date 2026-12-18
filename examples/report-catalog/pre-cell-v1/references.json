@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "formCode": "INTERNAL-PRE-SYNTHETIC",
+  "formVersion": "pre-cell-v1",
+  "sourceFields": {
+    "schoolAcademicYears.startsOn": "Включительная дата начала подтверждённого учебного года.",
+    "schoolAcademicYears.endsBefore": "Исключительная дата окончания учебного года.",
+    "schoolReportingScopes.id": "Сохранённый идентификатор периметра из черновика.",
+    "schoolScopeDepartments.scopeId": "Связь подразделения с выбранным периметром.",
+    "schoolScopeDepartments.departmentId": "Идентификатор явно включённого подразделения.",
+    "schoolScopeDepartments.startsOn": "Дата начала действия ссылки.",
+    "schoolScopeDepartments.endsBefore": "Дата окончания действия ссылки, не включается.",
+    "schoolScopeSites.scopeId": "Контроль неприменимого к этому расчёту периметра площадок.",
+    "schoolScopeSites.startsOn": "Дата начала действия ссылки площадки.",
+    "schoolScopeSites.endsBefore": "Дата окончания действия ссылки площадки, не включается.",
+    "departments.id": "Проверка наличия подразделения.",
+    "schoolPreschoolGroups.id": "Подтверждение группы зачисления.",
+    "schoolPreschoolGroups.yearId": "Учебный год дошкольной группы.",
+    "schoolPreschoolGroups.departmentId": "Подразделение дошкольной группы.",
+    "schoolPreschoolEnrollments.personId": "Точный идентификатор для счёта разных людей.",
+    "schoolPreschoolEnrollments.groupId": "Привязка зачисления к группе.",
+    "schoolPreschoolEnrollments.startsOn": "Дата начала зачисления.",
+    "schoolPreschoolEnrollments.endsBefore": "Дата окончания зачисления, не включается.",
+    "schoolPeople.id": "Проверка наличия человека, не поле для вывода."
+  },
+  "dataOwnerRoles": {"synthetic-pre-reviewer": "Ответственный за синтетическую проверку; не учётная роль NocoBase."},
+  "normativeReferences": {"synthetic-pre-cell": "Учебный макет и правила в docs/pre-report-cell-preview.md. Не нормативный акт."},
+  "validationRuleIds": {
+    "explicit-draft-form-link": "Выбранная пара должна существовать, а версия указывать на точный комплект.",
+    "report-and-academic-date": "Дата входит в оба конечных интервала; начало включено, окончание исключено.",
+    "covered-pre-history": "Нет пробелов периметра, групп, дат или подтверждённой истории по правилу PRE."
+  },
+  "testCaseIds": {
+    "two-people-one-group": "До синтетического перевода зарегистрированы два человека, но занята одна группа; в ячейке 2.",
+    "qualified-zero": "Покрытая история без действующих зачислений на выбранную дату даёт 0.",
+    "refuse-no-history": "Пробел подтверждённой истории не возвращает число.",
+    "refuse-wrong-draft-version": "Нет подстановки версии с верными метаданными из соседней ссылки.",
+    "exclusive-report-end": "День окончания периода не принимается, даже если он в учебном году."
+  }
+}

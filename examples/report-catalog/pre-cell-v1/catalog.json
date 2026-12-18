@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "formCode": "INTERNAL-PRE-SYNTHETIC",
+  "formVersion": "pre-cell-v1",
+  "inventorySha256": "ca084da3417122c88a3acc12b7760a915cf209726c5f1010c52703d0367ab94f",
+  "referencesSha256": "b021254863d0a1703a65a1fd05c9c6feb95eac0e3010672296554b0c64e1ab68",
+  "cells": [
+    {
+      "formCode": "INTERNAL-PRE-SYNTHETIC",
+      "formVersion": "pre-cell-v1",
+      "section": "PRE",
+      "rowCode": "ENROLLED",
+      "columnCode": "ACTUAL",
+      "indicatorId": "distinctEnrolledPeople",
+      "label": "Воспитанники с записанным действующим зачислением на дату",
+      "unit": "чел.",
+      "valueType": "integer",
+      "applicability": "applicable",
+      "referenceDateRule": "Явно указанная календарная дата должна входить в отчётный период и учебный год.",
+      "periodRule": "Конечные интервалы: начало включено, окончание исключено; не сумма по дням.",
+      "respondentScopeRule": "Синтетический сохранённый периметр черновика, только явно включённые подразделения. Площадки не подставляются.",
+      "rounding": "Целое число, без округления.",
+      "nullPolicy": "Неподтверждённый факт блокирует ячейку; ноль только при подтверждённом покрытии по правилу PRE.",
+      "normativeReference": "synthetic-pre-cell",
+      "dataOwnerRole": "synthetic-pre-reviewer",
+      "sourceFields": [
+        "schoolAcademicYears.startsOn",
+        "schoolAcademicYears.endsBefore",
+        "schoolReportingScopes.id",
+        "schoolScopeDepartments.scopeId",
+        "schoolScopeDepartments.departmentId",
+        "schoolScopeDepartments.startsOn",
+        "schoolScopeDepartments.endsBefore",
+        "schoolScopeSites.scopeId",
+        "schoolScopeSites.startsOn",
+        "schoolScopeSites.endsBefore",
+        "departments.id",
+        "schoolPreschoolGroups.id",
+        "schoolPreschoolGroups.yearId",
+        "schoolPreschoolGroups.departmentId",
+        "schoolPreschoolEnrollments.personId",
+        "schoolPreschoolEnrollments.groupId",
+        "schoolPreschoolEnrollments.startsOn",
+        "schoolPreschoolEnrollments.endsBefore",
+        "schoolPeople.id"
+      ],
+      "inclusionExclusion": "Записанные действующие зачисления с подтверждённым человеком и группой; неоднозначность и неполное покрытие блокируют выдачу.",
+      "aggregation": "Только distinctEnrolledPeople из существующего расчёта PRE на дату.",
+      "validationRuleIds": [
+        "explicit-draft-form-link",
+        "report-and-academic-date",
+        "covered-pre-history"
+      ],
+      "implementationStatus": "implemented",
+      "testCaseIds": [
+        "two-people-one-group",
+        "qualified-zero",
+        "refuse-no-history",
+        "refuse-wrong-draft-version",
+        "exclusive-report-end"
+      ]
+    }
+  ]
+}
