@@ -20,6 +20,13 @@ CONFIRM = {
     'title': 'Показать выбранные площадки?',
     'content': 'Только выбранные вымышленные записи внутреннего справочника.',
 }
+INVERSE_CONFIRM = {
+    'enable': True,
+    'title': 'Скрыть выбранные площадки?',
+    'content': 'Вернуть прежнюю видимость только выбранных вымышленных записей.',
+}
+BUTTONS = {True: 'Показать выбранные в справочнике', False: 'Скрыть выбранные из справочника'}
+CONFIRMS = {True: CONFIRM, False: INVERSE_CONFIRM}
 # The two neighbours ending in 0 and 1 would collapse to the same JS Number.
 SELECTED = ('9007199254751200', '9007199254751203')
 DECOY = '9007199254751201'
@@ -92,10 +99,10 @@ def blueprint(title):
         'tabs': [{'title': TAB, 'blocks': [{
             'type': 'table', 'collection': SITES, 'fields': ['title', 'published'],
             'settings': {'enableRowSelection': True},
-            'actions': [{'type': 'bulkUpdate', 'settings': {
-                'title': 'Показать выбранные в справочнике', 'confirm': dict(CONFIRM),
-                'updateMode': 'selected', 'assignValues': {'published': True},
-            }}],
+            'actions': [{'key': 'showSelectedSites' if flag else 'hideSelectedSites', 'type': 'bulkUpdate', 'settings': {
+                'title': BUTTONS[flag], 'confirm': dict(CONFIRMS[flag]),
+                'updateMode': 'selected', 'assignValues': {'published': flag},
+            }} for flag in (True, False)],
         }]}],
     }
 
@@ -128,13 +135,21 @@ def saved_settings(surface, schema_uid, page_uid, tab_uid):
     require(at(resource, 'dataSourceKey') == 'main' and at(resource, 'collectionName') == SITES
             and at(table, 'stepParams', 'tableSettings', 'enableRowSelection', 'enableRowSelection') is True,
             'missing exact native table resource or row selection')
-    action = unique_model(table, 'actions', 'BulkUpdateActionModel')
-    params = at(action, 'stepParams')
-    require(exact(at(params, 'assignSettings', 'updateMode'), {'value': 'selected'})
-            and exact(at(params, 'assignSettings', 'confirm'), CONFIRM)
-            and exact(at(params, 'assignSettings', 'assignFieldValues', 'assignedValues'), {'published': True})
-            and exact(at(params, 'apply', 'apply', 'assignedValues'), {'published': True}),
-            'native bulk update did not save selected-only confirmation and literal assignment')
+    items = at(table, 'subModels', 'actions')
+    require(isinstance(items, list) and all(isinstance(item, dict) for item in items),
+            'missing stock actions')
+    actions = [item for item in items if item.get('use') == 'BulkUpdateActionModel']
+    require(len(actions) == 2 and len({uid(item.get('uid')) for item in actions}) == 2,
+            'missing or duplicate stock bulk action')
+    for flag in (True, False):
+        matching = [item for item in actions if exact(at(item, 'stepParams', 'assignSettings', 'assignFieldValues',
+                                                         'assignedValues'), {'published': flag})]
+        require(len(matching) == 1, 'missing or duplicate native literal')
+        params = matching[0]['stepParams']
+        require(exact(at(params, 'assignSettings', 'updateMode'), {'value': 'selected'})
+                and exact(at(params, 'assignSettings', 'confirm'), CONFIRMS[flag])
+                and exact(at(params, 'apply', 'apply', 'assignedValues'), {'published': flag}),
+                'native bulk update did not save selected-only confirmation and literal assignment')
 
 
 def new_route_ids(before, after, title, schema):
@@ -269,7 +284,7 @@ def stock_update(opener, token, role, published):
             'selected native update acknowledged a different record set; no retry')
 
 
-def exercise(native, root, reader, public, private):
+def exercise(native, root, reader, public, private, *, browser=None):
     require((os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'),
              os.environ.get('OTKRYTIE_TEST_VERIFY_HTTPS')) == ('true', 'github-hosted', '1')
             and native.BASE == BASE and bool(native.CA), 'not the owned native HTTPS smoke')
@@ -355,9 +370,32 @@ def exercise(native, root, reader, public, private):
     restored = root_rows(SITES)
     compare_sites(before, restored, selected=False)
     observe_reader(native, reader, restored, visible)
+    if browser is not None:
+        # Separate fresh Chromium profiles. An uncertain gesture terminates the
+        # test: no retries, no compensating writes in finally, no API substitute.
+        # Each next gesture is admitted only after independent full readback.
+        flags = visible | set(SELECTED)
+        for mode in ('cancel', 'show', 'hide'):
+            browser(mode, schema)
+            current = root_rows(SITES)
+            if mode == 'cancel':
+                compare_sites(restored, current)
+                observe_reader(native, reader, current, visible)
+            else:
+                compare_sites(restored, current, selected=mode == 'show')
+                observe_reader(native, reader, current, flags if mode == 'show' else visible)
+            if mode == 'show':
+                # Visible to the scoped reader is not permission to write.
+                # Also recheck guest and scoped-reader refusal while visible.
+                for token, role in ((reader, READER), (None, None)):
+                    stock_update(native.opener, token, role, False)
+                    compare_sites(current, root_rows(SITES))
+                    observe_reader(native, reader, current, flags)
     require(exact(get_surface(original_uid), original) and exact(get_surface(schema), new_surface),
             'visibility change unexpectedly modified a model')
     final_added, final_tab = new_route_ids(routes, root_rows('desktopRoutes', tree='false'), title, schema)
     require(final_added == added and final_tab == tab, 'unexpected route identity after the inverse')
     preserve_roles(roles, role_state(native, root), added)
     print('CORE/UI: saved stock selected-site action, exact two-ID update and inverse, catalog ACL and unchanged neighbours verified')
+    if browser is not None:
+        print('UI-01: stock Chromium cancel, two-row confirmation and confirmed inverse; reader, guest and neighbours verified')
