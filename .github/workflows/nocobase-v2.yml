@@ -80,6 +80,7 @@ jobs:
           python3 v2/test-maintenance-gateway.py
           python3 v2/test-update-operation.py
           python3 v2/test-update-auth.py
+          python3 v2/test-password-session-ci.py
           python3 v2/test-update-broker.py
           python3 v2/test-inactive-bundle-inventory.py
           python3 v2/test-broker-signed-fixture.py
