@@ -160,6 +160,8 @@ def check():
          token=reader, expected=(401, 403))
     import site_selection_ci
     site_selection_ci.exercise(native, root, reader, public, private)
+    import form_kind_capture_ci
+    form_kind_capture_ci.exercise(native, root, reader, public)
     import edu_graduation_batch_ci
     edu_graduation_batch_ci.exercise(native, root, reader, public)
     import edu_transfer_workflow_ci
