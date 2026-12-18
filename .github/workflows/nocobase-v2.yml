@@ -148,7 +148,9 @@ jobs:
           python3 scripts/test-prepare-edu-form-kinds.py
           node --check scripts/write_edu_form_kinds.cjs
       - name: Validate EDU graduation roster comparison guards
-        run: python3 scripts/test-edu-graduation-roster.py
+        run: |
+          python3 scripts/test-edu-graduation-roster.py
+          python3 v2/test-edu-graduation-batch-ci.py
       - name: Validate native EDU transfer rehearsal guards
         run: python3 v2/test-edu-transfer-rehearsal-ci.py
       - name: Validate HR assignment and workload command guards

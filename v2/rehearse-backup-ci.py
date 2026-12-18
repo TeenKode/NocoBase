@@ -306,6 +306,7 @@ def school_rehearsal(work, *, project_workbook):
     import edu_class_ci
     import edu_form_readiness_ci
     import edu_graduation_roster_ci
+    import edu_graduation_batch_ci
     import edu_transfer_rehearsal_ci
     import hr_assignment_ci
     import hr_workload_ci
@@ -330,6 +331,7 @@ def school_rehearsal(work, *, project_workbook):
         edu_class_ci.verify_restored(pg, target)
         edu_form_readiness_ci.verify_restored(pg, target)
         edu_graduation_roster_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
+        edu_graduation_batch_ci.verify_restored(pg, source, target)
         edu_transfer_rehearsal_ci.verify_restored(pg, target)
         hr_assignment_ci.verify_restored(pg, target)
         hr_workload_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
