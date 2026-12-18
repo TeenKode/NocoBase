@@ -310,6 +310,7 @@ def school_rehearsal(work, *, project_workbook):
     import person_external_id_overlap_ci
     import pre_as_of_ci
     import report_snapshot_ci
+    import representation_evidence_ci
     import soc_meal_coverage_ci
 
     projection = None
@@ -327,6 +328,7 @@ def school_rehearsal(work, *, project_workbook):
         edu_transfer_rehearsal_ci.verify_restored(pg, target)
         hr_assignment_ci.verify_restored(pg, target)
         soc_meal_coverage_ci.verify_restored(pg, target)
+        representation_evidence_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
         hr_assignment_ci.verify_masked_backend(pg, target)
         report_snapshot_ci.verify_masked_backends(pg, target, project_workbook=project_workbook)
         person_external_id_overlap_ci.verify_independent_fixture(
