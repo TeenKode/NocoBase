@@ -94,6 +94,7 @@ jobs:
           python3 v2/test-api-readiness.py
           python3 v2/test-gateway-tls-web.py
           python3 v2/test-school-model.py
+          python3 v2/test-site-selection-ci.py
           python3 v2/test-backup-acl-ci.py
           python3 v2/test-backup-attachment-ci.py
           python3 v2/test-backup-modes-ci.py
