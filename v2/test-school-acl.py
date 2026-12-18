@@ -148,8 +148,8 @@ def check():
          token=reader, expected=(401, 403))
     import site_selection_ci
     site_selection_ci.exercise(native, root, reader, public, private)
-    call(f"roles/{role}/users:remove", values=[user["id"]], token=root, expected=(200, 204))
-    call("schoolSites:list", token=reader, expected=(401, 403))
+    import catalog_role_retirement_ci
+    catalog_role_retirement_ci.exercise(native, root, user, password, reader, public, private)
     print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")
 
 
