@@ -93,3 +93,18 @@ test('denied application routes stay blocked; diagnostics expose only fixed cate
   assert.equal(good.pass(req(c,{method:'GET',url:origin+'/v/admin/'+c.schema})),true);
   assert.equal(good.pass(req(c,{method:'GET',url:origin+'/v/global.css',kind:'stylesheet'})),true);
 });
+
+test('recognize the exact stock missing-AMD-dependency path without permitting it',()=>{
+  const c=config(), origin='https://127.0.0.1:18443';
+  for(const [path,marker] of [
+    ['/v/admin/@nocobase/plugin-ai/client-v2.js','disabled-ai-amd-fallback'],
+    ['/v/admin/@nocobase/plugin-ai/client-v2.js.map','other-modern-admin'],
+    ['/v/admin/@nocobase/plugin-mcp-server/client-v2.js','other-modern-admin'],
+  ]) {
+    const gate=gateFor(c);
+    assert.equal(gate.pass(req(c,{method:'GET',url:origin+path,kind:'script'})),false);
+    assert.equal(gate.fault,'unexpected application path: '+marker+'/script');
+    assert.equal(gate.logins,0);
+    assert.equal(gate.attempts,0);
+  }
+});

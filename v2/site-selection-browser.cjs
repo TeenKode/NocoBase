@@ -51,6 +51,10 @@ const PATH_MARKERS = new Map([
   ['/signin', 'legacy-signin'], ['/signin/', 'legacy-signin-slash'],
   ['/v/signin/', 'modern-signin-slash'], ['/v/index.html', 'modern-index'],
   ['/v/admin/', 'modern-admin-slash'], ['/index.html', 'legacy-index'],
+  // In 2.2.53 localization and data-visualization name this AMD dependency.
+  // With AI excluded from pm:listEnabledV2, RequireJS's "./" fallback resolves
+  // to this path relative to the stock page, not to a published client asset.
+  ['/v/admin/@nocobase/plugin-ai/client-v2.js', 'disabled-ai-amd-fallback'],
   ['/__umi/api/bundle-status', 'legacy-bundle-status'],
   ['/v/__umi/api/bundle-status', 'modern-bundle-status'],
   ['/manifest.json', 'legacy-manifest'], ['/v/manifest.json', 'modern-manifest'],
