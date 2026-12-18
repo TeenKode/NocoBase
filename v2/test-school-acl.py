@@ -147,7 +147,8 @@ def check():
     call("schoolSites:update", query={"filterByTk": str(public["id"])}, values={"title": "Forbidden"},
          token=reader, expected=(401, 403))
     import site_selection_ci
-    site_selection_ci.exercise(native, root, reader, public, private)
+    import site_selection_browser_ci
+    site_selection_ci.exercise(native, root, reader, public, private, browser=site_selection_browser_ci.run)
     call(f"roles/{role}/users:remove", values=[user["id"]], token=root, expected=(200, 204))
     call("schoolSites:list", token=reader, expected=(401, 403))
     print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")

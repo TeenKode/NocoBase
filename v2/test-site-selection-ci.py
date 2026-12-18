@@ -24,10 +24,15 @@ def tree():
                            'assignFieldValues': {'assignedValues': {'published': True}}},
         'apply': {'apply': {'assignedValues': {'published': True}}},
     }}
+    inverse = deepcopy(action)
+    inverse['uid'] = 'z' * 11
+    inverse['stepParams']['assignSettings']['confirm'] = dict(ci.INVERSE_CONFIRM)
+    inverse['stepParams']['assignSettings']['assignFieldValues']['assignedValues']['published'] = False
+    inverse['stepParams']['apply']['apply']['assignedValues']['published'] = False
     table = {'uid': 'b' * 11, 'use': 'TableBlockModel', 'stepParams': {
         'tableSettings': {'enableRowSelection': {'enableRowSelection': True}},
         'resourceSettings': {'init': {'dataSourceKey': 'main', 'collectionName': 'schoolSites'}},
-    }, 'subModels': {'actions': [action, {'uid': 'd' * 11, 'use': 'BulkDeleteActionModel'}]}}
+    }, 'subModels': {'actions': [action, inverse, {'uid': 'd' * 11, 'use': 'BulkDeleteActionModel'}]}}
     grid = {'uid': 'g' * 11, 'use': 'BlockGridModel', 'subModels': {'items': [table]}}
     tab = {'uid': TAB, 'use': 'RootPageTabModel', 'subModels': {'grid': grid}}
     return {'target': {'kind': 'page', 'locator': {'pageSchemaUid': SCHEMA}}, 'tree': {
@@ -262,6 +267,40 @@ class SiteTests(unittest.TestCase):
             bad[key].update(change)
             with self.assertRaises(ValueError):
                 ci.compare_sites(before, bad, selected=True)
+
+    def test_browser_uses_only_two_stock_gestures_after_the_unchanged_api_cycle(self):
+        f = Native()
+        calls = []
+        def gesture(mode, schema):
+            self.assertEqual(schema, SCHEMA)
+            calls.append((mode, len(f.requests)))
+            if mode != 'cancel':
+                for key in ci.SELECTED:
+                    f.sites[key].update(published=mode == 'show', updatedAt='browser')
+        with patch.dict(os.environ, OS_GUARD), patch('builtins.print'):
+            ci.exercise(f, ROOT, READER, f.sites['10'], f.sites['11'], browser=gesture)
+        self.assertEqual(calls, [('cancel', 5), ('show', 5), ('hide', 7)])
+        self.assertEqual([(r, flag) for r, flag, _, _ in f.requests[5:]], [(ci.READER, False), (None, False)])
+
+    def test_failed_browser_evidence_does_not_replay_or_compensate(self):
+        for fault, expected in [('cancel-write', ['cancel']), ('unknown', ['cancel', 'show']),
+                                ('side-effect', ['cancel', 'show']), ('no-op', ['cancel', 'show'])]:
+            with self.subTest(fault=fault):
+                f = Native()
+                seen = []
+                def gesture(mode, schema):
+                    seen.append(mode)
+                    if fault == 'cancel-write':
+                        f.sites[ci.DECOY]['updatedAt'] = 'cancel'
+                    elif mode == 'show' and fault == 'unknown':
+                        raise ValueError('Uncertain result')
+                    elif mode == 'show' and fault == 'side-effect':
+                        for key in ci.CODES:
+                            f.sites[key]['published'] = True
+                with self.assertRaises(ValueError), patch.dict(os.environ, OS_GUARD):
+                    ci.exercise(f, ROOT, READER, f.sites['10'], f.sites['11'], browser=gesture)
+                self.assertEqual(seen, expected)
+                self.assertEqual(len(f.requests), 5)
 
     def test_malformed_or_rounded_ids_and_unsafe_requests_never_get_coerced(self):
         self.assertEqual(ci.identity(ci.SELECTED[0]), ci.SELECTED[0])

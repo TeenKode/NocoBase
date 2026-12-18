@@ -95,6 +95,7 @@ jobs:
           python3 v2/test-gateway-tls-web.py
           python3 v2/test-school-model.py
           python3 v2/test-site-selection-ci.py
+          node --test v2/test-site-selection-browser.cjs
           python3 v2/test-backup-acl-ci.py
           python3 v2/test-backup-attachment-ci.py
           python3 v2/test-backup-modes-ci.py
@@ -176,8 +177,16 @@ jobs:
           cd v2/dependencies
           sha256sum -c SHA256SUMS
           python3 ../check-dependency-metadata.py package.json yarn.lock
+      - name: Prepare test-only stock browser driver before creating the fixture
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/site-browser"
+          cp .github/ci-browser/package*.json "$RUNNER_TEMP/site-browser/"
+          npm ci --prefix "$RUNNER_TEMP/site-browser" --ignore-scripts --no-audit --no-fund
+          command -v google-chrome || command -v chromium
       - name: Install and smoke-test NocoBase V2 on native PostgreSQL
-        run: bash v2/smoke-ci.sh
+        run: |
+          NODE_PATH="$RUNNER_TEMP/site-browser/node_modules" \
+            OTKRYTIE_CI_CHROME="$(command -v google-chrome || command -v chromium)" bash v2/smoke-ci.sh
       - name: Save public dependency manifest and lockfile for review
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
