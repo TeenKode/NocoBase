@@ -149,8 +149,10 @@ jobs:
           node --check scripts/write_edu_form_kinds.cjs
       - name: Validate native EDU transfer rehearsal guards
         run: python3 v2/test-edu-transfer-rehearsal-ci.py
-      - name: Validate HR assignment count command guards
-        run: python3 scripts/test-hr-assignment-as-of.py
+      - name: Validate HR assignment and workload command guards
+        run: |
+          python3 scripts/test-hr-assignment-as-of.py
+          python3 scripts/test-hr-workload-as-of.py
       - name: Validate SOC meal coverage command guards
         run: python3 scripts/test-soc-meal-coverage-as-of.py
       - name: Validate CORE read-only registry diagnostic guards

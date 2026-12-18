@@ -167,6 +167,8 @@ def check():
     representation_restrict_ci.exercise(native, root)
     import pre_report_cell_ci
     pre_report_cell_ci.seed(call, root)
+    import hr_workload_ci
+    hr_workload_ci.seed(call, root)
 
 
 if __name__ == "__main__":
