@@ -147,6 +147,7 @@ jobs:
           python3 scripts/test-edu-form-readiness-as-of.py
           python3 v2/test-form-kind-import-ci.py
           python3 scripts/test-prepare-edu-form-kinds.py
+          python3 scripts/test-capture-edu-form-kinds.py
           node --check scripts/write_edu_form_kinds.cjs
       - name: Validate EDU graduation roster comparison guards
         run: |
