@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only regression gates for the stock synthetic restore witness."""
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import errno
 import io
 import json
@@ -14,6 +14,7 @@ import zipfile
 import native_backup_api_ci as api
 import native_backup_fence_ci as fence
 import native_backup_online_ci as online
+import native_backup_lab_ci as lab_control
 from native_backup_lab_ci import Refused
 
 
@@ -21,6 +22,8 @@ PIN = '@nocobase/plugin-backups'
 AI = '@nocobase/plugin-ai'
 MCP = '@nocobase/plugin-mcp-server'
 PUBLIC = '@nocobase/plugin-public-forms'
+UNIT = 'otkrytie-cf02-ci-0011223344556677-pg.service'
+ARGS = ['1001', '1001', UNIT, '192.0.2.8', '23456', '-', '--', '/usr/bin/true']
 FAKE = b'PGDMP-synthetic parser test; never restored'
 NAME = 'test.txt'
 UNTRUSTED = 'not logged'
@@ -175,18 +178,125 @@ class TestStockBackup(unittest.TestCase):
         self.assertEqual(lab.upload_roles, {api.ROOT_ROLE})
 
     def test_fence_never_executes_when_not_proved(self):
-        with patch.object(fence, 'probe', side_effect=ValueError('not isolated')), \
+        with patch.object(fence, 'owner_unit'), patch.dict(fence.os.environ, {}, clear=True), \
+             patch.object(fence, 'probe', side_effect=ValueError('not isolated')), \
              patch.object(fence.os, 'execve') as execute:
             with self.assertRaises(ValueError):
-                fence.launch(['192.0.2.8', '23456', '-', '--', '/usr/bin/true'])
+                fence.launch(ARGS)
             execute.assert_not_called()
         output = io.StringIO()
-        with patch.object(fence, 'probe'), patch.dict(fence.os.environ, {'MCP_TOKEN': 'private'}, clear=True), \
+        with patch.object(fence, 'owner_unit'), patch.object(fence, 'probe') as probe, \
+             patch.dict(fence.os.environ, {'MCP_TOKEN': 'private'}, clear=True), \
              patch.object(fence.os, 'execve') as execute, redirect_stdout(output):
             with self.assertRaises(ValueError):
-                fence.launch(['192.0.2.8', '23456', '-', '--', '/usr/bin/true'])
+                fence.launch(ARGS)
             self.assertEqual(output.getvalue(), '')
             execute.assert_not_called()
+            probe.assert_not_called()
+
+    def test_in_unit_owner_failure_is_before_all_sockets(self):
+        for cgroup, expected in (('5:name=systemd:/fixture/' + UNIT, ['wrapper', 'uid']),
+                                 ('0::/system.slice/other.service', ['wrapper', 'uid'])):
+            observed = []
+            with patch.object(fence.os, 'getuid', return_value=1001), \
+                 patch.object(fence.os, 'geteuid', return_value=1001), \
+                 patch.object(fence.os, 'getgid', return_value=1001), \
+                 patch.object(fence.os, 'getegid', return_value=1001), \
+                 patch.object(fence.Path, 'read_text', return_value=cgroup), \
+                 patch.object(fence, 'probe') as probe, patch.object(fence.os, 'execve') as execute:
+                with self.assertRaises(ValueError):
+                    fence.launch(ARGS, observed.append)
+                self.assertEqual(observed, expected)
+                probe.assert_not_called()
+                execute.assert_not_called()
+
+    def test_opaque_launcher_failure_safe_status_only(self):
+        props = (b'LoadState=loaded\nResult=exit-code\nExecMainCode=1\nExecMainStatus=226\n'
+                 b'IPAddressAllow=127.0.0.0/8\nIPAddressDeny=0.0.0.0/0\nSecret=private\n')
+        verdict = lab_control.launch_diagnostic('pg', (1, b'permission denied: file /private'),
+                                                 b'/private log', props)
+        self.assertEqual(verdict, 'fixture startup refused: phase=pg launcher=1 unit=loaded/exit-code '
+                                  'main=1/226 rules=configured fence=not-observed stage=not-observed '
+                                  'refusal=unobserved diagnostic=permission')
+        gated = (b'CF02 fence stage=wrapper\nCF02 fence stage=uid\nCF02 fence stage=unified-unit\n'
+                 b'CF02 fence stage=loopback-ok\nCF02 fence stage=udp-permitted\n'
+                 b'CF02 fence refusal=invalid-evidence\nthis should not leave private /tmp')
+        verdict = lab_control.launch_diagnostic('pg', (0, b''), gated, props)
+        self.assertIn('stage=udp-permitted refusal=invalid-evidence', verdict)
+        self.assertNotIn('/tmp', verdict)
+        self.assertNotIn('127.0.0.0', verdict)
+        tampered = lab_control.launch_diagnostic('pg', ('private', b'secret'), gated +
+                      b'\nCF02 fence stage=sensitive-data', props + b'ExecMainStatus=777\n')
+        self.assertIn('unit=unobserved/unobserved', tampered)
+        self.assertIn('stage=unrecognized', tampered)
+        for hidden in ('private', 'sensitive-data', 'secret', '0.0.0.0'):
+            self.assertNotIn(hidden, tampered)
+
+    def test_timeout_or_spawn_failure_is_not_a_network_witness(self):
+        from subprocess import TimeoutExpired
+        for error, expected in ((TimeoutExpired(['private'], 1, stderr=b'marker'), ('timeout', b'marker')),
+                                (PermissionError('private'), ('spawn-refused', b''))):
+            with patch.object(lab_control.subprocess, 'run', side_effect=error) as attempt:
+                self.assertEqual(lab_control.launcher_result(['env', 'private'], 1), expected)
+                attempt.assert_called_once()
+        self.assertEqual(fence.verdict(TimeoutError('private')), 'timeout')
+        self.assertEqual(fence.verdict(PermissionError(errno.EPERM, 'private')), 'eperm')
+        self.assertEqual(fence.verdict(OSError(999, 'private')), 'other-oserror')
+
+    def test_failed_launch_retains_only_exact_unit_for_cleanup(self):
+        lab = lab_control.Lab.__new__(lab_control.Lab)
+        lab.nonce = '0011223344556677'
+        lab.directory = Path('/synthetic-unit')
+        lab.child_env, lab.endpoint, lab.hidden, lab.hide = {}, ('192.0.2.8', 23456), (), ()
+        lab.units, lab.logs, lab.launch_outcomes, lab.reported_refusals = set(), {}, {}, set()
+        visible = io.StringIO()
+        with patch.object(lab_control, 'private_file', return_value=(1, 2)), \
+             patch.object(lab_control, 'launcher_result', return_value=(1, b'private payload')) as launcher, \
+             patch.object(lab, 'trace', return_value=b''), \
+             patch.object(lab_control, 'run', return_value=b'LoadState=loaded\nResult=exit-code\n') as observer, \
+             redirect_stdout(visible):
+            with self.assertRaisesRegex(Refused, 'fixture startup refused: pg'):
+                lab.launch('pg', ['/usr/bin/true'], active=True)
+            lab.refused_launch('pg')
+            self.assertIn('phase=pg launcher=1 unit=loaded/exit-code', visible.getvalue())
+            self.assertEqual(visible.getvalue().count('startup evidence:'), 1)
+            self.assertNotIn('private payload', visible.getvalue())
+            self.assertEqual(lab.units, {UNIT})
+            args = launcher.call_args.args[0]
+            for prop in ('IPAddressDeny=any', 'IPAddressAllow=localhost',
+                         'RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK', 'NoNewPrivileges=yes',
+                         'ProtectSystem=strict', 'PrivateTmp=yes', 'InaccessiblePaths=/run'):
+                self.assertIn('--property=' + prop, args)
+            self.assertNotIn('--collect', args)
+            self.assertEqual(observer.call_args.args[0][-1], UNIT)
+            self.assertEqual(observer.call_args.args[0][2:4], ['systemctl', 'show'])
+
+    def test_cleanup_cannot_erase_first_failure(self):
+        lab = lab_control.Lab.__new__(lab_control.Lab)
+        lab.nonce = '0011223344556677'
+        lab.launch_outcomes = {'pg': ('spawn-refused', b'')}
+        lab.reported_refusals = set()
+        visible = io.StringIO()
+        with patch.object(lab, 'trace', return_value=b'CF02 fence stage=wrapper\n'), \
+             patch.object(lab_control, 'run', side_effect=Refused('stop unavailable')), redirect_stdout(visible):
+            with self.assertRaisesRegex(Refused, 'stop unavailable'):
+                with ExitStack() as stack:
+                    stack.callback(lab_control.stop_unit, UNIT)
+                    raise lab.refused_launch('pg')
+        self.assertIn('launcher=spawn-refused unit=unobserved/unobserved', visible.getvalue())
+        self.assertIn('stage=wrapper refusal=unobserved', visible.getvalue())
+        self.assertEqual(visible.getvalue().count('startup evidence:'), 1)
+
+    def test_capture_does_not_authorize_cleanup_of_a_live_unit(self):
+        alive = b'LoadState=loaded\nActiveState=active\nMainPID=1234\nControlPID=0\n'
+        stopped = b'LoadState=loaded\nActiveState=failed\nMainPID=0\nControlPID=0\n'
+        for raw, jobs in ((alive, b''), (stopped, b'start job still queued')):
+            with patch.object(lab_control, 'run', side_effect=(b'', raw, jobs)) as actor:
+                with self.assertRaises(Refused):
+                    lab_control.stop_unit(UNIT)
+                self.assertEqual([call.args[0][-1] for call in actor.call_args_list], [UNIT] * 3)
+        with patch.object(lab_control, 'run', side_effect=(b'', stopped, b'')):
+            lab_control.stop_unit(UNIT)
 
     def test_hidden_mount_requires_actual_denial(self):
         paths = ['/opt/otkrytie-v2-cf02.X1x1X1/source-0011223344556677/source-boundary',

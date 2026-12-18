@@ -15,6 +15,7 @@ import sys
 import time
 
 import pre_workbook_runtime_ci as staging
+import native_backup_fence_ci as fence
 
 HERE = Path(__file__).resolve().parent
 PG = Path('/usr/lib/postgresql/17/bin')
@@ -23,7 +24,7 @@ FENCE = b'CF02 fixture kernel network fence verified'
 ADMIN = 'cf02_cluster_owner'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'PGCONNECT_TIMEOUT': '5',
        'PGPASSFILE': '/dev/null'}
-UNITS = re.compile(r'otkrytie-cf02-ci-[0-9a-f]{16}-(pg|install|profile|app)\.service')
+UNITS = fence.UNIT
 
 
 class Refused(ValueError):
@@ -42,6 +43,76 @@ def run(argv, *, data=None, env=ENV, timeout=40, expected=(0,)):
 
 def listener(port):
     return run(['ss', '-H', '-ltnp', f'sport = :{port}']).splitlines()
+
+
+UNIT_EVIDENCE = {b'LoadState', b'Result', b'ExecMainCode', b'ExecMainStatus', b'IPAddressAllow', b'IPAddressDeny'}
+
+
+def launcher_result(argv, timeout):
+    # Never return unbounded command output or format a subprocess exception
+    # which could contain the fixture's paths, addresses or configuration.
+    try:
+        result = subprocess.run(argv, env=ENV, capture_output=True, timeout=timeout, check=False)
+        return result.returncode, result.stderr[-32768:]
+    except subprocess.TimeoutExpired as error:
+        return 'timeout', (error.stderr or b'')[-32768:]
+    except OSError:
+        return 'spawn-refused', b''
+
+
+def launch_diagnostic(phase, outcome, trace, unit):
+    if phase not in ('pg', 'install', 'profile', 'app'):
+        raise Refused('invalid fixture diagnostic phase')
+    status, stderr = outcome
+    if not (type(status) is int and -255 <= status <= 255 or status in ('timeout', 'spawn-refused')):
+        status = 'unobserved'
+    allowed_results = {b'success', b'exit-code', b'signal', b'timeout', b'resources', b'protocol',
+                       b'core-dump', b'watchdog', b'oom-kill', b'start-limit-hit'}
+    fields = staging.unit_properties(unit, UNIT_EVIDENCE)
+    loaded = fields.get(b'LoadState')
+    load = loaded.decode('ascii') if loaded in (b'loaded', b'not-found', b'masked', b'error') else 'unobserved'
+    result = fields.get(b'Result')
+    result = result.decode('ascii') if loaded == b'loaded' and result in allowed_results else 'unobserved'
+    main = []
+    for key in (b'ExecMainCode', b'ExecMainStatus'):
+        raw = fields.get(key, b'')
+        main.append(str(int(raw)) if loaded == b'loaded' and re.fullmatch(rb'[0-9]{1,3}', raw) else '?')
+    if loaded == b'loaded' and all(key in fields for key in (b'IPAddressAllow', b'IPAddressDeny')):
+        rules = 'configured' if fields[b'IPAddressAllow'] and fields[b'IPAddressDeny'] else 'missing'
+    else:
+        rules = 'unobserved'
+    # Rule strings are only configuration evidence. A real positive/negative
+    # socket witness in the same owned systemd cgroup is still mandatory.
+    bounded = (stderr[-32768:] + b'\n' + trace[-32768:]).lower()
+    category = next((name for name, tokens in (
+        ('privilege', (b'password is required', b'not allowed to execute sudo')),
+        ('manager', (b'failed to connect to bus', b'not been booted with systemd')),
+        ('nonce-collision', (b'already exists',)),
+        ('unsupported-policy', (b'bpf/cgroup', b'ip firewalling is not supported')),
+        ('property', (b'unknown assignment', b'failed to set unit properties', b'unrecognized option')),
+        ('permission', (b'permission denied', b'operation not permitted')),
+        ('read-only', (b'read-only file system',)),
+        ('missing', (b'no such file or directory',)),
+    ) if any(token in bounded for token in tokens)), 'unclassified')
+    events = []
+    refusals = []
+    for line in trace.splitlines():
+        if line.startswith(fence.STAGE_PREFIX.encode()):
+            events.append(line.removeprefix(fence.STAGE_PREFIX.encode()))
+        if line.startswith(fence.VERDICT_PREFIX.encode()):
+            refusals.append(line.removeprefix(fence.VERDICT_PREFIX.encode()))
+    if not events:
+        progress = 'not-observed'
+    elif len(set(events)) != len(events) or any(event not in {s.encode() for s in fence.STAGES} for event in events):
+        progress = 'unrecognized'
+    else:
+        progress = events[-1].decode('ascii')
+    denial = (refusals[0].decode('ascii') if len(refusals) == 1
+              and refusals[0] in {s.encode() for s in fence.VERDICTS} else 'unobserved')
+    witness = 'verified' if trace.splitlines().count(FENCE) == 1 else 'not-observed'
+    return (f'fixture startup refused: phase={phase} launcher={status} unit={load}/{result} '
+            f'main={"/".join(main)} rules={rules} fence={witness} stage={progress} '
+            f'refusal={denial} diagnostic={category}')
 
 
 def stop_unit(name):
@@ -109,10 +180,11 @@ def closed_local_endpoint():
             yield address, port
 
 
-def fence_environment(argv, env, endpoint, initial, hidden=()):
+def fence_environment(argv, env, endpoint, initial, hidden, unit):
     return ['/usr/bin/env', '-i', *(f'{key}={value}' for key, value in env.items()),
             '/usr/bin/python3', '-I', '-B', str(HERE / 'native_backup_fence_ci.py'),
-            endpoint[0], str(endpoint[1]), str(initial) if initial else '-', *map(str, hidden), '--', *argv]
+            str(os.getuid()), str(os.getgid()), unit, endpoint[0], str(endpoint[1]),
+            str(initial) if initial else '-', *map(str, hidden), '--', *argv]
 
 
 class Lab:
@@ -139,6 +211,7 @@ class Lab:
         self.login = ('cf02_' + self.nonce, secrets.token_hex(32))
         self.ident = self.db_oid = self.app_key = self.runtime_hash = self.app_pid = None
         self.units, self.logs, self.upload_roles = set(), {}, set()
+        self.launch_outcomes, self.reported_refusals = {}, set()
         node, yarn = (shutil.which(key) for key in ('node', 'yarn'))
         if not node or not yarn or not Path(node).is_absolute() or not Path(yarn).is_absolute():
             raise Refused('missing pinned native fixture executables')
@@ -162,7 +235,7 @@ class Lab:
         identity = private_file(logfile, b'')
         self.logs[phase] = logfile, identity
         self.units.add(name)  # Register before asking the manager to start it.
-        cmd = ['sudo', '-n', 'systemd-run', '--quiet', '--collect', '--unit=' + name,
+        cmd = ['sudo', '-n', 'systemd-run', '--quiet', '--unit=' + name,
                '--uid=' + str(os.getuid()), '--gid=' + str(os.getgid()), '--service-type=exec',
                '--working-directory=' + str(self.directory if phase == 'pg' else self.app),
                '--property=IPAddressDeny=any', '--property=IPAddressAllow=localhost',
@@ -176,27 +249,49 @@ class Lab:
                *('--property=InaccessiblePaths=' + str(path) for path in self.hide)]
         if not active:
             cmd.append('--wait')
+        # Keep failure metadata until it can be read for this exact nonce.
+        # The regular verified stop path still handles every launched unit.
+        self.launch_outcomes[phase] = launcher_result(
+            cmd + fence_environment(argv, self.child_env, self.endpoint, initial, self.hidden, name),
+            timeout=25 if active else 150)
+        if self.launch_outcomes[phase][0] != 0:
+            raise self.refused_launch(phase)
+        if not active:
+            self.witness(phase)
+            self.stop(phase)
+
+    def refused_launch(self, phase):
+        name = self.unit(phase)
+        refusal = Refused('fixture startup refused: ' + phase)
+        if name in self.reported_refusals:
+            return refusal
         try:
-            run(cmd + fence_environment(argv, self.child_env, self.endpoint, initial, self.hidden),
-                timeout=25 if active else 150)
-            if not active:
-                self.witness(phase)
-                self.stop(phase)
-        except (Refused, OSError):
             trace = self.trace(phase)
-            if FENCE not in trace:
-                raise Refused('fixture egress gate not observed: ' + phase) from None
-            if b'read-only file system' in trace.lower():
-                raise Refused('fixture mounted path write refused: ' + phase) from None
-            raise Refused('fixture launcher failed after network admission: ' + phase) from None
+        except (OSError, Refused):
+            trace = b''
+        try:
+            options = ','.join(key.decode('ascii') for key in sorted(UNIT_EVIDENCE))
+            state = run(['sudo', '-n', 'systemctl', 'show', '--property=' + options, name], timeout=10)
+        except Refused:
+            state = b''
+        evidence = launch_diagnostic(phase, self.launch_outcomes.get(phase, ('unobserved', b'')), trace, state)
+        # A stop failure can replace the exception while unwinding. Keep the
+        # sanitized first evidence in CI, then retain normal fail-closed cleanup.
+        print('CF-02 online startup evidence: ' + evidence, flush=True)
+        self.reported_refusals.add(name)
+        return refusal
 
     def trace(self, phase, offset=0):
         path, identity = self.logs[phase]
         return private_log(path, identity, offset)
 
     def witness(self, phase):
-        if self.trace(phase).splitlines().count(FENCE) != 1:
-            raise Refused('missing actual fixture network witness: ' + phase)
+        try:
+            if self.trace(phase).splitlines().count(FENCE) == 1:
+                return
+        except (OSError, Refused):
+            pass
+        raise self.refused_launch(phase)
 
     def pid(self, phase, port):
         lines = listener(port)
@@ -253,7 +348,7 @@ class Lab:
                 pass
             time.sleep(0.25)
         else:
-            raise Refused('fixture PostgreSQL did not reach bounded readiness')
+            raise self.refused_launch('pg')
         self.witness('pg')
         self.pid('pg', self.pg_port)
 
