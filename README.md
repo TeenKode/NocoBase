@@ -16,6 +16,7 @@
 - [Школьные реестры](docs/school-prototype.md) — состав прототипа.
 - [Памятка по внутренним проверкам](docs/internal-report-operator-runbook.md) — синтетическая репетиция перевода и команды для проверенной отдельной копии.
 - [Сверка PRE в XLSX](docs/pre-reconciliation-workbook.md) — синтетическая проверка штатного экспорта, не отчёт 85-К.
+- [Ручная сверка результата PRE](docs/pre-manual-review.md) — штатная задача назначенному проверяющему на синтетическом стенде, не утверждение отчёта.
 - [docs/roadmap.md](docs/roadmap.md) — активный план.
 - [AGENTS.md](AGENTS.md) — регламент разработки.
 - [docs/history.md](docs/history.md) — история проекта и ранних выпусков.
