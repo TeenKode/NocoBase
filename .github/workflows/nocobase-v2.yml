@@ -136,6 +136,7 @@ jobs:
         run: |
           python3 scripts/test-pre-enrollment-as-of.py
           python3 scripts/test-pre-report-cell.py
+          python3 scripts/test-pre-review-xlsx.py
           python3 scripts/test-pre-observation.py
           python3 v2/test-pre-workbook-ci.py
           python3 v2/test-pre-review-ci.py

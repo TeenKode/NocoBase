@@ -329,6 +329,9 @@ def school_rehearsal(work, *, project_workbook):
         before_schema, before_inventory = schema(target), inventory(target, work)
         projection = pre_as_of_ci.verify_restored(pg, target, project_workbook=project_workbook)
         pre_report_cell_ci.verify_restored(pg, source, target)
+        if project_workbook:
+            from pre_review_xlsx_ci import verify_restored as verify_private_review_xlsx
+            verify_private_review_xlsx(pg, source, target)
         edu_class_ci.verify_restored(pg, target)
         edu_form_readiness_ci.verify_restored(pg, target)
         edu_graduation_roster_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
