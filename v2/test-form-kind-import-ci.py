@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 sys.dont_write_bytecode = True
 from period_model_reapply_ci import load_module
 import form_kind_import_ci as fixture
+import form_kind_prepare_ci as prepared
 import pre_workbook_ci as workbook
 
 
@@ -268,6 +269,57 @@ class Paths(unittest.TestCase):
         with patch('sys.stdout', new_callable=io.StringIO) as out, self.assertRaisesRegex(ValueError, 'changed dictionary rows'):
             self.rehearse(case)
         self.assertEqual(out.getvalue(), '')
+
+
+class PreparedBytePaths(unittest.TestCase):
+    def case(self, *, drift=None):
+        prior = [{'id': '9007199254778000', **dict(zip(fixture.FIELDS, fixture.BASE, strict=True)), 'audit': False}]
+        after = prior[:] + [{'id': str(9007199254778001 + n), **dict(zip(fixture.FIELDS, pair, strict=True))}
+                            for n, pair in enumerate(prepared.NEW)]
+        if drift == 'prior':
+            after[0] = dict(after[0], title='changed')
+        if drift == 'partial':
+            after.pop()
+        api = Mock(base=fixture.ENDPOINT)
+        root = {'role': 'root', 'token': 'synthetic-only-root'}
+
+        def readback(resource, *, query, **_):
+            self.assertEqual(resource, fixture.COLLECTION + ':get')
+            found = dict(next(row for row in after if row['id'] == query['filterByTk']))
+            if drift == 'numeric identity':
+                found['id'] = int(found['id'])
+            return found
+        api.api.side_effect = readback
+        expected = (200, headers(), wire({'data': {'successCount': 2}, 'meta': {'successCount': 2}}))
+        byte_body = b'vetted-package-test-sentinel'
+        proof = byte_body, {fixture.BASE[0]: prior[0]}, (fixture.BASE,)
+        with patch.object(prepared, 'one_package', return_value=proof), patch.object(fixture, 'empty_tmp'), patch.object(
+                fixture, 'upload', return_value=expected) as uploaded, patch('sys.stdout', new_callable=io.StringIO):
+            if drift is None:
+                prepared.exercise(api, root, prior, 'unused', None, {}, None, lambda _: wire(after))
+                self.assertEqual(api.api.call_count, 2)
+            else:
+                with self.assertRaises(ValueError):
+                    prepared.exercise(api, root, prior, 'unused', None, {}, None, lambda _: wire(after))
+            uploaded.assert_called_once_with(api, byte_body, root)
+
+    def test_prepared_bytes_are_uploaded_exactly_once_and_read_back(self):
+        self.case()
+
+    def test_prepared_readback_rejects_prior_drift_partial_or_unsafe_number(self):
+        for drift in ('prior', 'partial', 'numeric identity'):
+            with self.subTest(drift=drift):
+                self.case(drift=drift)
+
+    def test_refused_preparation_cannot_reach_the_application(self):
+        api = Mock(base=fixture.ENDPOINT)
+        role = {'role': 'root', 'token': 'synthetic-only-root'}
+        with patch.object(prepared, 'one_package', side_effect=ValueError('fixed-fixture-refusal')), patch.object(
+                fixture, 'upload') as uploaded:
+            with self.assertRaisesRegex(ValueError, 'fixed-fixture-refusal'):
+                prepared.exercise(api, role, [], 'unused', None, {}, None, Mock())
+            uploaded.assert_not_called()
+        api.api.assert_not_called()
 
 
 if __name__ == '__main__':
