@@ -309,6 +309,7 @@ def school_rehearsal(work, *, project_workbook):
     import hr_assignment_ci
     import person_external_id_overlap_ci
     import pre_as_of_ci
+    import pre_report_cell_ci
     import report_snapshot_ci
     import representation_evidence_ci
     import soc_meal_coverage_ci
@@ -323,6 +324,7 @@ def school_rehearsal(work, *, project_workbook):
         period_restore_ci.verify_report_restored(pg, source, target)
         before_schema, before_inventory = schema(target), inventory(target, work)
         projection = pre_as_of_ci.verify_restored(pg, target, project_workbook=project_workbook)
+        pre_report_cell_ci.verify_restored(pg, source, target)
         edu_class_ci.verify_restored(pg, target)
         edu_form_readiness_ci.verify_restored(pg, target)
         edu_transfer_rehearsal_ci.verify_restored(pg, target)
