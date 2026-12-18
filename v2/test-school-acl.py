@@ -163,6 +163,8 @@ def check():
     catalog_role_retirement_ci.exercise(native, root, user, password, reader, public, private,
                                         update_auth_reader=update_reader)
     print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")
+    import representation_restrict_ci
+    representation_restrict_ci.exercise(native, root)
 
 
 if __name__ == "__main__":
