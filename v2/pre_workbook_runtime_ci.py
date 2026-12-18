@@ -145,14 +145,14 @@ def stop_fixture_unit(name):
     return True
 
 
-def postgres(*args, data=None):
+def postgres(*args, data=None, timeout=60):
     env = ['env', '-i', *(f'{key}={value}' for key, value in NATIVE_ENV.items())]
-    return run(['sudo', '-u', 'postgres', '--', *env, *args], data=data)
+    return run(['sudo', '-u', 'postgres', '--', *env, *args], data=data, timeout=timeout)
 
 
-def query(database, sql):
+def query(database, sql, *, timeout=60):
     return postgres('psql', '-XqAtw', '-h', '/var/run/postgresql', '-p', '5432', '-v', 'ON_ERROR_STOP=1',
-                    '-d', database, '-c', sql).strip()
+                    '-d', database, '-c', sql, timeout=timeout).strip()
 
 
 def listener(port):
@@ -332,6 +332,7 @@ def exercise_runtime(client, login, rows, storage, task_count):
 
 
 def verify(code, rows):
+    import password_session_ci
     import pre_review_ci
 
     workbook.checked_rows(rows)
@@ -352,7 +353,7 @@ def verify(code, rows):
     fixture = parent / 'pre-workbook'
     fixture.mkdir(mode=0o700)
     source_state = shared_source_state(code)
-    for plugin in ('plugin-workflow', 'plugin-workflow-manual'):
+    for plugin in ('plugin-workflow', 'plugin-workflow-manual', 'plugin-auth', 'plugin-users'):
         assert_pinned_package(code / 'node_modules/@nocobase' / plugin, plugin)
 
     def assert_unchanged_source():
@@ -473,6 +474,7 @@ def verify(code, rows):
         # runtime. The native manual task is a separate collection and no
         # report, source archive, or historical receipt is opened for writing.
         pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
+        password_session_ci.exercise(client, login, rows, lambda sql, timeout: query(database, sql, timeout=timeout))
     finally:
         try:
             if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
