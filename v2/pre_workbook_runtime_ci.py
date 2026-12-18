@@ -334,6 +334,7 @@ def exercise_runtime(client, login, rows, storage, task_count):
 
 def verify(code, rows):
     import form_kind_import_ci
+    import form_kind_prepare_ci
     import password_session_ci
     import pre_review_ci
 
@@ -480,8 +481,10 @@ def verify(code, rows):
         pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
         password_session_ci.exercise(client, login, rows, lambda sql, timeout: query(database, sql, timeout=timeout))
         school = load_module('import_dictionary_school_model', 'school-model.py')
-        form_kind_import_ci.exercise(client, login, viewer, node, app, NATIVE_ENV, import_tmp,
-                                     lambda sql: query(database, sql), school)
+        dictionary_query = lambda sql: query(database, sql)
+        root, prior = form_kind_import_ci.exercise(client, login, viewer, node, app, NATIVE_ENV, import_tmp,
+                                                   dictionary_query, school)
+        form_kind_prepare_ci.exercise(client, root, prior, node, app, NATIVE_ENV, import_tmp, dictionary_query)
     finally:
         try:
             if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):

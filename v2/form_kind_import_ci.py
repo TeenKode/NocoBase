@@ -69,7 +69,7 @@ PROVEN_SCHEMA = f"""SELECT
        AND i.indnatts = 1 AND i.indkey[0] = a.attnum AND i.indpred IS NULL AND i.indexprs IS NULL);"""
 STATE = f"""BEGIN READ ONLY;
 SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.id), '[]'::jsonb)
- FROM (SELECT * FROM ONLY public."{COLLECTION}" ORDER BY id LIMIT 5) AS s;
+ FROM (SELECT * FROM ONLY public."{COLLECTION}" ORDER BY id LIMIT 8) AS s;
 COMMIT;"""
 
 
@@ -126,8 +126,13 @@ def make_workbook(case, node, app, env):
 
 
 def multipart(blob, case, *, unknown=False):
-    require(case in CASES and type(blob) is bytes and BOUNDARY not in blob, 'unexpected synthetic multipart input')
-    workbook.check_workbook(blob, CASES[case])
+    require(case in CASES, 'unknown synthetic workbook')
+    return literal_multipart(blob, CASES[case], unknown=unknown)
+
+
+def literal_multipart(blob, table, *, unknown=False):
+    require(type(blob) is bytes and BOUNDARY not in blob, 'unexpected synthetic multipart input')
+    workbook.check_workbook(blob, table)
     fields = FIELDS if not unknown else (FIELDS[0], UNKNOWN_FIELD)
     columns = json.dumps([{'dataIndex': [field], 'title': title}
                           for field, title in zip(fields, HEADERS, strict=True)], ensure_ascii=True).encode('ascii')
@@ -301,3 +306,4 @@ def exercise(client, login, viewer, node, app, env, layout, query, model):
     empty_tmp(layout)
     print('EDU XLSX import: native two literal dictionary rows and stable IDs, permission and validation refusals, duplicate chunk unchanged; tested temporary paths clean',
           flush=True)
+    return root, imported
