@@ -169,6 +169,8 @@ def check():
     pre_report_cell_ci.seed(call, root)
     import hr_workload_ci
     hr_workload_ci.seed(call, root)
+    import edu_graduation_roster_ci
+    edu_graduation_roster_ci.seed(call, root)
 
 
 if __name__ == "__main__":
