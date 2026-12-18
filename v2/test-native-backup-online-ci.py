@@ -5,6 +5,7 @@ import errno
 import io
 import json
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -217,7 +218,8 @@ class TestStockBackup(unittest.TestCase):
                                                  b'/private log', props)
         self.assertEqual(verdict, 'fixture startup refused: phase=pg launcher=1 unit=loaded/exit-code '
                                   'main=1/226 rules=configured fence=not-observed stage=not-observed '
-                                  'refusal=unobserved diagnostic=permission')
+                                  'refusal=unobserved diagnostic=permission mount=not-applicable '
+                                  'protect-home=unobserved private-tmp=unobserved protect-system=unobserved')
         gated = (b'CF02 fence stage=wrapper\nCF02 fence stage=uid\nCF02 fence stage=unified-unit\n'
                  b'CF02 fence stage=loopback-ok\nCF02 fence stage=udp-permitted\n'
                  b'CF02 fence refusal=invalid-evidence\nthis should not leave private /tmp')
@@ -225,11 +227,11 @@ class TestStockBackup(unittest.TestCase):
         self.assertIn('stage=udp-permitted refusal=invalid-evidence', verdict)
         self.assertNotIn('/tmp', verdict)
         self.assertNotIn('127.0.0.0', verdict)
-        tampered = lab_control.launch_diagnostic('pg', ('private', b'secret'), gated +
+        tampered = lab_control.launch_diagnostic('pg', ('raw-private-sentinel', b'secret'), gated +
                       b'\nCF02 fence stage=sensitive-data', props + b'ExecMainStatus=777\n')
         self.assertIn('unit=unobserved/unobserved', tampered)
         self.assertIn('stage=unrecognized', tampered)
-        for hidden in ('private', 'sensitive-data', 'secret', '0.0.0.0'):
+        for hidden in ('raw-private-sentinel', 'sensitive-data', 'secret', '0.0.0.0'):
             self.assertNotIn(hidden, tampered)
 
     def test_timeout_or_spawn_failure_is_not_a_network_witness(self):
@@ -250,7 +252,8 @@ class TestStockBackup(unittest.TestCase):
         lab.child_env, lab.endpoint, lab.hidden, lab.hide = {}, ('192.0.2.8', 23456), (), ()
         lab.units, lab.logs, lab.launch_outcomes, lab.reported_refusals = set(), {}, {}, set()
         visible = io.StringIO()
-        with patch.object(lab_control, 'private_file', return_value=(1, 2)), \
+        with patch.object(lab_control, 'namespace_required_paths') as topology, \
+             patch.object(lab_control, 'private_file', return_value=(1, 2)), \
              patch.object(lab_control, 'launcher_result', return_value=(1, b'private payload')) as launcher, \
              patch.object(lab, 'trace', return_value=b''), \
              patch.object(lab_control, 'run', return_value=b'LoadState=loaded\nResult=exit-code\n') as observer, \
@@ -262,6 +265,7 @@ class TestStockBackup(unittest.TestCase):
             self.assertEqual(visible.getvalue().count('startup evidence:'), 1)
             self.assertNotIn('private payload', visible.getvalue())
             self.assertEqual(lab.units, {UNIT})
+            topology.assert_called_once_with(lab.directory, lab.directory, ())
             args = launcher.call_args.args[0]
             for prop in ('IPAddressDeny=any', 'IPAddressAllow=localhost',
                          'RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK', 'NoNewPrivileges=yes',
@@ -275,7 +279,7 @@ class TestStockBackup(unittest.TestCase):
         lab = lab_control.Lab.__new__(lab_control.Lab)
         lab.nonce = '0011223344556677'
         lab.launch_outcomes = {'pg': ('spawn-refused', b'')}
-        lab.reported_refusals = set()
+        lab.reported_refusals, lab.units = set(), {UNIT}
         visible = io.StringIO()
         with patch.object(lab, 'trace', return_value=b'CF02 fence stage=wrapper\n'), \
              patch.object(lab_control, 'run', side_effect=Refused('stop unavailable')), redirect_stdout(visible):
@@ -297,6 +301,94 @@ class TestStockBackup(unittest.TestCase):
                 self.assertEqual([call.args[0][-1] for call in actor.call_args_list], [UNIT] * 3)
         with patch.object(lab_control, 'run', side_effect=(b'', stopped, b'')):
             lab_control.stop_unit(UNIT)
+
+    def test_exact_owned_namespace_status_releases_only_fixed_category(self):
+        lab = lab_control.Lab.__new__(lab_control.Lab)
+        lab.nonce = '0011223344556677'
+        lab.directory, lab.hide = Path('/private-synthetic/restore'), ()
+        lab.launch_outcomes, lab.reported_refusals, lab.units = {'pg': (1, b'')}, set(), {UNIT}
+        visible = io.StringIO()
+        properties = (b'LoadState=loaded\nResult=exit-code\nExecMainCode=1\nExecMainStatus=226\n'
+                      b'ProtectHome=no\nPrivateTmp=yes\nProtectSystem=strict\n')
+        raw = (b'journal contains private bits\n'
+               b'systemd worker: Failed to set up mount namespacing: /run: No such file or directory\n')
+        with patch.object(lab, 'trace', return_value=b''), \
+             patch.object(lab_control, 'run', side_effect=(properties, raw)) as observed, redirect_stdout(visible):
+            self.assertIsInstance(lab.refused_launch('pg'), Refused)
+        line = visible.getvalue()
+        self.assertIn('mount=host-run-mask/missing protect-home=no private-tmp=yes protect-system=strict', line)
+        self.assertNotIn('/run', line)
+        self.assertNotIn('journal contains', line)
+        self.assertEqual([item.args[0][-1] for item in observed.call_args_list], [UNIT, UNIT])
+        self.assertEqual(observed.call_args_list[-1].args[0][2:4], ['systemctl', 'status'])
+        self.assertEqual(observed.call_args_list[-1].kwargs['expected'], (0, 3, 4))
+
+    def test_namespace_status_does_not_read_post_exec_or_unknown_unit_logs(self):
+        props = b'LoadState=loaded\nResult=exit-code\nExecMainCode=1\nExecMainStatus=226\n'
+        for units, trace, state in (
+            ({UNIT}, b'CF02 fence stage=wrapper\n', props),
+            (set(), b'', props),
+            ({UNIT}, b'', props.replace(b'ExecMainCode=1', b'ExecMainCode=2')),
+        ):
+            lab = lab_control.Lab.__new__(lab_control.Lab)
+            lab.nonce = '0011223344556677'
+            lab.units, lab.launch_outcomes, lab.reported_refusals = units, {'pg': (1,b'')}, set()
+            visible = io.StringIO()
+            with patch.object(lab, 'trace', return_value=trace), \
+                 patch.object(lab_control, 'run', return_value=state) as observed, redirect_stdout(visible):
+                lab.refused_launch('pg')
+            observed.assert_called_once()
+            self.assertEqual(observed.call_args.args[0][2:4], ['systemctl', 'show'])
+            self.assertIn('mount=not-applicable', visible.getvalue())
+        for invalid in ('/my/private/path', 'host-run-mask/raw-error', 'sensitive/path/missing'):
+            verdict = lab_control.launch_diagnostic('pg', (1, b''), b'', props, invalid)
+            self.assertIn('mount=unobserved', verdict)
+            self.assertNotIn(invalid, verdict)
+
+    def test_namespace_path_families_do_not_claim_unknown_errors(self):
+        fixture = Path('/mock-lab/restore-X')
+        hidden = (Path('/mock-lab/source-X'), Path('/mock-lab/verified.nbdata'))
+        prefix = b'example: Failed to set up mount namespacing: '
+        for path, kind in (
+            (b'/run/systemd/mount-rootfs/run', 'host-run-mask'),
+            (b'/run/systemd/mount-rootfs', 'namespace-root'),
+            (b'/run/systemd/inaccessible/dir', 'inaccessible-node'),
+            (b'/mock-lab/restore-X', 'fixture-writable'),
+            (b'/mock-lab/source-X/sentinel', 'source-mask'),
+            (b'/mock-lab/verified.nbdata', 'sealed-archive'),
+            (b'/var/tmp/systemd-private-omitted', 'private-tmp'),
+            (b'/home/sensitive-user', 'home'),
+            (b'/somewhere/private', 'other-path'),
+        ):
+            with self.subTest(kind=kind):
+                self.assertEqual(lab_control.namespace_evidence(prefix + path + b': Operation not permitted',
+                                                               fixture, hidden), kind + '/not-permitted')
+        self.assertEqual(lab_control.namespace_evidence(prefix + b'Invalid argument', fixture, hidden),
+                         'no-path/invalid')
+        self.assertEqual(lab_control.namespace_evidence(b'Failed at step NAMESPACE spawning executable',
+                                                        fixture, hidden), 'unobserved')
+        self.assertEqual(lab_control.namespace_evidence(prefix + b'/run: unknown journal text', fixture, hidden),
+                         'host-run-mask/unknown-errno')
+        self.assertEqual(lab_control.namespace_evidence(prefix + b'/run: Permission denied\n' +
+                         prefix + b'/tmp: No such file or directory', fixture, hidden), 'ambiguous')
+
+    def test_missing_or_unsafe_required_mount_fails_before_launch(self):
+        lab = Path('/mock-lab/restore-1122334455667788')
+        work = lab / 'app'
+        source, archive = lab.parent / 'source-0011223344556677', lab.parent / 'verified.nbdata'
+        dir_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=1001)
+        file_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1001, st_nlink=1)
+        with patch.object(Path, 'is_dir', return_value=True), \
+             patch.object(Path, 'resolve', autospec=True, side_effect=lambda self, **_: self), \
+             patch.object(Path, 'stat', return_value=dir_info), patch.object(lab_control.os, 'geteuid', return_value=1001):
+            with patch.object(Path, 'lstat', side_effect=[dir_info, file_info]):
+                lab_control.namespace_required_paths(lab, work, (source, archive))
+            with patch.object(Path, 'lstat', side_effect=FileNotFoundError('private')):
+                with self.assertRaisesRegex(Refused, 'required source or sealed archive mask is absent'):
+                    lab_control.namespace_required_paths(lab, work, (source, archive))
+            with patch.object(Path, 'lstat', return_value=dir_info):
+                with self.assertRaisesRegex(Refused, 'required sealed archive mask'):
+                    lab_control.namespace_required_paths(lab, work, (archive,))
 
     def test_hidden_mount_requires_actual_denial(self):
         paths = ['/opt/otkrytie-v2-cf02.X1x1X1/source-0011223344556677/source-boundary',

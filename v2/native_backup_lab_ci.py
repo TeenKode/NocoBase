@@ -45,7 +45,118 @@ def listener(port):
     return run(['ss', '-H', '-ltnp', f'sport = :{port}']).splitlines()
 
 
-UNIT_EVIDENCE = {b'LoadState', b'Result', b'ExecMainCode', b'ExecMainStatus', b'IPAddressAllow', b'IPAddressDeny'}
+UNIT_EVIDENCE = {b'LoadState', b'Result', b'ExecMainCode', b'ExecMainStatus', b'IPAddressAllow', b'IPAddressDeny',
+                 b'ProtectHome', b'PrivateTmp', b'ProtectSystem'}
+NAMESPACE_STATUS = b'226'
+NAMESPACE_ROOT = b'/run/systemd/mount-rootfs'
+MOUNT_ERRNO = {
+    b'No such file or directory': 'missing', b'Not a directory': 'not-directory',
+    b'Permission denied': 'permission', b'Operation not permitted': 'not-permitted',
+    b'Operation not supported': 'unsupported', b'Function not implemented': 'unsupported',
+    b'Invalid argument': 'invalid', b'Device or resource busy': 'busy',
+    b'Read-only file system': 'read-only', b'Too many levels of symbolic links': 'symlink',
+}
+
+
+MOUNT_FAMILIES = frozenset((
+    'no-path', 'sealed-archive', 'source-mask', 'fixture-writable', 'namespace-root',
+    'host-run-mask', 'inaccessible-node', 'other-runtime', 'private-tmp', 'home',
+    'system-mount', 'other-path',
+))
+
+
+def safe_namespace_label(label):
+    if not isinstance(label, str):
+        return 'unobserved'
+    if label in ('not-applicable', 'ambiguous', 'unobserved'):
+        return label
+    family, separator, error = label.partition('/')
+    if separator and family in MOUNT_FAMILIES and error in set(MOUNT_ERRNO.values()) | {'unknown-errno'}:
+        return family + '/' + error
+    return 'unobserved'
+
+
+def path_family(path, fixture, hidden):
+    if not path.startswith(b'/'):
+        return 'no-path'
+    if path == NAMESPACE_ROOT:
+        return 'namespace-root'
+    if path.startswith(NAMESPACE_ROOT + b'/'):
+        path = path.removeprefix(NAMESPACE_ROOT)
+    for known in hidden:
+        raw = os.fsencode(known)
+        if path == raw or path.startswith(raw + b'/'):
+            return 'sealed-archive' if known.name == 'verified.nbdata' else 'source-mask'
+    if path == fixture or path.startswith(fixture + b'/'):
+        return 'fixture-writable'
+    if path in (b'/run', b'/var/run'):
+        return 'host-run-mask'
+    if path.startswith((b'/run/systemd/inaccessible/', b'/var/run/systemd/inaccessible/')):
+        return 'inaccessible-node'
+    if path.startswith((b'/run/', b'/var/run/')):
+        return 'other-runtime'
+    if path in (b'/tmp', b'/var/tmp') or path.startswith((b'/tmp/', b'/var/tmp/')):
+        return 'private-tmp'
+    if path in (b'/home', b'/root') or path.startswith((b'/home/', b'/root/')):
+        return 'home'
+    systems = (b'/usr', b'/etc', b'/sys', b'/proc', b'/dev', b'/boot', b'/efi')
+    if path == b'/' or any(path == root or path.startswith(root + b'/') for root in systems):
+        return 'system-mount'
+    return 'other-path'
+
+
+def namespace_evidence(status, fixture, hidden):
+    # systemd logs mount setup against the unit, separately from the child
+    # stdout file. Never expose the unit's journal text or raw path/errno string.
+    evidence = set()
+    for line in status[-32768:].splitlines():
+        start = b'Failed to set up mount namespacing: '
+        if start not in line:
+            continue
+        tail = line.split(start, 1)[1].strip()
+        path, sep, error = tail.rpartition(b': ')
+        if not sep:
+            path, error = b'', tail
+        evidence.add((path_family(path, os.fsencode(fixture), hidden),
+                      MOUNT_ERRNO.get(error, 'unknown-errno')))
+    if len(evidence) == 1:
+        path_kind, error_kind = next(iter(evidence))
+        return path_kind + '/' + error_kind
+    return 'ambiguous' if evidence else 'unobserved'
+
+
+def namespace_config(fields):
+    enums = (
+        ('protect-home', b'ProtectHome', (b'no', b'yes', b'tmpfs', b'read-only')),
+        ('private-tmp', b'PrivateTmp', (b'no', b'yes', b'disconnected')),
+        ('protect-system', b'ProtectSystem', (b'no', b'yes', b'full', b'strict')),
+    )
+    return ' '.join(label + '=' + (fields[key].decode('ascii') if fields.get(key) in allowed else 'unobserved')
+                    for label, key, allowed in enums)
+
+
+def namespace_required_paths(directory, working, hidden):
+    for path in (Path('/run'), Path('/tmp'), Path('/var/tmp')):
+        if not path.is_dir():
+            raise Refused('required systemd host runtime/temp directory absent; no namespace launch')
+    for path in {directory, working}:
+        if (not path.is_dir() or path.resolve(strict=True) != path or path.stat().st_uid != os.geteuid()
+                or path.stat().st_mode & 0o077 or not path.is_relative_to(directory)):
+            raise Refused('required systemd fixture/working directory not private and canonical')
+    for path in hidden:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise Refused('required source or sealed archive mask is absent') from None
+        if path.parent != directory.parent or info.st_uid != os.geteuid() or path.resolve(strict=True) != path:
+            raise Refused('required source or sealed archive mask has unexpected topology')
+        if path.name == 'verified.nbdata':
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+                raise Refused('required sealed archive mask is not an owned private file')
+        elif (not re.fullmatch(r'source-[0-9a-f]{16}', path.name) or not stat.S_ISDIR(info.st_mode)
+              or info.st_mode & 0o077):
+            raise Refused('required stopped source mask is not an owned private directory')
+
 
 
 def launcher_result(argv, timeout):
@@ -60,7 +171,7 @@ def launcher_result(argv, timeout):
         return 'spawn-refused', b''
 
 
-def launch_diagnostic(phase, outcome, trace, unit):
+def launch_diagnostic(phase, outcome, trace, unit, namespace='not-applicable'):
     if phase not in ('pg', 'install', 'profile', 'app'):
         raise Refused('invalid fixture diagnostic phase')
     status, stderr = outcome
@@ -112,7 +223,8 @@ def launch_diagnostic(phase, outcome, trace, unit):
     witness = 'verified' if trace.splitlines().count(FENCE) == 1 else 'not-observed'
     return (f'fixture startup refused: phase={phase} launcher={status} unit={load}/{result} '
             f'main={"/".join(main)} rules={rules} fence={witness} stage={progress} '
-            f'refusal={denial} diagnostic={category}')
+            f'refusal={denial} diagnostic={category} mount={safe_namespace_label(namespace)} '
+            + namespace_config(fields))
 
 
 def stop_unit(name):
@@ -231,13 +343,15 @@ class Lab:
         name = self.unit(phase)
         if name in self.units:
             raise Refused('unexpected already-active disposable unit')
+        working = self.directory if phase == 'pg' else self.app
+        namespace_required_paths(self.directory, working, self.hide)
         logfile = self.directory / f'{phase}-{secrets.token_hex(6)}.log'
         identity = private_file(logfile, b'')
         self.logs[phase] = logfile, identity
         self.units.add(name)  # Register before asking the manager to start it.
         cmd = ['sudo', '-n', 'systemd-run', '--quiet', '--unit=' + name,
                '--uid=' + str(os.getuid()), '--gid=' + str(os.getgid()), '--service-type=exec',
-               '--working-directory=' + str(self.directory if phase == 'pg' else self.app),
+               '--working-directory=' + str(working),
                '--property=IPAddressDeny=any', '--property=IPAddressAllow=localhost',
                '--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK',
                '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
@@ -274,7 +388,24 @@ class Lab:
             state = run(['sudo', '-n', 'systemctl', 'show', '--property=' + options, name], timeout=10)
         except Refused:
             state = b''
-        evidence = launch_diagnostic(phase, self.launch_outcomes.get(phase, ('unobserved', b'')), trace, state)
+        props = staging.unit_properties(state, UNIT_EVIDENCE)
+        mount = 'not-applicable'
+        if (name in self.units and props.get(b'LoadState') == b'loaded'
+                and props.get(b'Result') == b'exit-code' and props.get(b'ExecMainCode') == b'1'
+                and props.get(b'ExecMainStatus') == NAMESPACE_STATUS
+                and not any(line == FENCE or line.startswith(fence.STAGE_PREFIX.encode())
+                            for line in trace.splitlines())):
+            try:
+                # Same nonce-scoped systemctl privilege as launch/teardown.
+                # status includes the exact unit's bounded manager journal,
+                # even when the wrapper never entered or could log to its FD.
+                diagnostic = run(['sudo', '-n', 'systemctl', 'status', '--no-pager', '--full',
+                                  '--lines=20', name], expected=(0, 3, 4), timeout=10)
+            except Refused:
+                diagnostic = b''
+            mount = namespace_evidence(diagnostic, self.directory, self.hide)
+        evidence = launch_diagnostic(phase, self.launch_outcomes.get(phase, ('unobserved', b'')),
+                                     trace, state, mount)
         # A stop failure can replace the exception while unwinding. Keep the
         # sanitized first evidence in CI, then retain normal fail-closed cleanup.
         print('CF-02 online startup evidence: ' + evidence, flush=True)
