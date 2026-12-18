@@ -318,7 +318,7 @@ def exercise_runtime(client, login, rows, storage, task_count):
 
         if guest_static(TEMP_MARKER) != guest_static('ci-pre-missing-static-control'):
             raise ValueError('Guest detected synthetic export temporary storage')
-        workbook.exercise(client, login, rows)
+        viewer = workbook.exercise(client, login, rows)
         until = time.monotonic() + 5
         while {path.name for path in temp.iterdir()} != {TEMP_MARKER}:
             if time.monotonic() >= until:
@@ -329,9 +329,11 @@ def exercise_runtime(client, login, rows, storage, task_count):
     finally:
         (temp / TEMP_MARKER).unlink()
     print('PRE XLSX: native Community attachment, qualified zero and six exact counts, scoped rows/fields and refused access; no task or remaining temporary output', flush=True)
+    return viewer
 
 
 def verify(code, rows):
+    import form_kind_import_ci
     import password_session_ci
     import pre_review_ci
 
@@ -353,7 +355,7 @@ def verify(code, rows):
     fixture = parent / 'pre-workbook'
     fixture.mkdir(mode=0o700)
     source_state = shared_source_state(code)
-    for plugin in ('plugin-workflow', 'plugin-workflow-manual', 'plugin-auth', 'plugin-users'):
+    for plugin in ('plugin-workflow', 'plugin-workflow-manual', 'plugin-auth', 'plugin-users', 'plugin-action-import'):
         assert_pinned_package(code / 'node_modules/@nocobase' / plugin, plugin)
 
     def assert_unchanged_source():
@@ -372,6 +374,7 @@ def verify(code, rows):
     for directory in (storage, home, temporary):
         directory.mkdir(mode=0o700)
     (storage / 'tmp').mkdir(mode=0o700)
+    import_tmp = form_kind_import_ci.prepare_tmp(app, storage)
     (storage / 'tmp' / TEMP_MARKER).write_bytes(TEMP_BYTES)
     bootstrap = load_module('pre_xlsx_bootstrap', 'bootstrap-app.py')
     bootstrap.write_runtime(runtime, bootstrap.runtime_values(database, database, PORT, password, login[0]))
@@ -469,12 +472,16 @@ def verify(code, rows):
                                       "AND backend_type='client backend'") != database.encode()):
             raise ValueError('Native PRE export did not start on the isolated database and loopback port')
         client = workbook.Native(PORT)
-        exercise_runtime(client, login, rows, storage, lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
+        viewer = exercise_runtime(client, login, rows, storage,
+                                  lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
         # Reuse only the exact synthetic projection and the already isolated
         # runtime. The native manual task is a separate collection and no
         # report, source archive, or historical receipt is opened for writing.
         pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
         password_session_ci.exercise(client, login, rows, lambda sql, timeout: query(database, sql, timeout=timeout))
+        school = load_module('import_dictionary_school_model', 'school-model.py')
+        form_kind_import_ci.exercise(client, login, viewer, node, app, NATIVE_ENV, import_tmp,
+                                     lambda sql: query(database, sql), school)
     finally:
         try:
             if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):

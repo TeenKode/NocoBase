@@ -137,8 +137,10 @@ jobs:
           python3 v2/test-pre-review-ci.py
       - name: Validate EDU class endpoint command guards
         run: python3 scripts/test-edu-class-endpoints.py
-      - name: Validate EDU form readiness command guards
-        run: python3 scripts/test-edu-form-readiness-as-of.py
+      - name: Validate EDU form readiness and native kind import guards
+        run: |
+          python3 scripts/test-edu-form-readiness-as-of.py
+          python3 v2/test-form-kind-import-ci.py
       - name: Validate native EDU transfer rehearsal guards
         run: python3 v2/test-edu-transfer-rehearsal-ci.py
       - name: Validate HR assignment count command guards
