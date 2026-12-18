@@ -61,6 +61,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # This diagnostic revision is deliberately not eligible for native acceptance.
+      # The helper stops here even on a useful inert comparison; never boot PG/app.
+      - name: Diagnose CF-02 mounts without starting PostgreSQL or the app
+        run: |
+          python3 -B v2/test-native-backup-mount-ab-ci.py
+          python3 -B v2/native_backup_mount_ab_ci.py
+          exit 1  # This comparison must never admit native acceptance.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
@@ -97,6 +104,7 @@ jobs:
           python3 v2/test-backup-attachment-ci.py
           python3 v2/test-backup-modes-ci.py
           python3 v2/test-backup-failures-ci.py
+          python3 v2/test-native-backup-online-ci.py
           python3 v2/test-plugin-activation-ci.py
           python3 v2/test-native-restore-ci.py
           python3 v2/test-school-acl-inventory-ci.py
