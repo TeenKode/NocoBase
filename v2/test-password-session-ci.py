@@ -127,6 +127,31 @@ class GuardTests(unittest.TestCase):
             self.assertNotIn('known-private-canary', str(failure.exception))
             self.assertEqual((stdout.getvalue(), stderr.getvalue()), ('', ''))
 
+    def test_only_roles_check_accepts_the_pinned_data_source_metadata_envelope(self):
+        grant = {'role': ci.ROLE, 'allowAll': False, 'allowConfigure': False}
+        main = {'roles': [ci.ROLE], 'strategy': {}, 'actions': {}, 'snippets': [], 'resources': []}
+        def wrapped(data=grant, **sources):
+            return {'data': data, 'meta': {'dataSources': sources}}
+        for reply in (wrapped(), wrapped(main=main)):
+            ci.scoped_role(reply)
+            # No global data() loosening for sign-in, auth:check or change.
+            with self.assertRaisesRegex(ValueError, 'subject reply envelope'):
+                ci.data(reply)
+        for reply in (None, {'data': grant}, {**wrapped(), 'other': {}},
+                      {'data': grant, 'meta': []}, {'data': grant, 'meta': {'dataSources': {}, 'note': 'unexpected'}},
+                      {'data': grant, 'meta': {'dataSources': []}}, wrapped(external=main),
+                      wrapped(main={**main, 'auth': {}}), wrapped(main={**main, 'resources': True}),
+                      wrapped(data={**grant, 'allowConfigure': True}), wrapped(data={**grant, 'allowAll': 0}),
+                      wrapped(data={**grant, 'role': 'root'})):
+            with self.assertRaises(ValueError):
+                ci.scoped_role(reply)
+        for outside in (wrapped(main={**main, 'actions': {'unexpected': 'private-marker-fixture'}}),
+                        wrapped(main={**main, 'actions': {'unexpected': {'password': 'field-is-forbidden'}}})):
+            client = Mock()
+            client.request.return_value = (200, headers(), blob(outside))
+            with self.assertRaisesRegex(ValueError, 'forbidden fixture material'):
+                ci.scoped_role(ci.response(client, 'roles:check', 200, private=('private-marker-fixture',)))
+
     def test_success_reply_cannot_return_hidden_auth_fields_or_echo_passwords(self):
         client = Mock()
         mock_login = {'data': {'user': {'id': ACTOR}, 'token': example_token()}}
@@ -248,6 +273,8 @@ class Fixture:
         if status != (observed,):
             raise AssertionError('fixture received a different status expectation')
         reply = {'data': data} if observed == 200 else {'errors': [{'message': 'fixture denial', **({'code': code} if code else {})}]}
+        if action == 'roles:check' and observed == 200:
+            reply['meta'] = {'dataSources': {}}
         return observed, hdr, blob(reply)
 
 

@@ -140,6 +140,28 @@ def data(reply):
     return reply['data']
 
 
+def scoped_role(reply):
+    # The pinned data-source-manager adds bodyMeta only for roles:check.
+    # A fresh CI app has at most the main data source; do not consult its
+    # descriptive metadata for authority or accept extras on other actions.
+    require(isinstance(reply, dict) and set(reply) == {'data', 'meta'} and isinstance(reply['meta'], dict)
+            and set(reply['meta']) == {'dataSources'}, 'unexpected scoped role reply envelope')
+    sources = reply['meta']['dataSources']
+    require(isinstance(sources, dict) and sources.keys() <= {'main'}, 'unexpected scoped role data-source metadata')
+    if 'main' in sources:
+        main = sources['main']
+        require(isinstance(main, dict) and set(main) == {'roles', 'strategy', 'actions', 'snippets', 'resources'}
+                and isinstance(main['roles'], list) and isinstance(main['strategy'], dict)
+                and (main['actions'] is None or isinstance(main['actions'], dict))
+                and isinstance(main['snippets'], list)
+                and (main['resources'] is None or isinstance(main['resources'], list)),
+                'unexpected scoped main ACL metadata')
+    grant = reply['data']
+    require(isinstance(grant, dict) and grant.get('role') == ROLE
+            and grant.get('allowAll') is False and grant.get('allowConfigure') is False,
+            'ordinary scoped account resolved broader rights')
+
+
 @dataclass(frozen=True)
 class Clock:
     now: int
@@ -253,10 +275,7 @@ def exercise(client, login, rows, query):
 
     def active(token, key, *, role=False):
         if role:
-            grant = data(response(client, 'roles:check', 200, private=private, **token.principal()))
-            require(isinstance(grant, dict) and grant.get('role') == ROLE
-                    and grant.get('allowAll') is False and grant.get('allowConfigure') is False,
-                    'ordinary scoped account resolved broader rights')
+            scoped_role(response(client, 'roles:check', 200, private=private, **token.principal()))
         user = data(response(client, 'auth:check', 200, private=private, **token.principal()))
         require(subject(user) == key, 'auth check returned a different subject')
         observed = response(client, PROTECTED, 200, private=(*private, *SCOPE_MARKERS), query=READ,
