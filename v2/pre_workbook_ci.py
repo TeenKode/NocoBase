@@ -423,6 +423,7 @@ def exercise(client, root, rows):
         export(principal, denied=True)
     if api(COLLECTION + ':list', **root, query=query) != before:
         raise ValueError('Synthetic export or denial changed staged PRE records')
+    return viewer  # Reuse this scoped synthetic session in the isolated CI runtime only.
 
 
 if __name__ == '__main__':
