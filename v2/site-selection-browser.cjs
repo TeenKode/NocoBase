@@ -45,6 +45,37 @@ function exactWire(c, request, auth, h = request.headers()) {
     (!h['x-role'] || h['x-role'] === 'root') && /^application\/json(?:;|$)/i.test(h['content-type'] || '') &&
     request.postData() === JSON.stringify({published: c.mode !== 'hide'});
 }
+// Categories are finite and contain no values from the observed URL. This is
+// private-fixture diagnosis, not an allowlist or a way to infer credentials.
+const PATH_MARKERS = new Map([
+  ['/signin', 'legacy-signin'], ['/signin/', 'legacy-signin-slash'],
+  ['/v/signin/', 'modern-signin-slash'], ['/v/index.html', 'modern-index'],
+  ['/v/admin/', 'modern-admin-slash'], ['/index.html', 'legacy-index'],
+  ['/__umi/api/bundle-status', 'legacy-bundle-status'],
+  ['/v/__umi/api/bundle-status', 'modern-bundle-status'],
+  ['/manifest.json', 'legacy-manifest'], ['/v/manifest.json', 'modern-manifest'],
+  ['/site.webmanifest', 'legacy-webmanifest'], ['/v/site.webmanifest', 'modern-webmanifest'],
+  ['/robots.txt', 'legacy-robots'], ['/v/robots.txt', 'modern-robots'],
+  ['/favicon.png', 'legacy-favicon-png'], ['/v/favicon.png', 'modern-favicon-png'],
+  ['/apple-touch-icon.png', 'legacy-touch-icon'], ['/v/apple-touch-icon.png', 'modern-touch-icon'],
+]);
+const REQUEST_KINDS = new Set(['document', 'script', 'stylesheet', 'image', 'font', 'manifest', 'fetch', 'xhr']);
+function deniedAppPath(path, req) {
+  let marker = PATH_MARKERS.get(path);
+  if (!marker) {
+    if (/^\/dist\/2\.2\.53\/v\//.test(path)) marker = 'versioned-modern-static';
+    else if (/^\/dist\/2\.2\.53\/static\/plugins\//.test(path)) marker = 'versioned-plugin-static';
+    else if (path.startsWith('/dist/')) marker = 'other-versioned';
+    else if (path.startsWith('/v/api/')) marker = 'modern-prefixed-api';
+    else if (path.startsWith('/v/admin/')) marker = 'other-modern-admin';
+    else if (path.startsWith('/admin/')) marker = 'other-legacy-admin';
+    else if (path.startsWith('/v/')) marker = 'other-modern';
+    else marker = 'unclassified';
+  }
+  const kind = req.resourceType();
+  return 'unexpected application path: ' + marker + '/' + (REQUEST_KINDS.has(kind) ? kind : 'other') +
+    (req.redirectedFrom() ? '/redirect' : '');
+}
 function gateFor(c) {
   const gate = { setup: true, login: false, logins: 0, auth: null, armed: false, attempts: 0, reserved: null, admitted: null, fault: null };
   gate.deny = reason => { if (!gate.fault) gate.fault = reason; return false; };
@@ -77,7 +108,7 @@ function gateFor(c) {
       p === '/v/admin/' + c.schema || p === '/v/signin' ||
       /^\/(?:v\/)?(?:client|static|assets|public|node_modules|files|storage|favicon|file-placeholder)\//.test(p) ||
       /^\/(?:v\/)?(?:favicon(?:_no_exist)?\.ico|global\.css|browser-checker\.js|nocobase\.png)$/.test(p))) {
-      return gate.deny('unexpected application path');
+      return gate.deny(deniedAppPath(p, req));
     }
     return true;
   };
