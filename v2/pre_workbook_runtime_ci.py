@@ -332,6 +332,8 @@ def exercise_runtime(client, login, rows, storage, task_count):
 
 
 def verify(code, rows):
+    import pre_review_ci
+
     workbook.checked_rows(rows)
     if (os.geteuid() == 0 or (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'))
             != ('true', 'github-hosted')):
@@ -350,6 +352,8 @@ def verify(code, rows):
     fixture = parent / 'pre-workbook'
     fixture.mkdir(mode=0o700)
     source_state = shared_source_state(code)
+    for plugin in ('plugin-workflow', 'plugin-workflow-manual'):
+        assert_pinned_package(code / 'node_modules/@nocobase' / plugin, plugin)
 
     def assert_unchanged_source():
         if shared_source_state(code) != source_state:
@@ -463,8 +467,12 @@ def verify(code, rows):
                 or query('postgres', f"SELECT DISTINCT usename FROM pg_stat_activity WHERE datname='{database}' "
                                       "AND backend_type='client backend'") != database.encode()):
             raise ValueError('Native PRE export did not start on the isolated database and loopback port')
-        exercise_runtime(workbook.Native(PORT), login, rows, storage,
-                         lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
+        client = workbook.Native(PORT)
+        exercise_runtime(client, login, rows, storage, lambda: query(database, 'SELECT count(*) FROM public."asyncTasks"'))
+        # Reuse only the exact synthetic projection and the already isolated
+        # runtime. The native manual task is a separate collection and no
+        # report, source archive, or historical receipt is opened for writing.
+        pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
     finally:
         try:
             if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
