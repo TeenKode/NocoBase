@@ -137,7 +137,13 @@ def rehearsal(work, *, source=SOURCE, verify_restored=None):
                   for path in (restored / "storage").rglob("*") if path.is_file()}
         if actual != fixtures:
             raise ValueError("Rehearsal attachment mismatch")
-        if verify_restored is not None:
+        if source == SOURCE:
+            # This fixed stock-tree witness runs only after the original
+            # restore checks. The established source/callback admission
+            # still forbids arbitrary callbacks for this primary source.
+            import department_hierarchy_ci
+            department_hierarchy_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
+        elif verify_restored is not None:
             verify_restored(source, target)
         if schema(source) != original_schema or inventory(source, work) != original_inventory:
             raise ValueError("Source database changed during rehearsal")
