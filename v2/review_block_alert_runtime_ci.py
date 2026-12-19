@@ -20,14 +20,14 @@ APP_PORT, HTTPS_PORT = 13003, 18443
 PROPS = {b'ActiveState', b'MainPID', b'WorkingDirectory', b'User', b'ProtectSystem', b'ReadWritePaths'}
 
 
-def gateway_config(folder):
+def scoped_gateway_config(folder, get, post):
     proof.require(folder.is_absolute() and re.fullmatch(r'/[A-Za-z0-9_./-]+', str(folder)),
                   'unsafe TLS fixture directory')
     def proxy(location, method):
         return (f'location {location} {{ if ($request_method != {method}) {{ return 405; }} '
                 f'proxy_pass http://127.0.0.1:{APP_PORT}; }}')
-    routes = [proxy('= /api/' + a, 'GET') for a in sorted(proof.GET)]
-    routes += [proxy('= /api/' + a, 'POST') for a in sorted(proof.POST)]
+    routes = [proxy('= /api/' + a, 'GET') for a in sorted(get)]
+    routes += [proxy('= /api/' + a, 'POST') for a in sorted(post)]
     routes += [proxy('~ "^/api/' + proof.NODE_PATH + action + '$"', method)
                for action, method in (('list', 'GET'), ('create', 'POST'))]
     temp = '\n'.join(f'{label}_temp_path {folder}/tmp;' for label in
@@ -64,8 +64,12 @@ http {{
 """
 
 
+def gateway_config(folder):
+    return scoped_gateway_config(folder, proof.GET, proof.POST)
+
+
 @contextmanager
-def gateway(folder, nginx):
+def gateway(folder, nginx, *, config=gateway_config):
     proof.require(os.geteuid() != 0 and nginx.is_file() and nginx.resolve(strict=True) == nginx
                   and not existing.https_listener(), 'exact private TLS executable or listener unavailable')
     folder.mkdir(mode=0o700)
@@ -79,7 +83,7 @@ def gateway(folder, nginx):
                           timeout=15, check=False)
     proof.require(made.returncode == 0 and not key.is_symlink() and stat.S_IMODE(key.stat().st_mode) == 0o600,
                   'failed to create owned private TLS certificate')
-    existing.capture_fixture.write_private(conf, gateway_config(folder).encode('ascii'))
+    existing.capture_fixture.write_private(conf, config(folder).encode('ascii'))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile=str(trust))
