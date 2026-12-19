@@ -1,0 +1,349 @@
+"""Directed tests for the hosted witness's closed, redacted diagnostics."""
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import installed_npm_inventory_ci as witness
+
+CANARY = 'NEVER_ECHO_PRIVATE_WITNESS_CANARY_9142'
+PREFIX = 'Installed npm witness: scoped native pre-listener proof refused '
+
+
+def result(code=0, stdout=b'', stderr=b''):
+    return subprocess.CompletedProcess([], code, stdout, stderr)
+
+
+class Diagnostics(unittest.TestCase):
+    def expect(self, action, fault, detail=None):
+        stdout, stderr = StringIO(), StringIO()
+        with patch.object(witness, 'main', action), redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(witness.exit_code(), 1)
+        self.assertEqual(stdout.getvalue(), '')
+        label = fault.value if detail is None else fault.value + ':' + detail
+        self.assertEqual(stderr.getvalue(), f'{PREFIX}[{label}]\n')
+        self.assertNotIn(CANARY, stderr.getvalue())
+
+    def test_exact_child_refusal_does_not_become_success(self):
+        for payload, code in witness.CHILD_FAULTS.items():
+            with self.subTest(code=code):
+                self.expect(lambda: witness.child_response(result(1, b'', payload)), code)
+
+    def test_layout_role_and_problem_require_exact_closed_response(self):
+        for payload, detail in witness.LAYOUT_RESPONSES.items():
+            with self.subTest(detail=detail):
+                self.expect(lambda: witness.child_response(result(1, b'', payload)),
+                            witness.Fault.CLI_LAYOUT_REFUSAL, detail)
+        pin = b'Installed npm inventory: layout:reviewed-pin:writable\n'
+        directory = b'Installed npm inventory: layout:dist-dir:seen-regular\n'
+        for r in (
+            result(1, b'', pin + CANARY.encode()),
+            result(1, b'', directory + pin),
+            result(1, b'{}', directory),
+            result(2, b'', pin),
+            result(1, b'', b'Installed npm inventory: layout:reviewed-pin:seen-regular\n'),
+            result(1, b'', b'Installed npm inventory: untrusted_installed_layout\n'),
+            result(1, b'', b'Installed npm inventory: layout:' + CANARY.encode() + b':writable\n'),
+        ):
+            self.expect(lambda: witness.child_response(r), witness.Fault.INVENTORY_RESPONSE)
+
+    def test_malformed_or_unrecognized_child_diagnostics_are_not_exposed(self):
+        selected = next(iter(witness.CHILD_FAULTS))
+        for x in (
+            result(1, b'', CANARY.encode()),
+            result(1, b'', selected + CANARY.encode()),
+            result(1, CANARY.encode(), selected),
+            result(0, CANARY.encode(), selected),
+            result(2, b'', selected),
+            result(1, b'', selected.rstrip(b'\n')),
+            result(0, b'', b''),
+            result(0, b'a' * 513, b''),
+        ):
+            self.expect(lambda: witness.child_response(x), witness.Fault.INVENTORY_RESPONSE)
+        self.assertIsNone(witness.child_response(result(0, b'{}\n', b'')))
+
+    def test_socket_empty_output_is_not_success_when_netlink_reports_an_error(self):
+        for r in (result(0, b'', CANARY.encode()), result(1), result(1, CANARY.encode(), CANARY.encode())):
+            with patch.object(witness.subprocess, 'run', return_value=r) as run:
+                self.expect(witness.pre_listener, witness.Fault.LISTENER_QUERY)
+                run.assert_called_once_with(['/usr/bin/ss', '-H', '-ltn', 'sport = :13000'],
+                                            env=witness.FIXED_ENV, capture_output=True, timeout=5, check=False)
+
+    def test_active_listener_refuses_with_no_listener_details(self):
+        with patch.object(witness.subprocess, 'run', return_value=result(0, CANARY.encode())):
+            self.expect(witness.pre_listener, witness.Fault.LISTENER_PRESENT)
+        with patch.object(witness.subprocess, 'run', return_value=result()):
+            self.assertIsNone(witness.pre_listener())
+
+    def test_hosted_and_workdir_gate_are_distinct_from_socket_gate(self):
+        main = witness.main
+        with patch.object(witness.sys, 'argv', ['witness', '/opt/' + CANARY]), \
+                patch.dict(witness.os.environ, {}, clear=True), \
+                patch.object(witness, 'pre_listener') as listener, patch.object(witness, 'verify') as verify:
+            self.expect(main, witness.Fault.HOSTED_CONTEXT)
+            with patch.dict(witness.os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}), \
+                    patch.object(witness.os, 'geteuid', return_value=1234), \
+                    patch.object(witness.Path, 'resolve', side_effect=FileNotFoundError(CANARY)):
+                self.expect(main, witness.Fault.PRIVATE_WORKDIR)
+            listener.assert_not_called()
+            verify.assert_not_called()
+
+    def test_setup_occurs_only_after_idle_listener_and_before_existing_verify(self):
+        main = witness.main
+        work = Path('/opt/otkrytie-v2-ci.Ab123Z')
+        calls = []
+        with patch.object(witness.sys, 'argv', ['witness', str(work)]), \
+                patch.dict(witness.os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
+                patch.object(witness.os, 'geteuid', return_value=1234), \
+                patch.object(witness.Path, 'resolve', return_value=work), \
+                patch.object(witness.Path, 'stat', return_value=SimpleNamespace(st_mode=0o700, st_uid=1234)), \
+                patch.object(witness.Path, 'cwd', return_value=work / 'app'), \
+                patch.object(witness, 'prepare_generated_root_inputs', side_effect=lambda x: calls.append(('setup', x))), \
+                patch.object(witness, 'verify', side_effect=lambda x, y: calls.append(('verify', x, y))):
+            with patch.object(witness, 'pre_listener', side_effect=witness.StageRefused(witness.Fault.LISTENER_PRESENT)):
+                self.expect(main, witness.Fault.LISTENER_PRESENT)
+            self.assertEqual(calls, [])
+            with patch.object(witness, 'pre_listener', side_effect=lambda: calls.append(('idle',))), \
+                    redirect_stdout(StringIO()):
+                main()
+            self.assertEqual(calls, [('idle',), ('setup', work), ('verify', work / 'app', work)])
+
+    def test_raw_os_error_and_nested_stage_never_appear(self):
+        def nested():
+            with witness.stage(witness.Fault.PRIVATE_OUTPUT_LIFECYCLE):
+                with witness.stage(witness.Fault.OUTPUT_FILE):
+                    raise OSError(CANARY)
+        self.expect(nested, witness.Fault.OUTPUT_FILE)
+        self.expect(lambda: (_ for _ in ()).throw(FileNotFoundError(CANARY)), witness.Fault.INTERNAL)
+
+    def test_census_parts_refuse_without_reporting_observed_counts(self):
+        ordinary = (('abc', '1.0.0'), False)
+        bundled = (('abc', '1.0.0'), True)
+        for slots, direct, dist, identities, code in (
+            (1085, 896, 190, 967, witness.Fault.CENSUS_SLOT_COUNT),
+            (1086, 895, 191, 967, witness.Fault.CENSUS_ORDINARY_COUNT),
+            (1086, 896, 189, 967, witness.Fault.CENSUS_BUNDLED_COUNT),
+            (1086, 896, 190, 968, witness.Fault.CENSUS_COMPONENT_COUNT),
+            (1086, 896, 190, 967, witness.Fault.CENSUS_FIXED_CONTROLS),
+        ):
+            with self.subTest(code=code):
+                declarations = {(f'fixture-{i}', '1.0.0'): set() for i in range(identities)}
+                self.expect(lambda: witness.exact_census(range(slots), Counter({ordinary: direct, bundled: dist}),
+                                                         declarations), code)
+
+    def test_find_layout_and_manifest_failures_are_independently_categorized(self):
+        verify_projection = lambda: witness.independent(Path('/unused/' + CANARY))
+        with patch.object(witness, 'bounded_find', side_effect=subprocess.TimeoutExpired(CANARY, 1)):
+            self.expect(verify_projection, witness.Fault.PHYSICAL_FIND)
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary)
+            leaf = app / 'node_modules' / CANARY / 'test' / 'node_modules' / 'sentinel' / 'package.json'
+            leaf.parent.mkdir(parents=True)
+            leaf.write_bytes(b'{"name":"sentinel","version":"1.0.0"}')
+            with patch.object(witness, 'bounded_find', return_value=[leaf]):
+                self.expect(lambda: witness.independent(app), witness.Fault.PHYSICAL_LAYOUT)
+                leaf.write_text(CANARY)
+                self.expect(lambda: witness.independent(app), witness.Fault.PHYSICAL_MANIFEST)
+
+    def test_child_refusal_cleans_private_output_directory_and_prints_no_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source, destination = root / 'app', root / 'outputs'
+            source.mkdir()
+            destination.mkdir()
+            reviewed_lock = b'fsevents@'
+            with patch.object(witness, 'independent', return_value=({}, {}, {})), \
+                    patch.object(witness, 'exact_census'), \
+                    patch.object(witness, 'read', return_value=reviewed_lock), \
+                    patch.object(witness, 'PINS', {'yarn.lock': witness.sha(reviewed_lock)}), \
+                    patch.object(witness.subprocess, 'run', return_value=result(1, b'', CANARY.encode())):
+                self.expect(lambda: witness.verify(source, destination), witness.Fault.INVENTORY_RESPONSE)
+            self.assertEqual(list(destination.iterdir()), [])
+
+
+class GeneratedRootInputCustody(unittest.TestCase):
+    expect = Diagnostics.expect
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name).resolve()
+        self.app = self.workspace / 'app'
+        self.app.mkdir(mode=0o700)
+        self.pins = {}
+        for name in ('package.json', 'yarn.lock'):
+            observed = witness.ROOT / 'v2' / 'dependencies' / name
+            target = self.app / name
+            target.write_bytes(observed.read_bytes())
+            target.chmod(0o600)
+            self.pins[name] = target
+        self.other = self.app / 'unrelated'
+        self.other.write_bytes(CANARY.encode())
+        self.other.chmod(0o666)
+
+    def stamp(self, path):
+        return witness.entry_stamp(path.lstat())
+
+    def modes(self):
+        return {name: stat.S_IMODE(file.stat().st_mode) for name, file in self.pins.items()}
+
+    def digest(self):
+        return {name: witness.sha(file.read_bytes()) for name, file in self.pins.items()}
+
+    def prepare(self):
+        witness.prepare_generated_root_inputs(self.workspace)
+
+    def refuse_without_chmod(self):
+        with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            chmod.assert_not_called()
+
+    def test_each_root_input_tightens_only_unsafe_write_bits(self):
+        baseline = self.digest()
+        other = self.stamp(self.other)
+        for name in self.pins:
+            with self.subTest(name=name):
+                for pin in self.pins.values():
+                    pin.chmod(0o640)
+                self.pins[name].chmod(0o666)
+                initial = {p: witness.entry_identity(x.stat()) for p, x in self.pins.items()}
+                safe_other = {p: self.stamp(x) for p, x in self.pins.items() if p != name}
+                with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+                    self.prepare()
+                    self.assertEqual(chmod.call_count, 1)
+                    self.assertEqual(chmod.call_args.args[1], 0o644)
+                self.assertEqual(self.digest(), witness.PINS)
+                self.assertEqual(self.digest(), baseline)
+                self.assertEqual(self.modes()[name], 0o644)
+                self.assertEqual({p: self.stamp(x) for p, x in self.pins.items() if p != name}, safe_other)
+                self.assertEqual({p: witness.entry_identity(x.stat()) for p, x in self.pins.items()}, initial)
+                self.assertEqual(self.stamp(self.other), other)
+
+    def test_already_safe_is_no_fchmod_and_keeps_full_stamps(self):
+        self.pins['package.json'].chmod(0o444)
+        self.pins['yarn.lock'].chmod(0o640)
+        before = {p: self.stamp(x) for p, x in self.pins.items()}
+        with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+            self.prepare()
+            chmod.assert_not_called()
+        self.assertEqual({p: self.stamp(x) for p, x in self.pins.items()}, before)
+        self.assertEqual(self.digest(), witness.PINS)
+
+    def test_invalid_second_pin_leaves_first_mode_bytes_and_inode_unchanged(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        before = self.stamp(first)
+        second.write_bytes(second.read_bytes() + bytes([10]))
+        self.refuse_without_chmod()
+        self.assertEqual(self.stamp(first), before)
+        self.assertEqual(witness.sha(first.read_bytes()), witness.PINS['package.json'])
+
+    def test_hardlink_symlink_fifo_and_directory_refuse_before_either_fchmod(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        data = second.read_bytes()
+        initial = self.stamp(first)
+        external = self.workspace / CANARY
+        external.write_bytes(data)
+        outside = self.stamp(external)
+        for shape in ('symlink', 'hardlink', 'fifo', 'directory'):
+            with self.subTest(shape=shape):
+                second.unlink()
+                if shape == 'symlink':
+                    second.symlink_to(external)
+                elif shape == 'hardlink':
+                    os.link(external, second)
+                elif shape == 'fifo':
+                    os.mkfifo(second)
+                else:
+                    second.mkdir()
+                self.refuse_without_chmod()
+                self.assertEqual(self.stamp(first), initial)
+                if shape == 'directory':
+                    second.rmdir()
+                else:
+                    second.unlink()
+                second.write_bytes(data)
+        self.assertEqual(self.stamp(external)[1], outside[1])
+        self.assertEqual(external.read_bytes(), data)
+
+    def test_foreign_owner_device_or_executable_flag_refuses_before_writes(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        initial = self.stamp(first)
+        expected = second.stat()
+        inspect = os.fstat
+
+        def fstat(fd, field, val):
+            actual = inspect(fd)
+            if actual.st_ino != expected.st_ino or not stat.S_ISREG(actual.st_mode):
+                return actual
+            fields = ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mode', 'st_mtime_ns', 'st_ctime_ns')
+            sample = {entry: getattr(actual, entry) for entry in fields}
+            sample[field] = val
+            return SimpleNamespace(**sample)
+
+        for field, changed in (('st_dev', expected.st_dev + 1), ('st_uid', expected.st_uid + 1)):
+            with self.subTest(field=field), patch.object(witness.os, 'fstat', side_effect=lambda fd: fstat(fd, field, changed)):
+                self.refuse_without_chmod()
+        second.chmod(0o744)
+        self.refuse_without_chmod()
+        self.assertEqual(self.stamp(first), initial)
+
+    def test_descriptor_chmod_cannot_modify_a_replacement_path(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        second_before = self.stamp(second)
+        saved = self.app / 'original-reviewed'
+        real_chmod = os.fchmod
+
+        def replace_at_first_chmod(descriptor, mode):
+            first.rename(saved)
+            first.write_bytes(saved.read_bytes())
+            first.chmod(0o666)
+            real_chmod(descriptor, mode)
+
+        with patch.object(witness.os, 'fchmod', side_effect=replace_at_first_chmod) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.assertEqual(chmod.call_count, 1)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o666)
+        self.assertNotEqual(first.stat().st_ino, saved.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o644)
+        self.assertEqual(self.stamp(second), second_before)
+
+    def test_second_fchmod_failure_stops_without_restoring_unsafe_bits(self):
+        for file in self.pins.values():
+            file.chmod(0o664)
+        last = self.pins['yarn.lock'].stat().st_ino
+        real_chmod = os.fchmod
+
+        def fail_second(descriptor, mode):
+            if os.fstat(descriptor).st_ino == last:
+                raise PermissionError(CANARY)
+            real_chmod(descriptor, mode)
+
+        with patch.object(witness.os, 'fchmod', side_effect=fail_second) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.assertEqual(chmod.call_count, 2)
+        self.assertEqual(self.modes(), {'package.json': 0o644, 'yarn.lock': 0o664})
+        self.assertEqual(self.digest(), witness.PINS)
+
+    def test_application_directory_alias_or_writable_boundary_refuses(self):
+        location = self.workspace / 'other-app'
+        self.app.rename(location)
+        self.app.symlink_to(location, target_is_directory=True)
+        self.refuse_without_chmod()
+        self.app.unlink()
+        location.rename(self.app)
+        self.app.chmod(0o770)
+        self.refuse_without_chmod()
+
+
+if __name__ == '__main__':
+    unittest.main()
