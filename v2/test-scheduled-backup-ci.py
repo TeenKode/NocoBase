@@ -156,6 +156,66 @@ class SnapshotCases(unittest.TestCase):
             ci.private_bytes(src, 4)
 
 
+class PrimaryAssetCases(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.uploads = self.work / 'storage/uploads'
+        self.uploads.mkdir(parents=True, mode=0o755)
+        self.uploads.parent.chmod(0o700)
+        self.uploads.chmod(0o755)
+        self.text = self.uploads / OLD
+        self.logo = self.uploads / LOGO
+        for path, body in ((self.text, retained.PAYLOAD), (self.logo, LOGO_BYTES)):
+            runtime.write_new(path, body)
+            path.chmod(0o644)
+        for item in (patch.object(ci, 'LOGO_SIZE', len(LOGO_BYTES)),
+                     patch.object(ci, 'LOGO_SHA', hashlib.sha256(LOGO_BYTES).hexdigest())):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_exact_source_public_read_modes_only_private_staged_copies(self):
+        got, prior = runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.assertEqual(got, LOGO_BYTES)
+        self.assertEqual(runtime.read_primary_uploads(self.work, OLD, LOGO), (got, prior))
+        self.assertEqual(stat.S_IMODE(self.logo.stat().st_mode), 0o644)
+        with self.assertRaisesRegex(ValueError, 'private fixture'):
+            ci.private_bytes(self.logo, len(LOGO_BYTES))
+        staged = self.work / 'staged'
+        runtime.write_new(staged, got)
+        self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+        self.assertEqual(ci.private_bytes(staged, len(got)), got)
+
+    def test_primary_writable_wrong_blob_and_nonprivate_root_refuse(self):
+        self.logo.chmod(0o664)
+        with self.assertRaisesRegex(ValueError, 'stock public logo permissions'):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.logo.chmod(0o644)
+        self.logo.write_bytes(b'x' * len(LOGO_BYTES))
+        with self.assertRaisesRegex(ValueError, 'stock public logo differs from the pinned bytes'):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.work.chmod(0o755)
+        with self.assertRaises(ValueError):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+
+    def test_no_symlink_leaf_parent_or_hardlink(self):
+        self.logo.unlink()
+        outside = self.work / 'outside'
+        runtime.write_new(outside, LOGO_BYTES)
+        self.logo.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'single-link regular'):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.logo.unlink()
+        os.link(outside, self.logo)
+        with self.assertRaisesRegex(ValueError, 'single-link regular'):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.uploads.rename(self.work / 'other')
+        self.uploads.symlink_to(self.work / 'other')
+        with self.assertRaisesRegex(ValueError, 'upload directories unavailable safely'):
+            runtime.read_primary_uploads(self.work, OLD, LOGO)
+
+
 class ArchiveCases(unittest.TestCase):
     def setUp(self):
         # Pure ZIP structure cases only. Native integration checks the actual

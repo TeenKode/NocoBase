@@ -1,5 +1,5 @@
 """Owned hosted host driver for the isolated native schedule rehearsal."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -161,18 +161,76 @@ def upload_state(root, expected):
         require(proof.private_bytes(root / name, len(blob)) == blob, 'known retained/native local file differs')
 
 
+def source_inode(info):
+    # Ignore atime (this read can legitimately update it), not the path's
+    # physical binding, non-writability, size or content metadata.
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_primary_uploads(work, text, logo):
+    # This exception is only for two proven public/synthetic seed assets in
+    # the stopped primary's owner-only work directory. Never use it to read
+    # a staged upload, native log, archive, config or any key.
+    require(type(text) is str and proof.FILENAME.fullmatch(text) and type(logo) is str
+            and proof.LOGO_NAME.fullmatch(logo), 'unexpected primary attachment basenames')
+    directory(work)
+    dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    fflags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def known_asset(parent, name, size, digest, label):
+        try:
+            pinned = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(stat.S_ISREG(pinned.st_mode) and pinned.st_uid == os.geteuid() and pinned.st_nlink == 1,
+                    f'primary {label} is not an owned single-link regular file')
+            require(stat.S_IMODE(pinned.st_mode) in (0o600, 0o640, 0o644),
+                    f'primary {label} permissions not admitted')
+            require(pinned.st_size == size, f'primary {label} size differs')
+            with os.fdopen(os.open(name, fflags, dir_fd=parent), 'rb') as stream:
+                identity = source_inode(pinned)
+                require(source_inode(os.fstat(stream.fileno())) == identity, f'primary {label} changed before read')
+                blob = stream.read(size + 1)
+                require(len(blob) == size and source_inode(os.fstat(stream.fileno())) == identity
+                        and source_inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == identity,
+                        f'primary {label} changed during read')
+        except OSError:
+            raise ValueError(f'Scheduled backup: primary {label} unavailable safely') from None
+        require(hashlib.sha256(blob).hexdigest() == digest, f'primary {label} differs from the pinned bytes')
+        return blob, identity
+
+    try:
+        with ExitStack() as closing:
+            root = os.open(work, dflags)
+            closing.callback(os.close, root)
+            root_stat = os.fstat(root)
+            require(root_stat.st_uid == os.geteuid() and stat.S_IMODE(root_stat.st_mode) == 0o700,
+                    'stopped primary work directory is not private')
+            storage = os.open('storage', dflags, dir_fd=root)
+            closing.callback(os.close, storage)
+            uploads = os.open('uploads', dflags, dir_fd=storage)
+            closing.callback(os.close, uploads)
+            for fd in (storage, uploads):
+                info = os.fstat(fd)
+                require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) in (0o700, 0o750, 0o755),
+                        'primary upload directories not safely owned')
+            require(set(os.listdir(uploads)) == {text, logo}, 'unexpected primary native upload inventory')
+            _, text_id = known_asset(uploads, text, len(retained.PAYLOAD), hashlib.sha256(retained.PAYLOAD).hexdigest(),
+                                     'retained synthetic text')
+            logo_bytes, logo_id = known_asset(uploads, logo, proof.LOGO_SIZE, proof.LOGO_SHA, 'stock public logo')
+            return logo_bytes, (text_id, logo_id)
+    except OSError:
+        raise ValueError('Scheduled backup: stopped primary upload directories unavailable safely') from None
+
+
 def device_state(work, pg):
     rows = attachments(pg, 2)
     name = next(n for n, row in rows.items() if row['isLogo'] is False)
     logo = next(n for n, row in rows.items() if row['isLogo'] is True)
     require(rows[name]['size'] == len(retained.PAYLOAD), 'wrong prior attachment witness')
-    logo_bytes = proof.private_bytes(work / 'storage/uploads' / logo, proof.LOGO_SIZE)
-    require(len(logo_bytes) == proof.LOGO_SIZE and hashlib.sha256(logo_bytes).hexdigest() == proof.LOGO_SHA,
-            'wrong original linked stock logo')
-    # Exactly the native bootstrap's bundled public logo plus one existing
-    # synthetic stock upload. No unknown file-template collections.
-    upload_state(work / 'storage/uploads', {name: retained.PAYLOAD, logo: logo_bytes})
-    return name, logo, logo_bytes, rows
+    # Exactly the attached bundled public logo and the earlier native
+    # synthetic text, independently bound to this primary's physical inodes.
+    logo_bytes, inode_state = read_primary_uploads(work, name, logo)
+    return name, logo, logo_bytes, rows, inode_state
 
 
 def gateway_config(folder):
@@ -440,7 +498,7 @@ def exercise(work, workspace, node, nginx, login, password, host, *, db_port=543
     profile_rows = source_pg(PROFILE_SQL)
     source_policy = sql_settings(source_pg, disabled=True)
     snapshot = snapshots(source_pg)
-    old, logo, logo_bytes, remembered = device_state(work, source_pg)
+    old, logo, logo_bytes, remembered, prior_inodes = device_state(work, source_pg)
     native.assert_pinned_package(source / 'node_modules/@nocobase/plugin-backups', 'plugin-backups')
     state = native.shared_source_state(source)
     review = owned.retain_dependency_source(source, workspace, state)
@@ -480,7 +538,8 @@ def exercise(work, workspace, node, nginx, login, password, host, *, db_port=543
             retire(lane, host)
         require_key_free(source_pg)
         require(database_id(PRIMARY, postgres) == source_id and snapshots(source_pg) == snapshot
-                and device_state(work, source_pg) == (old, logo, logo_bytes, remembered) and source_pg(PROFILE_SQL) == profile_rows
+                and device_state(work, source_pg) == (old, logo, logo_bytes, remembered, prior_inodes)
+                and source_pg(PROFILE_SQL) == profile_rows
                 and sql_settings(source_pg, disabled=True) == source_policy and native.shared_source_state(source) == state,
                 'stopped pre-upgrade source fixture changed')
     print('BAK-05/CF-02: original settings, source rows and ACL, retained files and exact owned shutdown verified', flush=True)
