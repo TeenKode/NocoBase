@@ -1,6 +1,7 @@
 """CF-02: verify native restore on the isolated CF-03 clone, never the source."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -35,13 +36,20 @@ def snapshot(pg):
     return {table: hashlib.sha256(pg(query(table))).hexdigest() for table in TABLES}
 
 
+def private_output(path):
+    # Do not depend on inherited storage/directory defaults for these two
+    # CI-only receipts. Do not replace, chmod or follow an existing file.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    return os.fdopen(os.open(path, flags, 0o600), "wb")
+
+
 def save_evidence(work, member, pg):
     work = Path(work)
     archive = work / ARCHIVE
     record = {"schema": 1, "archive_sha256": digest(archive),
               "attachment": member_name(member), "tables": snapshot(pg)}
-    with (work / EVIDENCE).open("x", encoding="ascii") as stream:
-        json.dump(record, stream, sort_keys=True)
+    with private_output(work / EVIDENCE) as stream:
+        stream.write(json.dumps(record, sort_keys=True).encode("ascii"))
 
 
 def read_evidence(work):

@@ -156,64 +156,98 @@ class SnapshotCases(unittest.TestCase):
             ci.private_bytes(src, 4)
 
 
-class PrimaryAssetCases(unittest.TestCase):
+class PriorNativeSeedCases(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
+        self.earlier = runtime.prior_backup
         self.uploads = self.work / 'storage/uploads'
-        self.uploads.mkdir(parents=True, mode=0o755)
-        self.uploads.parent.chmod(0o700)
-        self.uploads.chmod(0o755)
-        self.text = self.uploads / OLD
-        self.logo = self.uploads / LOGO
-        for path, body in ((self.text, retained.PAYLOAD), (self.logo, LOGO_BYTES)):
-            runtime.write_new(path, body)
-            path.chmod(0o644)
+        self.uploads.mkdir(parents=True, mode=0o770)
+        self.uploads.chmod(0o770)
+        self.table_query = lambda sql: (sql + '\n').encode()
+        self.tables = self.earlier.snapshot(self.table_query)
         for item in (patch.object(ci, 'LOGO_SIZE', len(LOGO_BYTES)),
                      patch.object(ci, 'LOGO_SHA', hashlib.sha256(LOGO_BYTES).hexdigest())):
             item.start()
             self.addCleanup(item.stop)
 
-    def test_exact_source_public_read_modes_only_private_staged_copies(self):
-        got, prior = runtime.read_primary_uploads(self.work, OLD, LOGO)
-        self.assertEqual(got, LOGO_BYTES)
-        self.assertEqual(runtime.read_primary_uploads(self.work, OLD, LOGO), (got, prior))
-        self.assertEqual(stat.S_IMODE(self.logo.stat().st_mode), 0o644)
-        with self.assertRaisesRegex(ValueError, 'private fixture'):
-            ci.private_bytes(self.logo, len(LOGO_BYTES))
-        staged = self.work / 'staged'
-        runtime.write_new(staged, got)
-        self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
-        self.assertEqual(ci.private_bytes(staged, len(got)), got)
+    def generate(self, *, logo=LOGO_BYTES, member=None, extra=()):
+        archive = self.work / self.earlier.ARCHIVE
+        receipt = self.work / self.earlier.EVIDENCE
+        archive.unlink(missing_ok=True)
+        receipt.unlink(missing_ok=True)
+        with self.earlier.private_output(archive) as out, zipfile.ZipFile(out, 'w') as stock:
+            for name, data in (('_metadata.json', META), ('data', DUMP), ('aes_key.dat', b'x' * 32),
+                               ('uploads/' + OLD, retained.PAYLOAD), ('uploads/' + LOGO, logo), *extra):
+                stock.writestr(name, data)
+        self.earlier.save_evidence(self.work, member or 'uploads/' + OLD, self.table_query)
+        return archive, receipt
 
-    def test_primary_writable_wrong_blob_and_nonprivate_root_refuse(self):
-        self.logo.chmod(0o664)
-        with self.assertRaisesRegex(ValueError, 'stock public logo permissions'):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
-        self.logo.chmod(0o644)
-        self.logo.write_bytes(b'x' * len(LOGO_BYTES))
-        with self.assertRaisesRegex(ValueError, 'stock public logo differs from the pinned bytes'):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
-        self.work.chmod(0o755)
-        with self.assertRaises(ValueError):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
+    def test_binds_archive_and_rows_without_touching_unsafe_upload_dir_or_opaque_members(self):
+        self.generate()
+        original_open = zipfile.ZipFile.open
+        opened = []
 
-    def test_no_symlink_leaf_parent_or_hardlink(self):
-        self.logo.unlink()
-        outside = self.work / 'outside'
-        runtime.write_new(outside, LOGO_BYTES)
-        self.logo.symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, 'single-link regular'):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
-        self.logo.unlink()
-        os.link(outside, self.logo)
-        with self.assertRaisesRegex(ValueError, 'single-link regular'):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        def member_open(archive, name, *args, **kwargs):
+            opened.append(name)
+            return original_open(archive, name, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, 'open', member_open):
+            seed, evidence = runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+        self.assertEqual(opened, ['uploads/' + OLD, 'uploads/' + LOGO])
+        self.assertEqual(seed, {OLD: retained.PAYLOAD, LOGO: LOGO_BYTES})
+        self.assertEqual(stat.S_IMODE(self.uploads.stat().st_mode), 0o770)
         self.uploads.rename(self.work / 'other')
         self.uploads.symlink_to(self.work / 'other')
-        with self.assertRaisesRegex(ValueError, 'upload directories unavailable safely'):
-            runtime.read_primary_uploads(self.work, OLD, LOGO)
+        self.assertEqual(runtime.read_primary_seed(self.work, OLD, LOGO, self.tables), (seed, evidence))
+
+    def test_prior_archive_and_receipt_must_be_private_and_not_linked(self):
+        archive, receipt = self.generate()
+        archive.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'not an exact private regular file'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+        archive.chmod(0o600)
+        linked = self.work / 'linked'
+        receipt.rename(linked)
+        receipt.symlink_to(linked)
+        with self.assertRaisesRegex(ValueError, 'unavailable safely'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+        receipt.unlink()
+        os.link(linked, receipt)
+        with self.assertRaisesRegex(ValueError, 'not an exact private regular file'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+
+    def test_tampered_archive_digest_and_stale_database_evidence_refuse(self):
+        archive, _ = self.generate()
+        with self.assertRaisesRegex(ValueError, 'differs from the restored/stopped database'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables | {'departments': '0' * 64})
+        with archive.open('ab') as stream:
+            stream.write(b'revision')
+        with self.assertRaisesRegex(ValueError, 'digest differs'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+
+    def test_fresh_receipt_cannot_authorize_wrong_member_or_unrecognized_shape(self):
+        self.generate(logo=b'x'*len(LOGO_BYTES))
+        with self.assertRaisesRegex(ValueError, 'seed bytes differ'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+        self.generate(member='uploads/wrong.txt')
+        with self.assertRaisesRegex(ValueError, 'differs from the restored/stopped database'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+        self.generate(extra=(('uploads/surplus.txt', b'not a seed'),))
+        with self.assertRaisesRegex(ValueError, 'member inventory'):
+            runtime.read_primary_seed(self.work, OLD, LOGO, self.tables)
+
+    def test_prior_files_written_private_with_ordinary_umask(self):
+        previous = os.umask(0o022)
+        try:
+            archive, receipt = self.generate()
+        finally:
+            os.umask(previous)
+        for path in (archive, receipt):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with self.assertRaises(FileExistsError):
+                self.earlier.private_output(path)
 
 
 class ArchiveCases(unittest.TestCase):

@@ -16,10 +16,12 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zipfile
 
 import api_key_rotation_runtime_ci as owned
 import backup_attachment_ci as retained
 import form_kind_reconcile_ci as tls
+import native_restore_ci as prior_backup
 import period_model_reapply_ci as model
 import pre_workbook_runtime_ci as native
 import scheduled_backup_ci as proof
@@ -162,75 +164,104 @@ def upload_state(root, expected):
 
 
 def source_inode(info):
-    # Ignore atime (this read can legitimately update it), not the path's
-    # physical binding, non-writability, size or content metadata.
     return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode, info.st_nlink,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def read_primary_uploads(work, text, logo):
-    # This exception is only for two proven public/synthetic seed assets in
-    # the stopped primary's owner-only work directory. Never use it to read
-    # a staged upload, native log, archive, config or any key.
-    require(type(text) is str and proof.FILENAME.fullmatch(text) and type(logo) is str
-            and proof.LOGO_NAME.fullmatch(logo), 'unexpected primary attachment basenames')
-    directory(work)
-    dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    fflags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-
-    def known_asset(parent, name, size, digest, label):
-        try:
-            pinned = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            require(stat.S_ISREG(pinned.st_mode) and pinned.st_uid == os.geteuid() and pinned.st_nlink == 1,
-                    f'primary {label} is not an owned single-link regular file')
-            require(stat.S_IMODE(pinned.st_mode) in (0o600, 0o640, 0o644),
-                    f'primary {label} permissions not admitted')
-            require(pinned.st_size == size, f'primary {label} size differs')
-            with os.fdopen(os.open(name, fflags, dir_fd=parent), 'rb') as stream:
-                identity = source_inode(pinned)
-                require(source_inode(os.fstat(stream.fileno())) == identity, f'primary {label} changed before read')
-                blob = stream.read(size + 1)
-                require(len(blob) == size and source_inode(os.fstat(stream.fileno())) == identity
-                        and source_inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == identity,
-                        f'primary {label} changed during read')
-        except OSError:
-            raise ValueError(f'Scheduled backup: primary {label} unavailable safely') from None
-        require(hashlib.sha256(blob).hexdigest() == digest, f'primary {label} differs from the pinned bytes')
-        return blob, identity
-
+@contextmanager
+def seed_input(root, leaf, maximum):
+    require(leaf in (prior_backup.ARCHIVE, prior_backup.EVIDENCE), 'unexpected prior native backup input')
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        with ExitStack() as closing:
-            root = os.open(work, dflags)
-            closing.callback(os.close, root)
-            root_stat = os.fstat(root)
-            require(root_stat.st_uid == os.geteuid() and stat.S_IMODE(root_stat.st_mode) == 0o700,
-                    'stopped primary work directory is not private')
-            storage = os.open('storage', dflags, dir_fd=root)
-            closing.callback(os.close, storage)
-            uploads = os.open('uploads', dflags, dir_fd=storage)
-            closing.callback(os.close, uploads)
-            for fd in (storage, uploads):
-                info = os.fstat(fd)
-                require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) in (0o700, 0o750, 0o755),
-                        'primary upload directories not safely owned')
-            require(set(os.listdir(uploads)) == {text, logo}, 'unexpected primary native upload inventory')
-            _, text_id = known_asset(uploads, text, len(retained.PAYLOAD), hashlib.sha256(retained.PAYLOAD).hexdigest(),
-                                     'retained synthetic text')
-            logo_bytes, logo_id = known_asset(uploads, logo, proof.LOGO_SIZE, proof.LOGO_SHA, 'stock public logo')
-            return logo_bytes, (text_id, logo_id)
+        with os.fdopen(os.open(leaf, flags, dir_fd=root), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid() and before.st_nlink == 1
+                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= maximum,
+                    'prior native backup input is not an exact private regular file')
+            identity = source_inode(before)
+            yield stream, identity, before.st_size
+            require(source_inode(os.fstat(stream.fileno())) == identity
+                    and source_inode(os.stat(leaf, dir_fd=root, follow_symlinks=False)) == identity,
+                    'prior native backup input changed during verification')
     except OSError:
-        raise ValueError('Scheduled backup: stopped primary upload directories unavailable safely') from None
+        raise ValueError('Scheduled backup: prior native backup input unavailable safely') from None
 
 
-def device_state(work, pg):
+def read_primary_seed(work, text, logo, tables):
+    # Consume the previous CF-02 restored-evidence/stock ZIP pair from the
+    # exact stopped fixture, not its ordinary uploads directory. Never open
+    # the earlier archive's application-key or database member in this step.
+    require(type(text) is str and proof.FILENAME.fullmatch(text) and type(logo) is str
+            and proof.LOGO_NAME.fullmatch(logo), 'unexpected prior native backup attachment names')
+    directory(work)
+    tname, lname = 'uploads/' + text, 'uploads/' + logo
+    with ExitStack() as closing:
+        try:
+            root = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            raise ValueError('Scheduled backup: stopped primary work directory unavailable safely') from None
+        closing.callback(os.close, root)
+        info = os.fstat(root)
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                'stopped primary work directory is not private')
+        with seed_input(root, prior_backup.EVIDENCE, 4096) as (handle, record_id, length):
+            receipt = handle.read(4097)
+            require(len(receipt) == length, 'prior native backup receipt length differs')
+            record = proof.strict.document(receipt, 4097)
+            require(type(record) is dict and set(record) == {'schema', 'archive_sha256', 'attachment', 'tables'}
+                    and type(record['schema']) is int and record['schema'] == 1
+                    and record['attachment'] == tname and type(record['archive_sha256']) is str
+                    and re.fullmatch('[a-f0-9]{64}', record['archive_sha256'])
+                    and type(tables) is dict and set(tables) == set(prior_backup.TABLES) and record['tables'] == tables,
+                    'prior native backup evidence differs from the restored/stopped database')
+        with seed_input(root, prior_backup.ARCHIVE, proof.MAX_ARCHIVE) as (handle, zip_id, length):
+            digest = hashlib.sha256()
+            while length:
+                chunk = handle.read(min(length, 256 * 1024))
+                require(chunk, 'prior native backup ended early')
+                digest.update(chunk)
+                length -= len(chunk)
+            require(not handle.read(1) and digest.hexdigest() == record['archive_sha256'],
+                    'prior native backup digest differs from its receipt')
+            handle.seek(0)
+            try:
+                with zipfile.ZipFile(handle) as archive:
+                    entries = archive.infolist()
+                    names = {item.filename for item in entries}
+                    expected = {'_metadata.json', 'data', tname, lname}
+                    # Scope a possible stock application AES entry to its
+                    # exact central-directory name/size; never decompress it.
+                    require(len(names) == len(entries) and names in (expected, expected | {'aes_key.dat'})
+                            and not archive.comment and sum(x.file_size for x in entries) <= proof.MAX_DUMP
+                            and all(not x.is_dir() and not x.flag_bits & 1 and not x.comment
+                                    and stat.S_IFMT(x.external_attr >> 16) in (0, stat.S_IFREG)
+                                    and x.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for x in entries),
+                            'unexpected prior native backup member inventory')
+                    require(0 < archive.getinfo('_metadata.json').file_size <= proof.MAX_JSON
+                            and 5 < archive.getinfo('data').file_size <= proof.MAX_DUMP
+                            and ('aes_key.dat' not in names or archive.getinfo('aes_key.dat').file_size == 32)
+                            and archive.getinfo(tname).file_size == len(retained.PAYLOAD)
+                            and archive.getinfo(lname).file_size == proof.LOGO_SIZE,
+                            'unexpected prior native backup member bounds')
+                    with archive.open(tname) as member:
+                        text_bytes = member.read(len(retained.PAYLOAD) + 1)
+                    with archive.open(lname) as member:
+                        logo_bytes = member.read(proof.LOGO_SIZE + 1)
+                    require(text_bytes == retained.PAYLOAD and len(logo_bytes) == proof.LOGO_SIZE
+                            and hashlib.sha256(logo_bytes).hexdigest() == proof.LOGO_SHA,
+                            'prior native backup seed bytes differ from the fixed attachments')
+            except (OSError, RuntimeError, EOFError, zipfile.BadZipFile, NotImplementedError):
+                raise ValueError('Scheduled backup: invalid prior native seed ZIP/CRC') from None
+        return {text: text_bytes, logo: logo_bytes}, (record_id, zip_id, record['archive_sha256'])
+
+
+def device_state(work, pg, archive_pg):
     rows = attachments(pg, 2)
-    name = next(n for n, row in rows.items() if row['isLogo'] is False)
+    text = next(n for n, row in rows.items() if row['isLogo'] is False)
     logo = next(n for n, row in rows.items() if row['isLogo'] is True)
-    require(rows[name]['size'] == len(retained.PAYLOAD), 'wrong prior attachment witness')
-    # Exactly the attached bundled public logo and the earlier native
-    # synthetic text, independently bound to this primary's physical inodes.
-    logo_bytes, inode_state = read_primary_uploads(work, name, logo)
-    return name, logo, logo_bytes, rows, inode_state
+    require(rows[text]['size'] == len(retained.PAYLOAD), 'wrong prior attachment witness')
+    seeds, evidence = read_primary_seed(work, text, logo, prior_backup.snapshot(archive_pg))
+    return text, logo, seeds, rows, evidence
 
 
 def gateway_config(folder):
@@ -492,13 +523,15 @@ def exercise(work, workspace, node, nginx, login, password, host, *, db_port=543
     bootstrap = model.load_module('schedule_bootstrap_ci', 'bootstrap-app.py')
     postgres = lambda sql: host.query('postgres', sql)
     source_pg = lambda sql: host.query(PRIMARY, sql)
+    # CF-02 hashed the exact psql stdout, including its final LF.
+    archive_pg = lambda sql: host.pg('psql', '-XAt', *host.db_args, '-v', 'ON_ERROR_STOP=1', '-d', PRIMARY, '-c', sql)
     source_id = database_id(PRIMARY, postgres)
     require_key_free(source_pg)
     model.check_profile(source_pg, profile)
     profile_rows = source_pg(PROFILE_SQL)
     source_policy = sql_settings(source_pg, disabled=True)
     snapshot = snapshots(source_pg)
-    old, logo, logo_bytes, remembered, prior_inodes = device_state(work, source_pg)
+    old, logo, seeds, remembered, prior_evidence = device_state(work, source_pg, archive_pg)
     native.assert_pinned_package(source / 'node_modules/@nocobase/plugin-backups', 'plugin-backups')
     state = native.shared_source_state(source)
     review = owned.retain_dependency_source(source, workspace, state)
@@ -523,8 +556,8 @@ def exercise(work, workspace, node, nginx, login, password, host, *, db_port=543
             for child in ('storage', 'home', 'tmp', 'storage/backups', 'storage/backups/main', 'storage/tmp',
                           'storage/tmp/backups', 'storage/tmp/backups/main', 'storage/uploads'):
                 (lane.directory / child).mkdir(mode=0o700)
-            write_new(lane.directory / 'storage/uploads' / old, retained.PAYLOAD)
-            write_new(lane.directory / 'storage/uploads' / logo, logo_bytes)
+            for name, blob in seeds.items():
+                write_new(lane.directory / 'storage/uploads' / name, blob)
             values = bootstrap.runtime_values(lane.database, ROLE, proof.APP_PORT, password, login[0])
             values['DB_PORT'] = str(db_port)
             bootstrap.write_runtime(lane.directory / 'runtime.env', values)
@@ -533,12 +566,12 @@ def exercise(work, workspace, node, nginx, login, password, host, *, db_port=543
             lane.acknowledged = True
             ready(lane, host)
             with gateway(lane, nginx, host.listener) as wire:
-                exercise_lane(lane, host, wire, login, snapshot, remembered, old, logo, logo_bytes, negative=(suffix == 'n'))
+                exercise_lane(lane, host, wire, login, snapshot, remembered, old, logo, seeds[logo], negative=(suffix == 'n'))
         finally:
             retire(lane, host)
         require_key_free(source_pg)
         require(database_id(PRIMARY, postgres) == source_id and snapshots(source_pg) == snapshot
-                and device_state(work, source_pg) == (old, logo, logo_bytes, remembered, prior_inodes)
+                and device_state(work, source_pg, archive_pg) == (old, logo, seeds, remembered, prior_evidence)
                 and source_pg(PROFILE_SQL) == profile_rows
                 and sql_settings(source_pg, disabled=True) == source_policy and native.shared_source_state(source) == state,
                 'stopped pre-upgrade source fixture changed')

@@ -138,7 +138,7 @@ request = urllib.request.Request(api["BASE"] + "backup:download?" + urllib.parse
 archive = work / "core-first-backup.nbdata"
 dump = work / "core-first-backup.pg"
 limit = 128 * 1024 * 1024
-with opener.open(request, timeout=30) as response, archive.open("xb") as out:
+with opener.open(request, timeout=30) as response, native_restore_ci.private_output(archive) as out:
     assert response.status == 200
     payload = response.read(limit + 1)
     assert 0 < len(payload) <= limit
