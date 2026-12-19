@@ -593,6 +593,8 @@ def verify(code, rows):
         # preceding checks. No archive is taken from this sandbox.
         import review_block_alert_runtime_ci
         review_block_alert_runtime_ci.verify(database, app, root, reviewers, dictionary_query, unit + '-server.service')
+        import review_deadline_runtime_ci
+        review_deadline_runtime_ci.verify(database, app, root, reviewers, dictionary_query, unit + '-server.service')
     finally:
         try:
             finish_workbook(pending, database, oid, owned_role, owned_db, hold)
