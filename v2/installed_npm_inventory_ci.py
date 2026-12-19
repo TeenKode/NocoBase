@@ -1,0 +1,258 @@
+"""Independent physical witness for the private, read-only installed npm command."""
+from collections import Counter, defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMAND = ROOT / 'scripts/installed_npm_inventory.py'
+PREFIX = 'teenkode:nocobase:installed-npm:'
+ROOT_APP = ('@nocobase/app', '2.2.53')
+EXPECTED = (1086, 896, 190, 967)
+PINS = {
+    'package.json': '27d97a894ec5b80cd9377c962a7121bf0cfee88ca66d4279852476d630780757',
+    'yarn.lock': 'b64b58f57a0cb841b7ed19bd33da73dc5b1f1c04a9c2646750a5f5bfe8f83c2a',
+}
+FIXED_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+
+
+def require(value, reason):
+    if not value:
+        raise ValueError('Installed npm witness: ' + reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique(data):
+    def pairs(items):
+        result = dict(items)
+        require(len(items) == len(result), 'unexpected duplicate independent JSON key')
+        return result
+    return json.loads(data.decode('utf-8'), object_pairs_hook=pairs)
+
+
+def read(root, cap):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open(root, flags), 'rb') as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= cap,
+                'not a bounded regular audited file')
+        raw = f.read(cap + 1)
+        require(len(raw) == info.st_size, 'independent read length differs')
+    return raw
+
+
+def bounded_find(directory):
+    # An independently rooted physical traversal (GNU find -P/-xdev), not the
+    # scanner's node_modules/dist recursion. Only paths in the local pipe;
+    # they are never printed, returned as a public field, or uploaded.
+    cap = 2 * 1024**2
+    proc = subprocess.Popen(['/usr/bin/find', '-P', str(directory), '-xdev', '-type', 'f',
+                             '-name', 'package.json', '-print0'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=FIXED_ENV)
+    output = bytearray()
+    try:
+        until = time.monotonic() + 30
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = until - time.monotonic()
+            require(remaining > 0 and bool(select.select([fd], [], [], remaining)[0]), 'independent traversal deadline')
+            part = os.read(fd, min(64 * 1024, cap + 1 - len(output)))
+            if not part:
+                break
+            output.extend(part)
+            require(len(output) <= cap, 'independent path projection bound')
+        require(proc.wait(timeout=3) == 0 and output.endswith(b'\0'), 'independent traversal refused')
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    return [Path(os.fsdecode(p)) for p in bytes(output[:-1]).split(b'\0')]
+
+
+def package_slot(parts):
+    # Independent file-to-install-plane predicate. The broad traversal includes
+    # private-package test paths and vendor files; only physical files of this
+    # shape can be npm package-root manifests. Compare the complete path set.
+    return len(parts) >= 3 and parts[-1] == 'package.json' and (
+        parts[-3] == 'node_modules' or
+        len(parts) >= 4 and parts[-4] == 'node_modules' and parts[-3].startswith('@'))
+
+
+def location(parts):
+    i = 0
+    bundled = False
+    while i < len(parts) and parts[i] == 'node_modules':
+        i += 1
+        if i < len(parts) and parts[i].startswith('@'):
+            i += 1
+        if i >= len(parts):
+            break
+        i += 1
+        if i == len(parts) - 1 and parts[i] == 'package.json':
+            return bundled
+        if parts[i:i+2] == ('dist', 'node_modules'):
+            bundled = True
+            i += 1
+    raise ValueError('Installed npm witness: eligible physical manifest outside reviewed install planes')
+
+
+def independent(app):
+    files, counts, declarations = {}, Counter(), defaultdict(set)
+    for discovered in bounded_find(app / 'node_modules'):
+        parts = discovered.relative_to(app).parts
+        if not package_slot(parts):
+            continue
+        raw = read(discovered, 256 * 1024)
+        metadata = unique(raw)
+        identity = (metadata.get('name'), metadata.get('version'))
+        require(all(type(e) is str for e in identity) and parts not in files, 'independent physical manifest differs')
+        kind = location(parts)
+        files[parts] = identity, kind, sha(raw)
+        counts[identity, kind] += 1
+        declarations[identity].add(json.dumps({k: metadata[k] for k in ('license', 'licenses') if k in metadata},
+                                             sort_keys=True, ensure_ascii=True))
+    require(all(len(items) == 1 for items in declarations.values()), 'independent declared-license conflict')
+    return files, counts, declarations
+
+
+def check_bom(raw, counts, declarations):
+    doc = unique(raw)
+    app_ref = 'pkg:npm/%40nocobase/app@2.2.53'
+    require(type(doc) is dict and doc.keys() == {'bomFormat', 'specVersion', 'version', 'metadata', 'components', 'compositions'}
+            and doc['bomFormat'] == 'CycloneDX' and doc['specVersion'] == '1.6'
+            and type(doc['version']) is int and doc['version'] == 1
+            and doc['compositions'] == [{'aggregate': 'incomplete', 'assemblies': [app_ref]}]
+            and doc['metadata'] == {'properties': [
+                {'name': PREFIX + 'app-manifest-sha256', 'value': PINS['package.json']},
+                {'name': PREFIX + 'yarn-lock-sha256', 'value': PINS['yarn.lock']},
+                {'name': PREFIX + 'opaque-bundled-pnpm-roots', 'value': '3'}]},
+            'not the scoped incomplete 1.6 inventory')
+    actual = {}
+    review = 0
+    require(type(doc['components']) is list, 'missing installed components')
+    for row in doc['components']:
+        require(type(row) is dict and row.keys() in ({'type', 'name', 'version', 'purl', 'bom-ref', 'properties'},
+            {'type', 'name', 'version', 'purl', 'bom-ref', 'properties', 'licenses'}),
+            'unexpected metadata outside allowed CycloneDX component projection')
+        identity = row['name'], row['version']
+        require(all(type(p) is str for p in identity) and identity in declarations and identity not in actual,
+                'component absent physically or duplicated')
+        # Independent canonical syntax: scope and version are escaped separately.
+        ref = 'pkg:npm/' + '/'.join(quote(segment, safe='') for segment in identity[0].split('/'))
+        ref += '@' + quote(identity[1], safe='')
+        require(row['purl'] == row['bom-ref'] == ref
+                and row['type'] == ('application' if identity == ROOT_APP else 'library'), 'wrong canonical PURL or type')
+        slots = [{'name': PREFIX + 'ordinary-slots', 'value': str(counts[identity, False])},
+                 {'name': PREFIX + 'bundled-dist-slots', 'value': str(counts[identity, True])}]
+        declared = json.loads(next(iter(declarations[identity])))
+        props = row['properties']
+        if 'licenses' in row:
+            value = declared.get('license')
+            require(declared.keys() == {'license'} and type(value) is str and value not in ('', 'UNLICENSED')
+                    and row['licenses'] == [{'license': {'id': value, 'acknowledgement': 'declared'}}]
+                    and re.fullmatch(r'[A-Za-z0-9.-]+', value) and props == slots,
+                    'license was inferred, changed or embellished from installed metadata')
+        else:
+            review += 1
+            want = declared.get('license')
+            reason = ('legacy_or_multiple' if 'licenses' in declared or
+                      (want is not None and type(want) is not str) else
+                      'no_declaration' if want is None or want == '' else
+                      'explicit_unlicensed_declaration' if want == 'UNLICENSED' else 'unreviewed_declaration')
+            require(props == [*slots, {'name': PREFIX + 'license-review', 'value': reason}],
+                    'missing fixed license-review reason')
+        actual[identity] = ref
+    require(actual.keys() == declarations.keys() and list(actual) == sorted(actual)
+            and len(set(actual.values())) == len(actual) and review == 25,
+            'not exactly the realized installed identities or expected declared-review cases')
+    return review
+
+
+def verify(app, staging):
+    require(app.is_absolute() and app.resolve(strict=True) == app and app.name == 'app'
+            and staging.is_absolute() and staging.resolve(strict=True) == staging
+            and not staging.is_relative_to(app), 'wrong approved local fixture boundary')
+    before, counts, declarations = independent(app)
+    require((len(before), sum(n for (_, dist), n in counts.items() if not dist),
+             sum(n for (_, dist), n in counts.items() if dist), len(declarations)) == EXPECTED,
+            'unexpected exact frozen package layout')
+    require(counts[ROOT_APP, False] == 1 and counts[('exceljs', '4.4.0'), True] == 2
+            and counts[('xlsx', '0.20.3'), False] == counts[('xlsx', '0.20.3'), True] == 1
+            and {'7.6.0', '7.7.1', '7.8.6'} == {v for n, v in declarations if n == 'semver'}
+            and sum(not counts[identity, False] for identity in declarations) == 97,
+            'nested, repeated, vendor-only or actual stock app controls differ')
+    for leaf, expected in PINS.items():
+        require(sha(read(app / leaf, 4 * 1024**2)) == expected, 'independent installed artifact pin drift')
+    lock = read(app / 'yarn.lock', 4 * 1024**2)
+    require(b'fsevents@' in lock and not any(n == 'fsevents' for n, _ in declarations),
+            'real lock-only Linux optional dependency witness missing')
+    with tempfile.TemporaryDirectory(prefix='installed-npm-ci-', dir=staging) as dest:
+        out = Path(dest)
+        blobs, summaries = [], []
+        for name in ('one-private.cdx.json', 'second-private.cdx.json'):
+            target = out / name
+            result = subprocess.run([sys.executable, '-I', '-B', str(COMMAND),
+                                     '--app', str(app), '--output', str(target)],
+                                    cwd=out, timeout=25, env=FIXED_ENV, capture_output=True, check=False)
+            require(result.returncode == 0 and result.stderr == b'' and 0 < len(result.stdout) <= 512,
+                    'invoked private inventory did not complete')
+            metadata = target.lstat()
+            require(metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o600,
+                    'private output ownership or mode differs')
+            blob = read(target, 4 * 1024**2)
+            review = check_bom(blob, counts, declarations)
+            blobs.append(blob)
+            summaries.append(unique(result.stdout))
+        require(blobs[0] == blobs[1]
+                and all(s == {'components': 967, 'installedCopies': 1086, 'bundledCopies': 190,
+                              'needsLicenseReview': review, 'bomSha256': sha(blobs[0])} for s in summaries),
+                'two independent CLI writes or their aggregate receipts differ')
+        # Direct path identity comparison inside the private witness only, not an
+        # output field. A count-balanced replacement or hidden omission is red.
+        # This separate projection complements the file-based CLI comparison.
+        sys.path.insert(0, str(COMMAND.parent))
+        import installed_npm_inventory as scanner
+        with scanner.absolute_dir(app) as (fd, _):
+            pins = scanner.load_pin(fd)
+            located, opaque = scanner.Walk(fd, pins).scan()
+        located = {path: ((record.name, record.version), record.bundled) for path, record in located.items()}
+        require(opaque == 3 and located == {path: (identity, origin) for path, (identity, origin, _) in before.items()},
+                'scanner and independent physical path+identity inventories differ')
+        after, _, _ = independent(app)
+        require(before == after and all(sha(read(app / leaf, 4 * 1024**2)) == digest for leaf, digest in PINS.items()),
+                'private audit changed the frozen generated input')
+        print(f'SEC-04: 1086 real slots / 967 components / 190 bundled / 25 declaration reviews; exact independent '
+              f'locations, two identical private files and unchanged input; SHA256 {sha(blobs[0])}', flush=True)
+
+
+def main():
+    require(len(sys.argv) == 2 and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'))
+            == ('true', 'github-hosted') and os.geteuid() != 0, 'dedicated hosted fixture only')
+    work = Path(sys.argv[1]).resolve(strict=True)
+    require(work.parent == Path('/opt') and re.fullmatch(r'otkrytie-v2-ci\.[A-Za-z0-9]{6}', work.name)
+            and stat.S_IMODE(work.stat().st_mode) == 0o700 and work.stat().st_uid == os.geteuid()
+            and Path.cwd() == work / 'app', 'wrong dedicated pre-listener work directory')
+    listener = subprocess.run(['/usr/bin/ss', '-H', '-ltn', 'sport = :13000'], env=FIXED_ENV,
+                              capture_output=True, timeout=5, check=False)
+    require(listener.returncode == 0 and not listener.stdout, 'application listener already started')
+    verify(work / 'app', work)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        sys.exit('Installed npm witness: scoped native pre-listener proof refused')
