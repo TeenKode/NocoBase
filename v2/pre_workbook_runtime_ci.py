@@ -16,6 +16,8 @@ from period_model_reapply_ci import load_module
 
 
 PORT = 13003
+RETAIN = '.retain-private-pre-xlsx'
+DB_RE = re.compile(r'otkrytie_ci_xlsx_([a-f0-9]{16})', re.ASCII)
 HERE = Path(__file__).resolve().parent
 NATIVE_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
               'PGCONNECT_TIMEOUT': '5', 'PGPASSFILE': '/dev/null'}
@@ -157,6 +159,97 @@ def query(database, sql, *, timeout=60):
 
 def listener(port):
     return run(['ss', '-H', '-ltn', f'sport = :{port}']).splitlines()
+
+
+def database_state(database):
+    if not DB_RE.fullmatch(database):
+        raise ValueError('Unowned or malformed private workbook database')
+    raw = query('postgres', "SELECT jsonb_build_array(d.oid::text,pg_get_userbyid(d.datdba),"
+                "pg_encoding_to_char(d.encoding),d.datistemplate,d.datallowconn,"
+                "(SELECT count(*) FROM pg_stat_activity a WHERE a.datid=d.oid)) "
+                f"FROM pg_database d WHERE d.datname='{database}'", timeout=4)
+    if raw == b'':
+        return None
+    state = json.loads(raw)
+    if (type(state) is not list or len(state) != 6 or type(state[0]) is not str
+            or not re.fullmatch(r'[1-9][0-9]{0,9}', state[0])
+            or state[1:3] != [database, 'UTF8'] or state[3] is not False or state[4] is not True
+            or type(state[5]) is not int or state[5] < 0):
+        raise ValueError('Owned private workbook database identity differs')
+    return state[0], state[5]
+
+
+def retire_workbook(pending, database, oid, owned_role, owned_db):
+    acquired = DB_RE.fullmatch(database)
+    if acquired is None:
+        raise ValueError('Unowned private workbook retirement')
+    names = {f'otkrytie-pre-xlsx-ci-{acquired[1]}-{kind}.service' for kind in ('install', 'profile', 'server')}
+    if not pending <= names:
+        raise ValueError('Unowned private workbook units')
+    # Stop every exact owned unit, even if a peer stop failed. Never drop or
+    # remove the workspace if any stop, listener or PostgreSQL check is uncertain.
+    try:
+        stopped = [stop_fixture_unit(name) for name in sorted(pending)]
+        if not all(stopped) or listener(PORT) or listener(18443):
+            raise ValueError('Private native app or TLS listener remains')
+        deadline = time.monotonic() + 6
+        while True:
+            live = database_state(database)
+            if not owned_db:
+                if live is not None:
+                    raise ValueError('Unacknowledged private database creation')
+                break
+            if live is None or oid is None or oid != live[0]:
+                raise ValueError('Owned private workbook database differs')
+            if live[1] == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError('Owned workbook backends did not drain')
+            time.sleep(.12)
+        # The name, owner and physical OID are pinned. Ordinary drop only:
+        # PostgreSQL still refuses a new conflicting session after this check.
+        if owned_db:
+            postgres('dropdb', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+            if database_state(database) is not None:
+                raise ValueError('Owned private workbook database drop unconfirmed')
+        role = f"SELECT count(*) FROM pg_roles WHERE rolname='{database}'"
+        if owned_role:
+            postgres('dropuser', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+        if query('postgres', role, timeout=4) != b'0':
+            raise ValueError('Private workbook database role retirement unconfirmed')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError('Private workbook fixture retained on uncertain shutdown; no force') from None
+
+
+def retention_marker(work):
+    # The resident fixture service can only write inside the nested
+    # pre-workbook directory, never to this freshly owned smoke scratch root.
+    if (work.parent != Path('/opt') or not re.fullmatch(r'otkrytie-v2-ci\.[A-Za-z0-9]{6}', work.name)
+            or work.resolve(strict=True) != work):
+        raise ValueError('Unexpected workbook retention root')
+    root = work.lstat()
+    if (not stat.S_ISDIR(root.st_mode) or stat.S_IMODE(root.st_mode) != 0o700 or root.st_uid != os.geteuid()):
+        raise ValueError('Workbook retention root is not the owned private fixture')
+    target = work / RETAIN
+    with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600), 'wb') as handle:
+        handle.write(b'owned private workbook runtime pending retirement\n')
+        handle.flush()
+        os.fsync(handle.fileno())
+        info = os.fstat(handle.fileno())
+    return target, (info.st_dev, info.st_ino)
+
+
+def release_retention(marker):
+    target, identity = marker
+    info = target.lstat()
+    if (info.st_dev, info.st_ino) != identity or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError('Private workbook retention marker differs')
+    target.unlink()
+
+
+def finish_workbook(pending, database, oid, owned_role, owned_db, marker):
+    retire_workbook(pending, database, oid, owned_role, owned_db)
+    release_retention(marker)
 
 
 def file_digest(path):
@@ -356,7 +449,8 @@ def verify(code, rows):
     fixture = parent / 'pre-workbook'
     fixture.mkdir(mode=0o700)
     source_state = shared_source_state(code)
-    for plugin in ('plugin-workflow', 'plugin-workflow-manual', 'plugin-auth', 'plugin-users', 'plugin-action-import'):
+    for plugin in ('plugin-workflow', 'plugin-workflow-manual', 'plugin-auth', 'plugin-users', 'plugin-action-import',
+                   'plugin-workflow-notification', 'plugin-notification-manager', 'plugin-notification-in-app-message'):
         assert_pinned_package(code / 'node_modules/@nocobase' / plugin, plugin)
 
     def assert_unchanged_source():
@@ -449,7 +543,9 @@ def verify(code, rows):
         finally:
             assert_unchanged_source()
 
-    owned_role = owned_db = server_started = False
+    owned_role = owned_db = False
+    oid = None
+    hold = retention_marker(parent.parent)
     try:
         postgres('psql', '-Xqw', '-h', '/var/run/postgresql', '-p', '5432', '-v', 'ON_ERROR_STOP=1', '-d', 'postgres',
                  data=(f"CREATE ROLE {database} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
@@ -458,13 +554,16 @@ def verify(code, rows):
         postgres('createdb', '-w', '-h', '/var/run/postgresql', '-p', '5432',
                  '-T', 'template0', '-E', 'UTF8', '-O', database, database)
         owned_db = True
+        admitted = database_state(database)
+        if admitted is None or admitted[1] != 0:
+            raise ValueError('Owned empty workbook database not observed')
+        oid = admitted[0]
         bootstrap.verify_empty_db(database, database, password, app, NATIVE_ENV)
         try:
             launch('install', ['yarn', 'nocobase', 'install', '--lang=ru-RU'], first=True)
         finally:
             initial.unlink()
         launch('profile', [sys.executable, str(HERE / 'configure-plugins.py'), '--app', str(app), '--fresh-install'])
-        server_started = True
         launch('server', ['yarn', 'start', '--launch-mode', 'node'], server=True)
         run([sys.executable, str(HERE / 'api-readiness.py'), '--port', str(PORT), '--wait', '120'], timeout=135)
         run(['sudo', 'systemctl', 'is-active', '--quiet', unit + '-server.service'])
@@ -478,7 +577,7 @@ def verify(code, rows):
         # Reuse only the exact synthetic projection and the already isolated
         # runtime. The native manual task is a separate collection and no
         # report, source archive, or historical receipt is opened for writing.
-        pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
+        reviewers = pre_review_ci.exercise(client, login, rows, lambda sql: query(database, sql))
         password_session_ci.exercise(client, login, rows, lambda sql, timeout: query(database, sql, timeout=timeout))
         school = load_module('import_dictionary_school_model', 'school-model.py')
         dictionary_query = lambda sql: query(database, sql)
@@ -490,13 +589,14 @@ def verify(code, rows):
         import form_kind_reconcile_ci
         form_kind_reconcile_ci.verify_isolated(database, app, storage, Path(node), import_tmp, root,
                                                dictionary_query, unit + '-server.service')
+        # Startup, approval controls, ACLs and import remain the ordinary
+        # preceding checks. No archive is taken from this sandbox.
+        import review_block_alert_runtime_ci
+        review_block_alert_runtime_ci.verify(database, app, root, reviewers, dictionary_query, unit + '-server.service')
     finally:
         try:
-            if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
-                raise ValueError('Native PRE workbook fixture stop unverified; synthetic database retained')
-            if owned_db:
-                postgres('dropdb', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
-            if owned_role:
-                postgres('dropuser', '-w', '-h', '/var/run/postgresql', '-p', '5432', database)
+            finish_workbook(pending, database, oid, owned_role, owned_db, hold)
         finally:
             assert_unchanged_source()
+    print('PROC-01: stopped private unit and listeners, drained and discarded owned database/role; no archive',
+          flush=True)

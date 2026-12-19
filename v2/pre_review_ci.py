@@ -17,6 +17,9 @@ UPDATED_BASIS = BASIS + ' Изменён только комментарий у�
 CASES = (('ci-dated-observation', 'checked', 1), ('ci-qualified-zero', 'return', -5))
 GRAPH = (TASKS, 'jobs', 'executions')
 TABLES = (*GRAPH, 'workflowStats', 'workflowVersionStats', 'userWorkflowTaskStats', 'asyncTasks', COLLECTION)
+DISARM_ACL = ('roles', 'rolesUsers', 'departmentsUsers', 'rolesResources', 'rolesResourcesActions',
+              'dataSourcesRoles', 'dataSourcesRolesResources', 'dataSourcesRolesResourcesActions',
+              'dataSourcesRolesResourcesScopes', 'systemSettings')
 AUDIT = {'createdAt', 'updatedAt', 'createdById', 'updatedById'}
 KEYS = {*workbook.PROJECTION, 'reviewCode', 'basis'}
 CREATED = (200, 201)
@@ -61,7 +64,7 @@ def source_record(record, target, values):
     return record
 
 
-def state_sql():
+def state_sql(*, disarm=False):
     # Only the new ephemeral database, only short lists of real persisted rows.
     # A fifth row makes even an unexpectedly large inventory fail closed.
     arguments = []
@@ -71,20 +74,39 @@ def state_sql():
             f"""'{table}', (SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY s."{key}"), '[]'::jsonb)
                  FROM (SELECT * FROM ONLY public."{table}" ORDER BY "{key}" LIMIT 5) AS s)"""
         )
-    return 'BEGIN READ ONLY; SELECT jsonb_build_object(' + ', '.join(arguments) + '); COMMIT;'
+    start = 'BEGIN READ ONLY; '
+    if disarm:
+        # Both native ACL catalogs and memberships in the same read-only
+        # snapshot; no passwords/tokens or table contents leave PostgreSQL.
+        fingerprints = ','.join(
+            f"'{table}',(SELECT jsonb_build_array(count(*),encode(sha256(convert_to("
+            "coalesce(jsonb_agg(j ORDER BY j)::text,'[]'),'UTF8')),'hex')) "
+            f'FROM (SELECT to_jsonb(r) j FROM ONLY public."{table}" r LIMIT 129) t)'
+            for table in DISARM_ACL)
+        arguments.append("'acl',jsonb_build_object(" + fingerprints + ")")
+        start = ("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; "
+                 "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; "
+                 "SET LOCAL statement_timeout='4s'; SET LOCAL lock_timeout='2s'; ")
+    return start + 'SELECT jsonb_build_object(' + ', '.join(arguments) + '); COMMIT;'
 
 
-def snapshot(query):
-    raw = query(state_sql())
+def snapshot(query, *, disarm=False):
+    raw = query(state_sql(disarm=disarm))
     require(isinstance(raw, bytes) and 0 < len(raw) < 48 * 1024, 'unexpected native state size')
     try:
         saved = json.loads(raw.decode('utf-8'))
     except (ValueError, UnicodeError):
         raise ValueError('PRE review: invalid native state shape') from None
-    require(isinstance(saved, dict) and set(saved) == set(TABLES)
-            and all(isinstance(rows, list) and len(rows) < 5 and all(isinstance(row, dict) for row in rows)
-                    for rows in saved.values())
+    require(isinstance(saved, dict) and set(saved) == set(TABLES) | ({'acl'} if disarm else set())
+            and all(isinstance(saved[name], list) and len(saved[name]) < 5
+                    and all(isinstance(row, dict) for row in saved[name]) for name in TABLES)
             and not saved['asyncTasks'], 'unexpected native state inventory')
+    if disarm:
+        acl = saved['acl']
+        require(type(acl) is dict and set(acl) == set(DISARM_ACL)
+                and all(type(row) is list and len(row) == 2 and type(row[0]) is int and 0 <= row[0] <= 128
+                        and type(row[1]) is str and re.fullmatch('[a-f0-9]{64}', row[1]) for row in acl.values()),
+                'unobserved exact bounded ACL before or after graph disarm')
     return saved
 
 
@@ -119,12 +141,16 @@ def role_fixture(client, root):
     return principals
 
 
+def manual_config(assignee):
+    return {'assignees': [assignee], 'mode': 0, 'forms': {'review': {
+        'type': 'custom', 'actions': [{'key': action, 'status': status} for _, action, status in CASES],
+    }}}
+
+
 def provision(client, root, assignee):
     api = client.api
     trigger = {'collection': 'main:' + COLLECTION, 'mode': 1}
-    config = {'assignees': [assignee], 'mode': 0, 'forms': {'review': {
-        'type': 'custom', 'actions': [{'key': action, 'status': status} for _, action, status in CASES],
-    }}}
+    config = manual_config(assignee)
     values = {'title': WORKFLOW, 'type': 'collection', 'enabled': False, 'sync': False, 'config': trigger}
     workflow = identity(api('workflows:create', **root, values=values, status=CREATED))
     node_values = {'title': NODE, 'type': 'manual', 'config': config}
@@ -145,6 +171,36 @@ def provision(client, root, assignee):
     api('workflows:update', **root, query={'filterByTk': workflow}, values={'enabled': True})
     check(True)
     return workflow, node
+
+
+def disarm_owned(client, query, root, workflow, node, assignee):
+    """Turn off only the already proven revision; retain its full prior evidence."""
+    api = client.api
+    selector = {'filterByTk': native_id(workflow)}
+    trigger = {'type': 'collection', 'title': WORKFLOW, 'sync': False, 'current': True,
+               'config': {'collection': 'main:' + COLLECTION, 'mode': 1}}
+    wanted = {'title': NODE, 'type': 'manual', 'config': manual_config(assignee)}
+
+    def read(enabled):
+        flow = api('workflows:get', **root, query=selector)
+        saved = exactly_one(api(f'workflows/{workflow}/nodes:list', **root, query={'page': 1, 'pageSize': 5}),
+                            'expected exactly one prior owned review node')
+        require(identity(flow) == workflow and same_values(flow, trigger | {'enabled': enabled})
+                and identity(saved) == node and identity(saved, 'workflowId') == workflow and same_values(saved, wanted)
+                and 'upstreamId' in saved and saved['upstreamId'] is None
+                and 'downstreamId' in saved and saved['downstreamId'] is None,
+                'owned native manual graph identity, scope or mode not observed')
+        return flow, saved
+
+    before, before_node = read(True)
+    history = snapshot(query, disarm=True)
+    api('workflows:update', **root, query=selector, values={'enabled': False})
+    require(exact(snapshot(query, disarm=True), history), 'owned disarm changed prior review history or ACL')
+    after, after_node = read(False)
+    require(exact(after_node, before_node)
+            and exact({k: v for k, v in after.items() if k != 'updatedAt'},
+                      {k: v for k, v in (before | {'enabled': False}).items() if k != 'updatedAt'}),
+            'owned manual disarm changed more than enabled and its update timestamp')
 
 
 def task_read_query(*params, filters=None):
@@ -259,7 +315,7 @@ def exercise(client, login, rows, query):
         AND i.indnatts = 1 AND i.indkey[0] = a.attnum AND a.attnotnull
     );""")
     require(unique == b't' and not any(snapshot(query).values()), 'fixture must be empty with a unique review code')
-    (assignee, reviewer), (_, other) = role_fixture(client, root)
+    (assignee, reviewer), (peer_id, other) = role_fixture(client, root)
     workflow, node = provision(client, root, assignee)
     assignee_key = native_id(assignee)
 
@@ -381,3 +437,7 @@ def exercise(client, login, rows, query):
         no_payload(client, TASKS + ':get', other, markers=all_markers, shape='get', status=(200,),
                    query=task_read_query(('filterByTk', task)))
     print('PRE review: native assigned task checked and returned; exact task/job/execution states, private aggregate context and no duplicate or update trigger', flush=True)
+    disarm_owned(client, query, root, workflow, node, assignee)
+    print('PRE review: exact owned manual graph disarmed with tasks, jobs, executions, stats, source and ACL unchanged',
+          flush=True)
+    return (assignee, reviewer), (peer_id, other)

@@ -196,6 +196,67 @@ class ReviewGuards(unittest.TestCase):
                 review.provision(client, {}, int(USER))
             self.assertNotIn('workflows:update', [call.args[0] for call in client.api.call_args_list])
 
+    def test_disarm_preserves_prior_review_evidence_and_closed_acl(self):
+        from copy import deepcopy
+        prior = graph(1, 'checked')
+        prior['workflowStats'] = [{'key': 'fixed-stat', 'executed': 2}]
+        prior[review.COLLECTION] = [{'id': STAGE, **VALUES}]
+        prior['acl'] = {table: [2, 'a' * 64] for table in review.DISARM_ACL}
+        trigger = {'collection': 'main:' + review.COLLECTION, 'mode': 1}
+        flow = {'id': WORKFLOW, 'type': 'collection', 'title': review.WORKFLOW, 'sync': False,
+                'current': True, 'enabled': True, 'config': trigger, 'updatedAt': 'before'}
+        owned_node = {'id': NODE, 'workflowId': WORKFLOW, 'upstreamId': None, 'downstreamId': None,
+                      'title': review.NODE, 'type': 'manual', 'config': review.manual_config(USER)}
+
+        def fixture(given, given_node=owned_node):
+            api = Mock(side_effect=[flow, [owned_node], [], given, [given_node]])
+            client = Mock()
+            client.api = api
+            return client
+
+        after = flow | {'enabled': False, 'updatedAt': 'after'}
+        client = fixture(after)
+        query = Mock(side_effect=[wire(prior), wire(prior)])
+        review.disarm_owned(client, query, {}, WORKFLOW, NODE, USER)
+        self.assertEqual(query.call_count, 2)
+        sql = query.call_args.args[0]
+        self.assertIn('REPEATABLE READ READ ONLY', sql)
+        self.assertIn('dataSourcesRolesResources', sql)
+        self.assertIn('rolesResources', sql)
+        self.assertNotIn('password', sql.lower())
+        self.assertEqual([call.args[0] for call in client.api.call_args_list].count('workflows:update'), 1)
+        for table in (review.TASKS, 'jobs', 'executions', 'workflowStats', review.COLLECTION, 'acl'):
+            changed = deepcopy(prior)
+            if table == 'acl':
+                changed[table]['rolesUsers'][1] = 'b' * 64
+            else:
+                changed[table].clear()
+            client = fixture(after)
+            with self.subTest(table=table), self.assertRaisesRegex(ValueError, 'changed prior review history or ACL'):
+                review.disarm_owned(client, Mock(side_effect=[wire(prior), wire(changed)]),
+                                    {}, WORKFLOW, NODE, USER)
+            self.assertEqual([call.args[0] for call in client.api.call_args_list].count('workflows:update'), 1)
+
+        changed_node = owned_node | {'updatedAt': 'another edit'}
+        with self.assertRaisesRegex(ValueError, 'changed more than enabled'):
+            review.disarm_owned(fixture(after, changed_node), Mock(return_value=wire(prior)),
+                                {}, WORKFLOW, NODE, USER)
+
+
+    def test_disarm_fails_closed_before_update_if_acl_snapshot_is_incomplete(self):
+        client = Mock()
+        client.api.side_effect = [
+            {'id': WORKFLOW, 'type': 'collection', 'title': review.WORKFLOW, 'sync': False, 'current': True,
+             'enabled': True, 'config': {'collection': 'main:' + review.COLLECTION, 'mode': 1}},
+            [{'id': NODE, 'workflowId': WORKFLOW, 'upstreamId': None, 'downstreamId': None,
+              'title': review.NODE, 'type': 'manual', 'config': review.manual_config(USER)}],
+        ]
+        malformed = graph(1, 'checked')
+        malformed['acl'] = {'rolesResources': [2, 'a' * 64]}
+        with self.assertRaisesRegex(ValueError, 'bounded ACL'):
+            review.disarm_owned(client, Mock(return_value=wire(malformed)), {}, WORKFLOW, NODE, USER)
+        self.assertNotIn('workflows:update', [call.args[0] for call in client.api.call_args_list])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -39,6 +39,10 @@ cleanup() {
   fi
   if [[ -n "$unit" ]]; then sudo systemctl stop "$unit" 2>/dev/null || true; fi
   # Only this freshly created disposable CI directory, never an install path.
+  if [[ -e "$work/.retain-private-pre-xlsx" || -L "$work/.retain-private-pre-xlsx" ]]; then
+    echo 'Private workbook runtime retained after uncertain shutdown; no force' >&2
+    return 1
+  fi
   [[ "$work" == /opt/otkrytie-v2-ci.* ]] && sudo rm -rf -- "$work"
 }
 trap cleanup EXIT

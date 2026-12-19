@@ -142,6 +142,7 @@ jobs:
           python3 scripts/test-pre-observation.py
           python3 v2/test-pre-workbook-ci.py
           python3 v2/test-pre-review-ci.py
+          python3 v2/test-review-block-alert-ci.py
       - name: Validate EDU class endpoint command guards
         run: python3 scripts/test-edu-class-endpoints.py
       - name: Validate EDU form readiness and native kind import guards
