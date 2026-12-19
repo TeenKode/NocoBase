@@ -1,5 +1,6 @@
 """Directed no-replay/opaque-key/source guards. Native proof runs separately."""
 from email.message import Message
+import json
 import os
 import shutil
 import tempfile
@@ -170,7 +171,7 @@ class Guards(unittest.TestCase):
         sql = fixture.quiet_db_commands('otkrytie_ci_key_0123456789abcdef')
         self.assertIn("SET log_min_error_statement TO 'panic'", sql)
         self.assertIn("SET log_parameter_max_length_on_error TO '0'", sql)
-        for denied in (fixture.TEMPLATE, 'otkrytie_v2_ci', 'otkrytie_ci_key_0123456789abcdef;--'):
+        for denied in ('otkrytie_v2_period_lifecycle', fixture.PRIMARY_TEMPLATE, 'otkrytie_ci_key_0123456789abcdef;--'):
             with self.assertRaises(ValueError):
                 fixture.quiet_db_commands(denied)
         stock = fixture.STOCK.read_text()
@@ -182,10 +183,73 @@ class Guards(unittest.TestCase):
     def test_native_case_is_after_previous_archive_and_not_main_smoke(self):
         wiring = (HERE/'period_lifecycle_ci.py').read_text()
         self.assertLess(wiring.index("'--period-lifecycle', '--pre-workbook'"),
-                        wiring.index('api_key_rotation_runtime_ci.verify(root, names)'))
+                        wiring.index('api_key_rotation_runtime_ci.verify(root, names, key_plan)'))
         self.assertLess(wiring.index('pre_workbook_runtime_ci.verify('),
-                        wiring.index('api_key_rotation_runtime_ci.verify(root, names)'))
+                        wiring.index('api_key_rotation_runtime_ci.verify(root, names, key_plan)'))
         self.assertNotIn('api_key_rotation', (HERE/'test-school-acl.py').read_text())
+        self.assertLess(wiring.index('api_key_rotation_runtime_ci.prepare(root)'),
+                        wiring.index('verify_lifecycle(target, upgrade, reapply=reapply)'))
+
+    def test_key_origin_refuses_post_upgrade_db_without_requesting_its_metadata(self):
+        forbidden = Mock(side_effect=AssertionError('unexpected database projection'))
+        self.assertEqual(fixture.PRIMARY_TEMPLATE, 'otkrytie_v2_ci')
+        for name in ('otkrytie_v2_period_lifecycle', 'postgres', 'otkrytie_ci_key_wrong'):
+            with self.assertRaisesRegex(ValueError, 'fixed pre-upgrade'):
+                fixture.physical_origin(forbidden, name)
+        forbidden.assert_not_called()
+
+    def test_origin_pin_checks_real_identity_shape_profile_and_key_free_controls(self):
+        database = fixture.PRIMARY_TEMPLATE
+        profile = fixture.model.load_module('test_key_profile', 'configure-plugins.py')
+        _, required, excluded = profile.load_profile()
+        flags = b'\n'.join((name + '|t').encode() for name in required) + b'\n' + b'\n'.join(
+            (name + '|f').encode() for name in excluded)
+        exact = {'db': database, 'keys': 0, 'denials': 0, 'issuerRoles': 2, 'issuerUsers': 0,
+                 'enabledWorkflows': 0, 'visibleCount': 1, 'sites': [['17', 'closed', False], ['19', 'internal', True]]}
+
+        def catalog(statement):
+            self.assertIn("WHERE datname='" + database + "'", statement)
+            return json.dumps(['6000', database, fixture.PG_ROLE, 'UTF8', False, True, 0]).encode()
+
+        def query(statement, controls=exact):
+            if statement == fixture.PROFILE_ROWS:
+                return flags
+            self.assertEqual(statement, fixture.CONTROL_ROWS)
+            return json.dumps(controls).encode()
+
+        snapshot = fixture.inspect_origin(catalog, query, database, profile)
+        self.assertEqual((snapshot.oid, snapshot.profile, snapshot.sites), ('6000', flags,
+                         (('17', 'closed', False), ('19', 'internal', True))))
+        for wrong in (exact | {'keys': 1}, exact | {'denials': False}, exact | {'issuerUsers': 1},
+                      exact | {'enabledWorkflows': 1}, exact | {'visibleCount': 2},
+                      exact | {'sites': [['17', 'closed', False], ['17', 'internal', True]]}):
+            with self.assertRaises(ValueError):
+                fixture.inspect_origin(catalog, lambda stmt: query(stmt, wrong), database, profile)
+        with self.assertRaisesRegex(ValueError, 'profile mismatch'):
+            fixture.inspect_origin(catalog, lambda stmt: flags.replace(b'@nocobase/plugin-ai|f',
+                                                                      b'@nocobase/plugin-ai|t'), database, profile)
+
+    def test_held_clone_must_match_exact_preparation_and_be_distinct(self):
+        witness = (('17', 'closed', False), ('19', 'internal', True))
+        source = fixture.Origin('6000', b'admitted package flags', witness)
+        clone = fixture.Origin('6001', source.profile, witness)
+        fixture.matching_preparation(source, clone)
+        for other in (source, fixture.Origin('6001', b'other profile', witness),
+                      fixture.Origin('6001', source.profile, (witness[0], ('20', 'internal', True)))):
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                fixture.matching_preparation(source, other)
+
+    def test_preparation_clones_primary_and_never_starts_the_key_app(self):
+        once = (HERE/'api_key_rotation_runtime_ci.py').read_text()
+        prepare, verify = once.split('def prepare(root):', 1)[1].split('def verify(root, names, plan):', 1)
+        self.assertIn("native.postgres('createdb', *DB_ARGS, '-T', PRIMARY_TEMPLATE", prepare)
+        self.assertNotIn('launch(private', prepare)
+        self.assertIn('inspect_origin(postgres, pg, database, profile)', prepare)
+        self.assertIn('primary_now == plan.source and clone_now == plan.admitted', verify)
+        self.assertIn("source = root.parent / 'app'", verify)
+        self.assertNotIn("native.postgres('createdb'", verify)
+        self.assertNotIn('otkrytie_v2_period_lifecycle', prepare + verify)
+
 
 
     def test_exact_systemd_stop_evidence_has_no_pending_pid_or_job(self):

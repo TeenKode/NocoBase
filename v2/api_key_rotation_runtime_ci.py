@@ -1,5 +1,6 @@
 """Host the key proof only in an unarchived, logging-silent disposable stock clone."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ import pre_workbook_runtime_ci as native
 
 HERE = Path(__file__).resolve().parent
 PG_ROLE = 'otkrytie_v2_ci'
-TEMPLATE = 'otkrytie_v2_period_lifecycle'
+PRIMARY_TEMPLATE = 'otkrytie_v2_ci'
 APP_PORT = 13004
 HTTPS_PORT = 18443
 FIXED_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'UTC'}
@@ -43,6 +44,44 @@ MARKER = b'stock-silent-v1\n'
 UNIT = re.compile(r'otkrytie-key-ci-([0-9a-f]{16})\.service')
 DB_ARGS = ('-w', '-h', '/var/run/postgresql', '-p', '5432')
 STOP_PROPS = {b'LoadState', b'ActiveState', b'MainPID', b'ControlPID'}
+PROFILE_ROWS = 'SELECT "packageName",enabled FROM public."applicationPlugins" ORDER BY "packageName";'
+CONTROL_ROWS = """BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='5s';
+SELECT jsonb_build_object(
+ 'db', current_database(),
+ 'keys', (SELECT count(*) FROM ONLY public."apiKeys"),
+ 'denials', (SELECT count(*) FROM ONLY public."tokenBlacklist"),
+ 'issuerRoles', (SELECT count(*) FROM ONLY public.roles WHERE name IN ('admin','schoolCatalogReader')),
+ 'issuerUsers', (SELECT count(*) FROM ONLY public.users WHERE username='school_api_key_rotation_ci'),
+ 'enabledWorkflows', (SELECT count(*) FROM ONLY public.workflows WHERE enabled IS TRUE),
+ 'visibleCount', (SELECT count(*) FROM ONLY public."schoolSites" WHERE published IS TRUE),
+ 'sites', (SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,code,published) ORDER BY code),'[]'::jsonb)
+            FROM (SELECT id,code,published FROM ONLY public."schoolSites"
+                  WHERE code IN ('internal','closed') ORDER BY code LIMIT 3) s));
+COMMIT;"""
+
+
+@dataclass(frozen=True, repr=False)
+class Origin:
+    oid: str
+    profile: bytes
+    sites: tuple[tuple[str, str, bool], ...]
+
+
+@dataclass(repr=False)
+class Prepared:
+    root: Path
+    workspace: Path
+    identity: tuple[int, int]
+    database: str
+    unit: str
+    source: Origin
+    admitted: Origin | None = None
+    created: bool = False
+    launch_attempted: bool = False
+    launch_acknowledged: bool = False
+    entered: bool = False
+
 require = proof.require
 
 
@@ -286,10 +325,110 @@ def owned(root):
             and Path.cwd() == root.parent / 'app' and not any(native.listener(p) for p in (13000, 13002, 13003, 13004, 18443)))
 
 
-def verify(root, names):
-    """Run last on a fresh unarchived clone; all prior rollout/restore checks are unchanged."""
+def physical_origin(postgres, database):
+    require(database == PRIMARY_TEMPLATE or type(database) is str and proof.DB.fullmatch(database),
+            'outside fixed pre-upgrade key fixture provenance')
+    statement = ("SELECT jsonb_build_array(oid::text,datname,pg_get_userbyid(datdba),"
+                 "pg_encoding_to_char(encoding),datistemplate,datallowconn,"
+                 "(SELECT count(*) FROM pg_stat_activity a WHERE a.datid=d.oid)) "
+                 f"FROM pg_database d WHERE datname='{database}';")
+    row = proof.sessions.document(postgres(statement), 512)
+    require(type(row) is list and len(row) == 7 and type(row[0]) is str
+            and re.fullmatch(r'[1-9][0-9]{0,9}', row[0])
+            and proof.sites.exact(row[1:], [database, PG_ROLE, 'UTF8', False, True, 0]),
+            'not the stopped owned pre-upgrade native database')
+    return row[0]
+
+
+def inspect_origin(postgres, query, database, profile):
+    oid = physical_origin(postgres, database)
+    rows = query(PROFILE_ROWS)
+    require(type(rows) is bytes and 0 < len(rows) <= 24 * 1024 and rows.isascii(),
+            'unbounded or invalid pre-upgrade plugin projection')
+    # Use the unchanged closed-profile check on that exact projection. Public
+    # package names/flags are compared in memory, not dumped into CI.
+    def profile_read(statement):
+        require(statement == PROFILE_ROWS, 'unexpected profile query')
+        return rows
+    model.check_profile(profile_read, profile)
+    doc = proof.sessions.document(query(CONTROL_ROWS), 4096)
+    require(type(doc) is dict and doc.keys() ==
+            {'db', 'keys', 'denials', 'issuerRoles', 'issuerUsers', 'enabledWorkflows', 'visibleCount', 'sites'}
+            and doc['db'] == database and proof.sites.exact(
+                [doc[n] for n in ('keys', 'denials', 'issuerRoles', 'issuerUsers', 'enabledWorkflows', 'visibleCount')],
+                [0, 0, 2, 0, 0, 1]), 'pre-upgrade role, key-free inventory, or quiet site controls differ')
+    sites = doc['sites']
+    require(type(sites) is list and len(sites) == 2 and all(type(row) is list and len(row) == 3
+            and type(row[0]) is str and proof.sites.identity(row[0]) == row[0] for row in sites)
+            and sites[0][0] != sites[1][0]
+            and proof.sites.exact([row[1:] for row in sites], [['closed', False], ['internal', True]])
+            and physical_origin(postgres, database) == oid, 'pre-upgrade isolated exact site anchors differ')
+    return Origin(oid, rows, tuple(tuple(row) for row in sites))
+
+
+def matching_preparation(source, clone):
+    require(type(source) is Origin and type(clone) is Origin and source.oid != clone.oid
+            and source.profile == clone.profile and source.sites == clone.sites,
+            'owned pre-upgrade rotation clone does not match its primary synthetic source')
+
+
+@contextmanager
+def prepare(root):
+    """Pin a separate, stopped, key-free clone before any lifecycle upgrade."""
     require(owned(root), 'not the stopped owned hosted fixture')
-    source = root / 'app'
+    profile = model.load_module('key_preupgrade_profile', 'configure-plugins.py')
+    postgres = lambda statement: native.query('postgres', statement)
+    before = inspect_origin(postgres, lambda sql: native.query(PRIMARY_TEMPLATE, sql), PRIMARY_TEMPLATE, profile)
+    nonce = secrets.token_hex(8)
+    database = 'otkrytie_ci_key_' + nonce
+    unit = 'otkrytie-key-ci-' + nonce + '.service'
+    workspace = isolated.private_gateway_directory(Path(tempfile.mkdtemp(
+        prefix='otkrytie-key-ci-' + nonce + '-', dir=staging_root(root))))
+    info = workspace.stat()
+    plan = Prepared(root, workspace, (info.st_dev, info.st_ino), database, unit, before)
+    try:
+        native.postgres('createdb', *DB_ARGS, '-T', PRIMARY_TEMPLATE, '-O', PG_ROLE, database)
+        plan.created = True
+        pg = lambda statement: native.query(database, statement)
+        pg(quiet_db_commands(database))
+        require(pg(PRELOAD_SQL) == b't', 'unexpected PostgreSQL preload setting')
+        plan.admitted = inspect_origin(postgres, pg, database, profile)
+        matching_preparation(before, plan.admitted)
+        print('SEC API key rotation: independent pre-upgrade synthetic clone pinned, key-free and stopped', flush=True)
+        yield plan
+    finally:
+        finish(workspace, plan.identity, unit, database, created=plan.created, launch_attempted=plan.launch_attempted,
+               launch_acknowledged=plan.launch_acknowledged)
+        require(inspect_origin(postgres, lambda sql: native.query(PRIMARY_TEMPLATE, sql),
+                               PRIMARY_TEMPLATE, profile) == before, 'stopped primary pre-upgrade source changed')
+    print('SEC API key rotation: quiet sinks, stopped unit/listeners and drained backends; key database discarded without archive',
+          flush=True)
+
+
+def verify(root, names, plan):
+    """Run only on that pre-upgrade clone, after the other restore gates."""
+    require(owned(root) and type(plan) is Prepared and plan.root == root and plan.created and not plan.entered
+            and plan.admitted is not None, 'missing closed pre-upgrade key fixture provenance')
+    plan.entered = True
+    database, unit, workspace = plan.database, plan.unit, plan.workspace
+    nonce = UNIT.fullmatch(unit)
+    require(nonce and database == 'otkrytie_ci_key_' + nonce[1]
+            and workspace.name.startswith('otkrytie-key-ci-' + nonce[1] + '-')
+            and isolated.private_gateway_directory(workspace) == workspace,
+            'prepared key fixture identity differs')
+    info = workspace.stat()
+    require((info.st_dev, info.st_ino) == plan.identity, 'prepared key workspace was replaced')
+    pg = lambda statement: native.query(database, statement)
+    postgres = lambda statement: native.query('postgres', statement)
+    profile = model.load_module('key_recheck_profile', 'configure-plugins.py')
+    primary_now = inspect_origin(postgres, lambda sql: native.query(PRIMARY_TEMPLATE, sql), PRIMARY_TEMPLATE, profile)
+    clone_now = inspect_origin(postgres, pg, database, profile)
+    matching_preparation(primary_now, clone_now)
+    require(primary_now == plan.source and clone_now == plan.admitted and pg(PRELOAD_SQL) == b't',
+            'source or held pre-upgrade rotation clone changed; no launch')
+    print('SEC API key rotation: exact pre-upgrade source/profile still pinned after separate lifecycle gates', flush=True)
+    # Do not stage the post-upgrade copy of the app either.
+    source = root.parent / 'app'
     native.assert_pinned_package(source / 'node_modules/@nocobase/plugin-api-keys', 'plugin-api-keys')
     node = Path(shutil.which('node') or '/dev/null').resolve(strict=True)
     require(node.is_file() and node.stat().st_size == isolated.runtime_pin.NODE_LEN, 'native runtime not pinned')
@@ -303,17 +442,6 @@ def verify(root, names):
     require(login[0] == 'School_ci' and type(password) is str and re.fullmatch(r'[0-9a-f]{48,128}', password)
             and type(login[1]) is str and proof.HOSTED_PASSWORD.fullmatch(login[1]),
             'unexpected synthetic fixture credentials')
-    nonce = secrets.token_hex(8)
-    database = 'otkrytie_ci_key_' + nonce
-    unit = 'otkrytie-key-ci-' + nonce + '.service'
-    pg = lambda statement: native.query(database, statement)
-    require(native.query('postgres', f"SELECT count(*) FROM pg_stat_activity WHERE datname='{TEMPLATE}'") == b'0',
-            'template is not a stopped isolated synthetic DB')
-    workspace = isolated.private_gateway_directory(Path(tempfile.mkdtemp(
-        prefix='otkrytie-key-ci-' + nonce + '-', dir=staging_root(root))))
-    workspace_info = workspace.stat()
-    identity = (workspace_info.st_dev, workspace_info.st_ino)
-    created = launch_attempted = launch_acknowledged = False
     try:
         private = workspace / 'live'
         private.mkdir(mode=0o700)
@@ -324,14 +452,9 @@ def verify(root, names):
         (private / 'storage/tmp').mkdir(mode=0o700)
         (private / 'storage/logs').mkdir(mode=0o700)
         bootstrap.write_runtime(private / 'runtime.env', bootstrap.runtime_values(database, PG_ROLE, APP_PORT, password, login[0]))
-        native.postgres('createdb', *DB_ARGS, '-T', TEMPLATE, '-O', PG_ROLE, database)
-        created = True
-        pg(quiet_db_commands(database))
-        require(pg(PRELOAD_SQL) == b't', 'unexpected PostgreSQL preload setting')
-        model.check_profile(pg, model.load_module('key_quiet_profile', 'configure-plugins.py'))
-        launch_attempted = True
+        plan.launch_attempted = True
         launch(private, app, node, unit)
-        launch_acknowledged = True
+        plan.launch_acknowledged = True
         try:
             native.run([sys.executable, str(HERE / 'api-readiness.py'), '--port', str(APP_PORT), '--wait', '70'],
                        timeout=85)
@@ -365,8 +488,5 @@ def verify(root, names):
             observable_start(opener, private)
             proof.exercise(opener, pg, database, names, login, guard)
     finally:
-        finish(workspace, identity, unit, database, created=created, launch_attempted=launch_attempted,
-               launch_acknowledged=launch_acknowledged)
         require(native.shared_source_state(source) == source_before, 'shared stock runtime changed')
-    print('SEC API key rotation: quiet sinks, stopped unit/listeners and drained backends; key database discarded without archive',
-          flush=True)
+    print('SEC API key rotation: native evidence complete; shutdown and owned cleanup remain mandatory', flush=True)
