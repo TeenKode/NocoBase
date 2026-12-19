@@ -218,6 +218,9 @@ done
 # Exercise the official in-place migration command while the app is stopped.
 # This is a same-version rehearsal; cross-version migrations remain unproven.
 [[ -z "$(ss -H -ltn 'sport = :13000')" ]]
+# Two independent native scheduled-backup lanes, before any stock upgrade and
+# before later workbook/key fixtures. Nothing is started on the primary or restored databases.
+python3 -B "$source_dir/scheduled_backup_runtime_ci.py" "$work"
 before_contract=$(sha256sum package.json yarn.lock)
 node -e 'for (const name of ["@nocobase/cli-v1","@nocobase/cli"]) { if (require(name+"/package.json").version !== "2.2.53") process.exit(1); }'
 # Do not expose the application while upstream upgrade can reactivate excluded
