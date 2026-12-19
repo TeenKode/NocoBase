@@ -82,6 +82,7 @@ jobs:
           python3 v2/test-update-auth.py
           python3 v2/test-password-session-ci.py
           python3 v2/test-catalog-role-retirement-ci.py
+          python3 v2/test-api-key-rotation-ci.py
           python3 v2/test-update-broker.py
           python3 v2/test-inactive-bundle-inventory.py
           python3 v2/test-broker-signed-fixture.py

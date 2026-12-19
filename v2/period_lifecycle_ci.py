@@ -1,4 +1,5 @@
 """CI-only lifecycle of native PostgreSQL period checks across NocoBase upgrade."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -98,7 +99,8 @@ def main(work):
         os.fchmod(stream.fileno(), 0o600)
         stream.write(runtime_for_lifecycle((work / 'runtime.env').read_text(), native.clone_runtime))
     native.run(['sudo', '-u', 'postgres', 'createdb', '-T', SOURCE_DB, '-O', SOURCE_DB, TARGET_DB])
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(native.run, ['sudo', '-u', 'postgres', 'dropdb', TARGET_DB])
         target = lambda sql, expected=None: pg(TARGET_DB, sql, expected=expected)
         if table_snapshot(target) != before:
             raise ValueError('Lifecycle clone data differs')
@@ -122,6 +124,10 @@ def main(work):
             native.cli(root, 'upgrade', '--skip-code-update')
             check_report()
 
+        import api_key_rotation_runtime_ci
+        # Prepare only the separate stopped, pre-upgrade clone here; no
+        # process or keys. All older lifecycle/restore work remains below.
+        key_plan = cleanup.enter_context(api_key_rotation_runtime_ci.prepare(root))
         verify_lifecycle(target, upgrade, reapply=reapply)
         target(school_integrity_sql(ci_role=True))
         check_report()
@@ -145,8 +151,13 @@ def main(work):
             raise ValueError('Lifecycle experiment changed source data')
         if model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school:
             raise ValueError('Lifecycle experiment changed source school records')
-    finally:
-        native.run(['sudo', '-u', 'postgres', 'dropdb', TARGET_DB])
+        # Run only after the last archive and its readbacks. The guard starts
+        # its own quiet app on a second owned database; neither source is live.
+        template_school = model_reapply.snapshot(target, names)
+        api_key_rotation_runtime_ci.verify(root, names, key_plan)
+        if (model_reapply.snapshot(target, names) != template_school
+                or model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school):
+            raise ValueError('Disposable key rehearsal changed its stopped sources')
 
 
 if __name__ == '__main__':
