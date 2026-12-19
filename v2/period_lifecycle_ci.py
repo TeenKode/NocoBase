@@ -145,6 +145,14 @@ def main(work):
             raise ValueError('Lifecycle experiment changed source data')
         if model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school:
             raise ValueError('Lifecycle experiment changed source school records')
+        # Run only after the last archive and its readbacks. The guard starts
+        # its own quiet app on a second owned database; neither source is live.
+        import api_key_rotation_runtime_ci
+        template_school = model_reapply.snapshot(target, names)
+        api_key_rotation_runtime_ci.verify(root, names)
+        if (model_reapply.snapshot(target, names) != template_school
+                or model_reapply.snapshot(lambda sql: pg(SOURCE_DB, sql), names) != source_school):
+            raise ValueError('Disposable key rehearsal changed its stopped sources')
     finally:
         native.run(['sudo', '-u', 'postgres', 'dropdb', TARGET_DB])
 
