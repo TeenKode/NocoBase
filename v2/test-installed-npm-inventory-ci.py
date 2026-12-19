@@ -2,9 +2,12 @@
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -92,6 +95,26 @@ class Diagnostics(unittest.TestCase):
             listener.assert_not_called()
             verify.assert_not_called()
 
+    def test_setup_occurs_only_after_idle_listener_and_before_existing_verify(self):
+        main = witness.main
+        work = Path('/opt/otkrytie-v2-ci.Ab123Z')
+        calls = []
+        with patch.object(witness.sys, 'argv', ['witness', str(work)]), \
+                patch.dict(witness.os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
+                patch.object(witness.os, 'geteuid', return_value=1234), \
+                patch.object(witness.Path, 'resolve', return_value=work), \
+                patch.object(witness.Path, 'stat', return_value=SimpleNamespace(st_mode=0o700, st_uid=1234)), \
+                patch.object(witness.Path, 'cwd', return_value=work / 'app'), \
+                patch.object(witness, 'prepare_generated_root_inputs', side_effect=lambda x: calls.append(('setup', x))), \
+                patch.object(witness, 'verify', side_effect=lambda x, y: calls.append(('verify', x, y))):
+            with patch.object(witness, 'pre_listener', side_effect=witness.StageRefused(witness.Fault.LISTENER_PRESENT)):
+                self.expect(main, witness.Fault.LISTENER_PRESENT)
+            self.assertEqual(calls, [])
+            with patch.object(witness, 'pre_listener', side_effect=lambda: calls.append(('idle',))), \
+                    redirect_stdout(StringIO()):
+                main()
+            self.assertEqual(calls, [('idle',), ('setup', work), ('verify', work / 'app', work)])
+
     def test_raw_os_error_and_nested_stage_never_appear(self):
         def nested():
             with witness.stage(witness.Fault.PRIVATE_OUTPUT_LIFECYCLE):
@@ -143,6 +166,183 @@ class Diagnostics(unittest.TestCase):
                     patch.object(witness.subprocess, 'run', return_value=result(1, b'', CANARY.encode())):
                 self.expect(lambda: witness.verify(source, destination), witness.Fault.INVENTORY_RESPONSE)
             self.assertEqual(list(destination.iterdir()), [])
+
+
+class GeneratedRootInputCustody(unittest.TestCase):
+    expect = Diagnostics.expect
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name).resolve()
+        self.app = self.workspace / 'app'
+        self.app.mkdir(mode=0o700)
+        self.pins = {}
+        for name in ('package.json', 'yarn.lock'):
+            observed = witness.ROOT / 'v2' / 'dependencies' / name
+            target = self.app / name
+            target.write_bytes(observed.read_bytes())
+            target.chmod(0o600)
+            self.pins[name] = target
+        self.other = self.app / 'unrelated'
+        self.other.write_bytes(CANARY.encode())
+        self.other.chmod(0o666)
+
+    def stamp(self, path):
+        return witness.entry_stamp(path.lstat())
+
+    def modes(self):
+        return {name: stat.S_IMODE(file.stat().st_mode) for name, file in self.pins.items()}
+
+    def digest(self):
+        return {name: witness.sha(file.read_bytes()) for name, file in self.pins.items()}
+
+    def prepare(self):
+        witness.prepare_generated_root_inputs(self.workspace)
+
+    def refuse_without_chmod(self):
+        with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            chmod.assert_not_called()
+
+    def test_each_root_input_tightens_only_unsafe_write_bits(self):
+        baseline = self.digest()
+        other = self.stamp(self.other)
+        for name in self.pins:
+            with self.subTest(name=name):
+                for pin in self.pins.values():
+                    pin.chmod(0o640)
+                self.pins[name].chmod(0o666)
+                initial = {p: witness.entry_identity(x.stat()) for p, x in self.pins.items()}
+                safe_other = {p: self.stamp(x) for p, x in self.pins.items() if p != name}
+                with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+                    self.prepare()
+                    self.assertEqual(chmod.call_count, 1)
+                    self.assertEqual(chmod.call_args.args[1], 0o644)
+                self.assertEqual(self.digest(), witness.PINS)
+                self.assertEqual(self.digest(), baseline)
+                self.assertEqual(self.modes()[name], 0o644)
+                self.assertEqual({p: self.stamp(x) for p, x in self.pins.items() if p != name}, safe_other)
+                self.assertEqual({p: witness.entry_identity(x.stat()) for p, x in self.pins.items()}, initial)
+                self.assertEqual(self.stamp(self.other), other)
+
+    def test_already_safe_is_no_fchmod_and_keeps_full_stamps(self):
+        self.pins['package.json'].chmod(0o444)
+        self.pins['yarn.lock'].chmod(0o640)
+        before = {p: self.stamp(x) for p, x in self.pins.items()}
+        with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
+            self.prepare()
+            chmod.assert_not_called()
+        self.assertEqual({p: self.stamp(x) for p, x in self.pins.items()}, before)
+        self.assertEqual(self.digest(), witness.PINS)
+
+    def test_invalid_second_pin_leaves_first_mode_bytes_and_inode_unchanged(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        before = self.stamp(first)
+        second.write_bytes(second.read_bytes() + bytes([10]))
+        self.refuse_without_chmod()
+        self.assertEqual(self.stamp(first), before)
+        self.assertEqual(witness.sha(first.read_bytes()), witness.PINS['package.json'])
+
+    def test_hardlink_symlink_fifo_and_directory_refuse_before_either_fchmod(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        data = second.read_bytes()
+        initial = self.stamp(first)
+        external = self.workspace / CANARY
+        external.write_bytes(data)
+        outside = self.stamp(external)
+        for shape in ('symlink', 'hardlink', 'fifo', 'directory'):
+            with self.subTest(shape=shape):
+                second.unlink()
+                if shape == 'symlink':
+                    second.symlink_to(external)
+                elif shape == 'hardlink':
+                    os.link(external, second)
+                elif shape == 'fifo':
+                    os.mkfifo(second)
+                else:
+                    second.mkdir()
+                self.refuse_without_chmod()
+                self.assertEqual(self.stamp(first), initial)
+                if shape == 'directory':
+                    second.rmdir()
+                else:
+                    second.unlink()
+                second.write_bytes(data)
+        self.assertEqual(self.stamp(external)[1], outside[1])
+        self.assertEqual(external.read_bytes(), data)
+
+    def test_foreign_owner_device_or_executable_flag_refuses_before_writes(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        initial = self.stamp(first)
+        expected = second.stat()
+        inspect = os.fstat
+
+        def fstat(fd, field, val):
+            actual = inspect(fd)
+            if actual.st_ino != expected.st_ino or not stat.S_ISREG(actual.st_mode):
+                return actual
+            fields = ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mode', 'st_mtime_ns', 'st_ctime_ns')
+            sample = {entry: getattr(actual, entry) for entry in fields}
+            sample[field] = val
+            return SimpleNamespace(**sample)
+
+        for field, changed in (('st_dev', expected.st_dev + 1), ('st_uid', expected.st_uid + 1)):
+            with self.subTest(field=field), patch.object(witness.os, 'fstat', side_effect=lambda fd: fstat(fd, field, changed)):
+                self.refuse_without_chmod()
+        second.chmod(0o744)
+        self.refuse_without_chmod()
+        self.assertEqual(self.stamp(first), initial)
+
+    def test_descriptor_chmod_cannot_modify_a_replacement_path(self):
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        second_before = self.stamp(second)
+        saved = self.app / 'original-reviewed'
+        real_chmod = os.fchmod
+
+        def replace_at_first_chmod(descriptor, mode):
+            first.rename(saved)
+            first.write_bytes(saved.read_bytes())
+            first.chmod(0o666)
+            real_chmod(descriptor, mode)
+
+        with patch.object(witness.os, 'fchmod', side_effect=replace_at_first_chmod) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.assertEqual(chmod.call_count, 1)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o666)
+        self.assertNotEqual(first.stat().st_ino, saved.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o644)
+        self.assertEqual(self.stamp(second), second_before)
+
+    def test_second_fchmod_failure_stops_without_restoring_unsafe_bits(self):
+        for file in self.pins.values():
+            file.chmod(0o664)
+        last = self.pins['yarn.lock'].stat().st_ino
+        real_chmod = os.fchmod
+
+        def fail_second(descriptor, mode):
+            if os.fstat(descriptor).st_ino == last:
+                raise PermissionError(CANARY)
+            real_chmod(descriptor, mode)
+
+        with patch.object(witness.os, 'fchmod', side_effect=fail_second) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.assertEqual(chmod.call_count, 2)
+        self.assertEqual(self.modes(), {'package.json': 0o644, 'yarn.lock': 0o664})
+        self.assertEqual(self.digest(), witness.PINS)
+
+    def test_application_directory_alias_or_writable_boundary_refuses(self):
+        location = self.workspace / 'other-app'
+        self.app.rename(location)
+        self.app.symlink_to(location, target_is_directory=True)
+        self.refuse_without_chmod()
+        self.app.unlink()
+        location.rename(self.app)
+        self.app.chmod(0o770)
+        self.refuse_without_chmod()
 
 
 if __name__ == '__main__':

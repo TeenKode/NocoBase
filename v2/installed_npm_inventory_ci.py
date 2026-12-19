@@ -1,6 +1,6 @@
 """Independent physical witness for the private, read-only installed npm command."""
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from enum import Enum
 import hashlib
 import json
@@ -32,6 +32,7 @@ class Fault(Enum):
     PRIVATE_WORKDIR = 'private-workdir'
     LISTENER_QUERY = 'listener-query'
     LISTENER_PRESENT = 'listener-present'
+    ROOT_INPUT_SETUP = 'root-input-setup'
     FIXTURE_PATHS = 'fixture-paths'
     PHYSICAL_FIND = 'physical-find'
     PHYSICAL_LAYOUT = 'physical-layout'
@@ -382,6 +383,92 @@ def verify(app, staging):
           f'locations, two identical private files and unchanged input; SHA256 {digest}', flush=True)
 
 
+ROOT_SOURCE_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+ROOT_SOURCE_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+ROOT_SOURCE_LIMIT = 4 * 1024**2
+
+
+def entry_identity(info):
+    # fchmod may change mode and ctime, but none of these fields.
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns)
+
+
+def entry_stamp(info):
+    return entry_identity(info), info.st_mode, info.st_ctime_ns
+
+
+def verified_input(app, name, descriptor, uid, device, digest):
+    info = os.fstat(descriptor)
+    mode = stat.S_IMODE(info.st_mode)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_dev == device
+            and info.st_nlink == 1 and 0 < info.st_size <= ROOT_SOURCE_LIMIT and bool(mode & 0o400)
+            and not mode & 0o7111, 'generated root file is not an owned regular review input')
+    with os.fdopen(descriptor, 'rb', closefd=False) as file:
+        file.seek(0)
+        raw = file.read(ROOT_SOURCE_LIMIT + 1)
+    stamp = entry_stamp(info)
+    require(len(raw) == info.st_size and sha(raw) == digest
+            and entry_stamp(os.fstat(descriptor)) == stamp
+            and entry_stamp(os.stat(name, dir_fd=app, follow_symlinks=False)) == stamp,
+            'generated root file failed reviewed bytes or descriptor binding')
+    return info
+
+
+def prepare_generated_root_inputs(work):
+    """CI setup only; called after the hosted, private-workdir and idle-listener gates."""
+    with stage(Fault.ROOT_INPUT_SETUP), ExitStack() as descriptors:
+        uid = os.geteuid()
+        require(uid != 0 and work.is_absolute() and work.resolve(strict=True) == work
+                and PINS.keys() == {'package.json', 'yarn.lock'}, 'unapproved generated input boundary')
+        outer = os.open(work, ROOT_SOURCE_DIR)
+        descriptors.callback(os.close, outer)
+        top = os.fstat(outer)
+        require(top.st_uid == uid and stat.S_IMODE(top.st_mode) == 0o700, 'fixture staging not owned and private')
+        app = os.open('app', ROOT_SOURCE_DIR, dir_fd=outer)
+        descriptors.callback(os.close, app)
+        root = os.fstat(app)
+        require(root.st_uid == uid and root.st_dev == top.st_dev
+                and not stat.S_IMODE(root.st_mode) & 0o022, 'generated app directory custody differs')
+
+        def check_parents():
+            require(entry_stamp(os.fstat(outer)) == entry_stamp(os.stat(work, follow_symlinks=False)) == entry_stamp(top)
+                    and entry_stamp(os.fstat(app)) == entry_stamp(os.stat('app', dir_fd=outer, follow_symlinks=False))
+                    == entry_stamp(root), 'generated fixture directory binding changed')
+
+        files = []
+        for leaf, digest in PINS.items():
+            fd = os.open(leaf, ROOT_SOURCE_FILE, dir_fd=app)
+            descriptors.callback(os.close, fd)
+            initial = verified_input(app, leaf, fd, uid, root.st_dev, digest)
+            target = stat.S_IMODE(initial.st_mode) & ~0o022
+            files.append((leaf, digest, fd, initial, target))
+
+        # Both exact pins and descriptions are admitted before any chmod.
+        # Never normalize arbitrary paths, follow a name at chmod, or add
+        # permissions. Already acceptable mode bits are left alone.
+        check_parents()
+        for leaf, _, fd, initial, _ in files:
+            require(entry_stamp(os.fstat(fd)) == entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False))
+                    == entry_stamp(initial), 'generated root file changed before mode tightening')
+        checked = []
+        for leaf, digest, fd, initial, target in files:
+            check_parents()
+            require(entry_stamp(os.fstat(fd)) == entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False))
+                    == entry_stamp(initial), 'generated root file changed before descriptor chmod')
+            needs_change = stat.S_IMODE(initial.st_mode) != target
+            if needs_change:
+                os.fchmod(fd, target)
+            after = verified_input(app, leaf, fd, uid, root.st_dev, digest)
+            require(entry_identity(after) == entry_identity(initial) and stat.S_IMODE(after.st_mode) == target
+                    and (needs_change or entry_stamp(after) == entry_stamp(initial)),
+                    'generated root pin metadata changed beyond the exact mode tightening')
+            checked.append((leaf, digest, fd, entry_stamp(after)))
+        for leaf, digest, fd, expected in checked:
+            final = verified_input(app, leaf, fd, uid, root.st_dev, digest)
+            require(entry_stamp(final) == expected, 'generated root pin changed after private mode verification')
+        check_parents()
+
+
 def pre_listener():
     with stage(Fault.LISTENER_QUERY):
         listener = subprocess.run(['/usr/bin/ss', '-H', '-ltn', 'sport = :13000'], env=FIXED_ENV,
@@ -403,6 +490,8 @@ def main():
                 and stat.S_IMODE(work.stat().st_mode) == 0o700 and work.stat().st_uid == os.geteuid()
                 and Path.cwd() == work / 'app', 'wrong dedicated pre-listener work directory')
     pre_listener()
+    prepare_generated_root_inputs(work)
+    print('Installed npm witness: verified disposable generated root input custody; exact bytes unchanged', flush=True)
     verify(work / 'app', work)
 
 
