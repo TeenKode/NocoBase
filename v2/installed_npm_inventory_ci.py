@@ -1,5 +1,7 @@
 """Independent physical witness for the private, read-only installed npm command."""
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from enum import Enum
 import hashlib
 import json
 import os
@@ -23,6 +25,100 @@ PINS = {
     'yarn.lock': 'b64b58f57a0cb841b7ed19bd33da73dc5b1f1c04a9c2646750a5f5bfe8f83c2a',
 }
 FIXED_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+
+
+class Fault(Enum):
+    HOSTED_CONTEXT = 'hosted-context'
+    PRIVATE_WORKDIR = 'private-workdir'
+    LISTENER_QUERY = 'listener-query'
+    LISTENER_PRESENT = 'listener-present'
+    FIXTURE_PATHS = 'fixture-paths'
+    PHYSICAL_FIND = 'physical-find'
+    PHYSICAL_LAYOUT = 'physical-layout'
+    PHYSICAL_MANIFEST = 'physical-manifest'
+    CENSUS_SLOT_COUNT = 'census-slot-count'
+    CENSUS_ORDINARY_COUNT = 'census-ordinary-count'
+    CENSUS_BUNDLED_COUNT = 'census-bundled-count'
+    CENSUS_COMPONENT_COUNT = 'census-component-count'
+    CENSUS_FIXED_CONTROLS = 'census-fixed-controls'
+    ARTIFACT_PINS = 'artifact-pins'
+    LOCK_ONLY_CONTROL = 'lock-only-control'
+    PRIVATE_OUTPUT_LIFECYCLE = 'private-output-lifecycle'
+    INVENTORY_EXECUTION = 'inventory-execution'
+    INVENTORY_RESPONSE = 'inventory-response'
+    CLI_LAYOUT_REFUSAL = 'cli-layout-refusal'
+    CLI_MANIFEST_REFUSAL = 'cli-manifest-refusal'
+    CLI_PIN_REFUSAL = 'cli-pin-refusal'
+    CLI_IDENTITY_REFUSAL = 'cli-identity-refusal'
+    CLI_BOUNDS_REFUSAL = 'cli-bounds-refusal'
+    CLI_CHANGED_INPUT = 'cli-changed-input'
+    CLI_PRIVATE_OUTPUT = 'cli-private-output'
+    OUTPUT_FILE = 'output-file'
+    OUTPUT_PROJECTION = 'output-projection'
+    REPEATABILITY = 'repeatability'
+    PATH_IDENTITY = 'path-identity'
+    SOURCE_STABILITY = 'source-stability'
+    INTERNAL = 'internal'
+
+
+# Not a regex or format string fed with process output. Only exact fixed
+# child errors defined by the pinned product map to predefined categories.
+# Any extension or suffix remains indistinguishable from generic failure.
+CHILD_FAULTS = {
+    b'Installed npm inventory: ' + reason + b'\n': code
+    for code, reasons in (
+        (Fault.CLI_LAYOUT_REFUSAL, (
+            b'untrusted_installed_layout', b'unsafe_installed_directory', b'missing_installed_directory',
+            b'aliased_installed_directory', b'unsafe_installed_metadata', b'aliased_absolute_directory')),
+        (Fault.CLI_MANIFEST_REFUSAL, (
+            b'missing_or_unsafe_package_manifest', b'duplicate_manifest_field', b'invalid_manifest_json',
+            b'conflicting_installed_declaration')),
+        (Fault.CLI_PIN_REFUSAL, (
+            b'missing_or_unsafe_artifact_input', b'installed_artifact_pin_drift', b'invalid_reviewed_pin',
+            b'invalid_reviewed_lock', b'wrong_platform_pin', b'installed_lock_identity_drift',
+            b'direct_dependency_pin_drift', b'required_direct_package_missing')),
+        (Fault.CLI_IDENTITY_REFUSAL, (
+            b'installed_package_identity_drift', b'invalid_npm_package_slot', b'invalid_npm_scope',
+            b'empty_npm_scope', b'native_app_component_missing')),
+        (Fault.CLI_BOUNDS_REFUSAL, (
+            b'directory_path_bound', b'installed_tree_entry_bound', b'installed_manifest_byte_bound',
+            b'installed_nesting_bound', b'manifest_structure_bound', b'inventory_output_bound')),
+        (Fault.CLI_CHANGED_INPUT, (
+            b'input_changed_during_read', b'input_changed_during_scan', b'input_or_output_boundary_changed')),
+        (Fault.CLI_PRIVATE_OUTPUT, (
+            b'private_output_outside_app_required', b'output_exists', b'output_published_sync_uncertain',
+            b'output_write_failed')),
+    )
+    for reason in reasons
+}
+
+EXPECTED_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
+                   ImportError, SyntaxError, subprocess.SubprocessError)
+
+
+class StageRefused(ValueError):
+    def __init__(self, code: Fault):
+        # A typed code is the only content stored for the public diagnostic.
+        super().__init__(code.value)
+        self.code = code
+
+
+@contextmanager
+def stage(code):
+    try:
+        yield
+    except StageRefused:
+        raise
+    except EXPECTED_ERRORS:
+        raise StageRefused(code) from None
+
+
+def child_response(result):
+    if result.returncode == 0 and result.stderr == b'' and 0 < len(result.stdout) <= 512:
+        return
+    code = (CHILD_FAULTS.get(result.stderr, Fault.INVENTORY_RESPONSE)
+            if result.returncode == 1 and result.stdout == b'' else Fault.INVENTORY_RESPONSE)
+    raise StageRefused(code)
 
 
 def require(value, reason):
@@ -111,20 +207,24 @@ def location(parts):
 
 def independent(app):
     files, counts, declarations = {}, Counter(), defaultdict(set)
-    for discovered in bounded_find(app / 'node_modules'):
-        parts = discovered.relative_to(app).parts
-        if not package_slot(parts):
-            continue
-        raw = read(discovered, 256 * 1024)
-        metadata = unique(raw)
-        identity = (metadata.get('name'), metadata.get('version'))
-        require(all(type(e) is str for e in identity) and parts not in files, 'independent physical manifest differs')
-        kind = location(parts)
-        files[parts] = identity, kind, sha(raw)
-        counts[identity, kind] += 1
-        declarations[identity].add(json.dumps({k: metadata[k] for k in ('license', 'licenses') if k in metadata},
-                                             sort_keys=True, ensure_ascii=True))
-    require(all(len(items) == 1 for items in declarations.values()), 'independent declared-license conflict')
+    with stage(Fault.PHYSICAL_FIND):
+        discovered_files = bounded_find(app / 'node_modules')
+    with stage(Fault.PHYSICAL_MANIFEST):
+        for discovered in discovered_files:
+            parts = discovered.relative_to(app).parts
+            if not package_slot(parts):
+                continue
+            raw = read(discovered, 256 * 1024)
+            metadata = unique(raw)
+            identity = (metadata.get('name'), metadata.get('version'))
+            require(all(type(e) is str for e in identity) and parts not in files, 'independent physical manifest differs')
+            with stage(Fault.PHYSICAL_LAYOUT):
+                kind = location(parts)
+            files[parts] = identity, kind, sha(raw)
+            counts[identity, kind] += 1
+            declarations[identity].add(json.dumps({k: metadata[k] for k in ('license', 'licenses') if k in metadata},
+                                                 sort_keys=True, ensure_ascii=True))
+        require(all(len(items) == 1 for items in declarations.values()), 'independent declared-license conflict')
     return files, counts, declarations
 
 
@@ -181,78 +281,120 @@ def check_bom(raw, counts, declarations):
     return review
 
 
+def exact_census(before, counts, declarations):
+    actual = (len(before), sum(n for (_, dist), n in counts.items() if not dist),
+              sum(n for (_, dist), n in counts.items() if dist), len(declarations))
+    faults = (Fault.CENSUS_SLOT_COUNT, Fault.CENSUS_ORDINARY_COUNT,
+              Fault.CENSUS_BUNDLED_COUNT, Fault.CENSUS_COMPONENT_COUNT)
+    for observed, expected, code in zip(actual, EXPECTED, faults, strict=True):
+        if observed != expected:
+            raise StageRefused(code)
+    with stage(Fault.CENSUS_FIXED_CONTROLS):
+        require(counts[ROOT_APP, False] == 1 and counts[('exceljs', '4.4.0'), True] == 2
+                and counts[('xlsx', '0.20.3'), False] == counts[('xlsx', '0.20.3'), True] == 1
+                and {'7.6.0', '7.7.1', '7.8.6'} == {v for n, v in declarations if n == 'semver'}
+                and sum(not counts[identity, False] for identity in declarations) == 97,
+                'nested, repeated, vendor-only or actual stock app controls differ')
+
+
 def verify(app, staging):
-    require(app.is_absolute() and app.resolve(strict=True) == app and app.name == 'app'
-            and staging.is_absolute() and staging.resolve(strict=True) == staging
-            and not staging.is_relative_to(app), 'wrong approved local fixture boundary')
+    with stage(Fault.FIXTURE_PATHS):
+        require(app.is_absolute() and app.resolve(strict=True) == app and app.name == 'app'
+                and staging.is_absolute() and staging.resolve(strict=True) == staging
+                and not staging.is_relative_to(app), 'wrong approved local fixture boundary')
     before, counts, declarations = independent(app)
-    require((len(before), sum(n for (_, dist), n in counts.items() if not dist),
-             sum(n for (_, dist), n in counts.items() if dist), len(declarations)) == EXPECTED,
-            'unexpected exact frozen package layout')
-    require(counts[ROOT_APP, False] == 1 and counts[('exceljs', '4.4.0'), True] == 2
-            and counts[('xlsx', '0.20.3'), False] == counts[('xlsx', '0.20.3'), True] == 1
-            and {'7.6.0', '7.7.1', '7.8.6'} == {v for n, v in declarations if n == 'semver'}
-            and sum(not counts[identity, False] for identity in declarations) == 97,
-            'nested, repeated, vendor-only or actual stock app controls differ')
-    for leaf, expected in PINS.items():
-        require(sha(read(app / leaf, 4 * 1024**2)) == expected, 'independent installed artifact pin drift')
-    lock = read(app / 'yarn.lock', 4 * 1024**2)
-    require(b'fsevents@' in lock and not any(n == 'fsevents' for n, _ in declarations),
-            'real lock-only Linux optional dependency witness missing')
-    with tempfile.TemporaryDirectory(prefix='installed-npm-ci-', dir=staging) as dest:
+    exact_census(before, counts, declarations)
+    with stage(Fault.ARTIFACT_PINS):
+        for leaf, expected in PINS.items():
+            require(sha(read(app / leaf, 4 * 1024**2)) == expected, 'independent installed artifact pin drift')
+    with stage(Fault.LOCK_ONLY_CONTROL):
+        lock = read(app / 'yarn.lock', 4 * 1024**2)
+        require(b'fsevents@' in lock and not any(n == 'fsevents' for n, _ in declarations),
+                'real lock-only Linux optional dependency witness missing')
+    with stage(Fault.PRIVATE_OUTPUT_LIFECYCLE), tempfile.TemporaryDirectory(prefix='installed-npm-ci-', dir=staging) as dest:
         out = Path(dest)
         blobs, summaries = [], []
         for name in ('one-private.cdx.json', 'second-private.cdx.json'):
             target = out / name
-            result = subprocess.run([sys.executable, '-I', '-B', str(COMMAND),
-                                     '--app', str(app), '--output', str(target)],
-                                    cwd=out, timeout=25, env=FIXED_ENV, capture_output=True, check=False)
-            require(result.returncode == 0 and result.stderr == b'' and 0 < len(result.stdout) <= 512,
-                    'invoked private inventory did not complete')
-            metadata = target.lstat()
-            require(metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o600,
-                    'private output ownership or mode differs')
-            blob = read(target, 4 * 1024**2)
-            review = check_bom(blob, counts, declarations)
-            blobs.append(blob)
-            summaries.append(unique(result.stdout))
-        require(blobs[0] == blobs[1]
-                and all(s == {'components': 967, 'installedCopies': 1086, 'bundledCopies': 190,
-                              'needsLicenseReview': review, 'bomSha256': sha(blobs[0])} for s in summaries),
-                'two independent CLI writes or their aggregate receipts differ')
+            with stage(Fault.INVENTORY_EXECUTION):
+                result = subprocess.run([sys.executable, '-I', '-B', str(COMMAND),
+                                         '--app', str(app), '--output', str(target)],
+                                        cwd=out, timeout=25, env=FIXED_ENV, capture_output=True, check=False)
+            child_response(result)
+            with stage(Fault.OUTPUT_FILE):
+                metadata = target.lstat()
+                require(metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o600,
+                        'private output ownership or mode differs')
+                blob = read(target, 4 * 1024**2)
+            with stage(Fault.OUTPUT_PROJECTION):
+                review = check_bom(blob, counts, declarations)
+                blobs.append(blob)
+                summaries.append(unique(result.stdout))
+        with stage(Fault.REPEATABILITY):
+            require(blobs[0] == blobs[1]
+                    and all(s == {'components': 967, 'installedCopies': 1086, 'bundledCopies': 190,
+                                  'needsLicenseReview': review, 'bomSha256': sha(blobs[0])} for s in summaries),
+                    'two independent CLI writes or their aggregate receipts differ')
         # Direct path identity comparison inside the private witness only, not an
         # output field. A count-balanced replacement or hidden omission is red.
         # This separate projection complements the file-based CLI comparison.
-        sys.path.insert(0, str(COMMAND.parent))
-        import installed_npm_inventory as scanner
-        with scanner.absolute_dir(app) as (fd, _):
-            pins = scanner.load_pin(fd)
-            located, opaque = scanner.Walk(fd, pins).scan()
-        located = {path: ((record.name, record.version), record.bundled) for path, record in located.items()}
-        require(opaque == 3 and located == {path: (identity, origin) for path, (identity, origin, _) in before.items()},
-                'scanner and independent physical path+identity inventories differ')
-        after, _, _ = independent(app)
-        require(before == after and all(sha(read(app / leaf, 4 * 1024**2)) == digest for leaf, digest in PINS.items()),
-                'private audit changed the frozen generated input')
-        print(f'SEC-04: 1086 real slots / 967 components / 190 bundled / 25 declaration reviews; exact independent '
-              f'locations, two identical private files and unchanged input; SHA256 {sha(blobs[0])}', flush=True)
+        with stage(Fault.PATH_IDENTITY):
+            sys.path.insert(0, str(COMMAND.parent))
+            import installed_npm_inventory as scanner
+            with scanner.absolute_dir(app) as (fd, _):
+                pins = scanner.load_pin(fd)
+                located, opaque = scanner.Walk(fd, pins).scan()
+            located = {path: ((record.name, record.version), record.bundled) for path, record in located.items()}
+            require(opaque == 3 and located == {path: (identity, origin) for path, (identity, origin, _) in before.items()},
+                    'scanner and independent physical path+identity inventories differ')
+        with stage(Fault.SOURCE_STABILITY):
+            after, _, _ = independent(app)
+            require(before == after and all(sha(read(app / leaf, 4 * 1024**2)) == digest for leaf, digest in PINS.items()),
+                    'private audit changed the frozen generated input')
+        digest = sha(blobs[0])
+    print(f'SEC-04: 1086 real slots / 967 components / 190 bundled / 25 declaration reviews; exact independent '
+          f'locations, two identical private files and unchanged input; SHA256 {digest}', flush=True)
+
+
+def pre_listener():
+    with stage(Fault.LISTENER_QUERY):
+        listener = subprocess.run(['/usr/bin/ss', '-H', '-ltn', 'sport = :13000'], env=FIXED_ENV,
+                                  capture_output=True, timeout=5, check=False)
+        # iproute2 may return zero despite a netlink error on stderr. Empty
+        # stdout then isn't an observation of an idle dedicated listener.
+        require(listener.returncode == 0 and listener.stderr == b'', 'listener inspection did not complete')
+    if listener.stdout:
+        raise StageRefused(Fault.LISTENER_PRESENT)
 
 
 def main():
-    require(len(sys.argv) == 2 and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'))
-            == ('true', 'github-hosted') and os.geteuid() != 0, 'dedicated hosted fixture only')
-    work = Path(sys.argv[1]).resolve(strict=True)
-    require(work.parent == Path('/opt') and re.fullmatch(r'otkrytie-v2-ci\.[A-Za-z0-9]{6}', work.name)
-            and stat.S_IMODE(work.stat().st_mode) == 0o700 and work.stat().st_uid == os.geteuid()
-            and Path.cwd() == work / 'app', 'wrong dedicated pre-listener work directory')
-    listener = subprocess.run(['/usr/bin/ss', '-H', '-ltn', 'sport = :13000'], env=FIXED_ENV,
-                              capture_output=True, timeout=5, check=False)
-    require(listener.returncode == 0 and not listener.stdout, 'application listener already started')
+    with stage(Fault.HOSTED_CONTEXT):
+        require(len(sys.argv) == 2 and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'))
+                == ('true', 'github-hosted') and os.geteuid() != 0, 'dedicated hosted fixture only')
+    with stage(Fault.PRIVATE_WORKDIR):
+        work = Path(sys.argv[1]).resolve(strict=True)
+        require(work.parent == Path('/opt') and re.fullmatch(r'otkrytie-v2-ci\.[A-Za-z0-9]{6}', work.name)
+                and stat.S_IMODE(work.stat().st_mode) == 0o700 and work.stat().st_uid == os.geteuid()
+                and Path.cwd() == work / 'app', 'wrong dedicated pre-listener work directory')
+    pre_listener()
     verify(work / 'app', work)
 
 
-if __name__ == '__main__':
+def exit_code():
     try:
         main()
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        sys.exit('Installed npm witness: scoped native pre-listener proof refused')
+    except StageRefused as error:
+        code = error.code
+    except EXPECTED_ERRORS:
+        code = Fault.INTERNAL
+    else:
+        return 0
+    # Never interpolate child stderr, exception messages, counts, or paths.
+    if not isinstance(code, Fault):
+        code = Fault.INTERNAL
+    print('Installed npm witness: scoped native pre-listener proof refused [' + code.value + ']', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(exit_code())

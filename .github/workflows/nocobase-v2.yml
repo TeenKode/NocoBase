@@ -75,6 +75,7 @@ jobs:
           python3 v2/test-dependency-footprint.py
           python3 v2/test-offline-mirror-inventory.py
           python3 -B scripts/test-installed-npm-inventory.py
+          python3 -B v2/test-installed-npm-inventory-ci.py
           python3 v2/test-universal-install.py
           python3 v2/test-bootstrap-app.py
           python3 v2/test-gateway.py
