@@ -166,6 +166,8 @@ def check():
     edu_graduation_batch_ci.exercise(native, root, reader, public)
     import edu_transfer_workflow_ci
     edu_transfer_workflow_ci.exercise(native, root, reader, public)
+    import hr_workload_change_ci
+    hr_workload_change_ci.exercise(native, root, reader, public)
     catalog_role_retirement_ci.exercise(native, root, user, password, reader, public, private,
                                         update_auth_reader=update_reader)
     print("Native school ACL passed: scope, fields, guest, export, mutation, sensitive collections and revocation")

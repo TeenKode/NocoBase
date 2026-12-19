@@ -311,6 +311,7 @@ def school_rehearsal(work, *, project_workbook):
     import edu_transfer_workflow_ci
     import hr_assignment_ci
     import hr_workload_ci
+    import hr_workload_change_ci
     import person_external_id_overlap_ci
     import pre_as_of_ci
     import pre_report_cell_ci
@@ -340,6 +341,7 @@ def school_rehearsal(work, *, project_workbook):
         edu_transfer_workflow_ci.verify_restored(pg, source, target)
         hr_assignment_ci.verify_restored(pg, target)
         hr_workload_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
+        hr_workload_change_ci.verify_restored(pg, source, target)
         soc_meal_coverage_ci.verify_restored(pg, target)
         representation_evidence_ci.verify_restored(pg, source, target, work, schema=schema, inventory=inventory)
         hr_assignment_ci.verify_masked_backend(pg, target)
