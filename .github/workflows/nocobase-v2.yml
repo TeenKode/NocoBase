@@ -161,6 +161,7 @@ jobs:
         run: |
           python3 scripts/test-hr-assignment-as-of.py
           python3 scripts/test-hr-workload-as-of.py
+          python3 v2/test-hr-workload-change-ci.py
       - name: Validate SOC meal coverage command guards
         run: python3 scripts/test-soc-meal-coverage-as-of.py
       - name: Validate CORE read-only registry diagnostic guards
