@@ -67,9 +67,6 @@ class Fault(Enum):
 CHILD_FAULTS = {
     b'Installed npm inventory: ' + reason + b'\n': code
     for code, reasons in (
-        (Fault.CLI_LAYOUT_REFUSAL, (
-            b'untrusted_installed_layout', b'unsafe_installed_directory', b'missing_installed_directory',
-            b'aliased_installed_directory', b'unsafe_installed_metadata', b'aliased_absolute_directory')),
         (Fault.CLI_MANIFEST_REFUSAL, (
             b'missing_or_unsafe_package_manifest', b'duplicate_manifest_field', b'invalid_manifest_json',
             b'conflicting_installed_declaration')),
@@ -92,15 +89,41 @@ CHILD_FAULTS = {
     for reason in reasons
 }
 
+# Closed product layout protocol. These are role/type buckets, not names of
+# packages, actual file modes, credentials or paths. No prefix parsing of
+# stderr, unexpected pairs, suffixes, or even additional lines are accepted.
+CUSTODY = frozenset({'device', 'owner', 'writable'})
+DIRECTORY = CUSTODY | {'alias', 'open', 'seen-symlink', 'seen-regular', 'seen-special'}
+LAYOUT_PROTOCOL = {
+    'source-ancestor': {'alias'},
+    'pin-ancestor': {'alias'},
+    'output-ancestor': {'alias'},
+    'reviewed-pin': CUSTODY,
+    'root-input': CUSTODY,
+    'app-root': CUSTODY,
+    'module-plane': DIRECTORY | {'absent'},
+    'package-dir': DIRECTORY | {'absent'},
+    'package-manifest': CUSTODY,
+    'npm-scope': DIRECTORY | {'absent'},
+    'dist-dir': DIRECTORY,
+    'bin-scaffold': DIRECTORY | {'absent'},
+    'pnpm-scaffold': DIRECTORY | {'absent'},
+    'yarn-marker': CUSTODY | {'seen-symlink', 'seen-special'},
+}
+LAYOUT_DETAILS = frozenset(f'{role}:{problem}' for role, problems in LAYOUT_PROTOCOL.items() for problem in problems)
+LAYOUT_RESPONSES = {f'Installed npm inventory: layout:{detail}\n'.encode('ascii'): detail for detail in LAYOUT_DETAILS}
+
 EXPECTED_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RuntimeError,
                    ImportError, SyntaxError, subprocess.SubprocessError)
 
 
 class StageRefused(ValueError):
-    def __init__(self, code: Fault):
-        # A typed code is the only content stored for the public diagnostic.
+    def __init__(self, code: Fault, layout_detail=None):
+        # Only a typed code plus an optional already fixed layout role/reason
+        # can be published by the entry point.
         super().__init__(code.value)
         self.code = code
+        self.layout_detail = layout_detail
 
 
 @contextmanager
@@ -116,9 +139,12 @@ def stage(code):
 def child_response(result):
     if result.returncode == 0 and result.stderr == b'' and 0 < len(result.stdout) <= 512:
         return
-    code = (CHILD_FAULTS.get(result.stderr, Fault.INVENTORY_RESPONSE)
-            if result.returncode == 1 and result.stdout == b'' else Fault.INVENTORY_RESPONSE)
-    raise StageRefused(code)
+    if result.returncode == 1 and result.stdout == b'':
+        detail = LAYOUT_RESPONSES.get(result.stderr)
+        if detail is not None:
+            raise StageRefused(Fault.CLI_LAYOUT_REFUSAL, detail)
+        raise StageRefused(CHILD_FAULTS.get(result.stderr, Fault.INVENTORY_RESPONSE))
+    raise StageRefused(Fault.INVENTORY_RESPONSE)
 
 
 def require(value, reason):
@@ -381,10 +407,12 @@ def main():
 
 
 def exit_code():
+    detail = None
     try:
         main()
     except StageRefused as error:
         code = error.code
+        detail = error.layout_detail
     except EXPECTED_ERRORS:
         code = Fault.INTERNAL
     else:
@@ -392,7 +420,11 @@ def exit_code():
     # Never interpolate child stderr, exception messages, counts, or paths.
     if not isinstance(code, Fault):
         code = Fault.INTERNAL
-    print('Installed npm witness: scoped native pre-listener proof refused [' + code.value + ']', file=sys.stderr)
+    if code is Fault.CLI_LAYOUT_REFUSAL and type(detail) is str and detail in LAYOUT_DETAILS:
+        label = code.value + ':' + detail
+    else:
+        label = code.value
+    print('Installed npm witness: scoped native pre-listener proof refused [' + label + ']', file=sys.stderr)
     return 1
 
 

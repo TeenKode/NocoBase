@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -177,10 +178,10 @@ class InventoryTests(unittest.TestCase):
         pkg = self.modules / inventory.APP[0]
         link = pkg / 'node_modules'
         link.symlink_to(self.base / PRIVATE, target_is_directory=True)
-        self.bad('unsafe_installed_directory')
+        self.bad('layout:module-plane:seen-symlink')
         link.unlink()
         (self.modules / '@wrong').symlink_to(self.modules / '@nocobase', target_is_directory=True)
-        self.bad('unsafe_installed_directory')
+        self.bad('layout:npm-scope:seen-symlink')
 
     def test_fifo_manifest_and_large_package_never_read_as_regular(self):
         f = self.modules / inventory.APP[0] / 'package.json'
@@ -227,7 +228,72 @@ class InventoryTests(unittest.TestCase):
         self.bad('invalid_npm_package_slot')
         hidden.rmdir()
         (self.modules / inventory.APP[0]).chmod(0o720)
-        self.bad('untrusted_installed_layout')
+        self.bad('layout:package-dir:writable')
+
+    def test_writable_static_pin_is_not_misreported_as_installed_artifact(self):
+        root = self.base / 'independent-source'
+        target = root / 'v2' / 'dependencies'
+        target.mkdir(parents=True)
+        pin = target / 'SHA256SUMS'
+        shutil.copyfile(self.deps / 'SHA256SUMS', pin)
+        pin.chmod(0o664)
+        before = pin.read_bytes()
+        with patch.object(inventory, 'ROOT', root):
+            self.bad('layout:reviewed-pin:writable')
+        self.assertEqual(pin.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(pin.stat().st_mode), 0o664)
+
+    def test_writable_app_inputs_and_package_manifest_are_distinct(self):
+        raw = self.app / 'package.json'
+        raw.chmod(0o664)
+        self.bad('layout:root-input:writable')
+        raw.chmod(0o600)
+        self.app.chmod(0o720)
+        self.bad('layout:app-root:writable')
+        self.app.chmod(0o700)
+        manifest = self.modules / inventory.APP[0] / 'package.json'
+        manifest.chmod(0o606)
+        self.bad('layout:package-manifest:writable')
+
+    def test_dist_directory_and_root_yarn_marker_are_not_admitted_as_aliases(self):
+        target = self.base / PRIVATE
+        target.write_bytes(b'private canary not read')
+        dist = self.modules / inventory.APP[0] / 'dist'
+        dist.symlink_to(target)
+        self.bad('layout:dist-dir:seen-symlink')
+        self.assertEqual(target.read_bytes(), b'private canary not read')
+        dist.unlink()
+        dist.write_bytes(b'not an install plane')
+        self.bad('layout:dist-dir:seen-regular')
+        dist.unlink()
+        yarn = self.modules / '.yarn-integrity'
+        yarn.symlink_to(target)
+        self.bad('layout:yarn-marker:seen-symlink')
+        self.assertEqual(target.read_bytes(), b'private canary not read')
+
+    def test_layout_custody_device_and_owner_are_independent_closed_codes(self):
+        safe_mode = stat.S_IFREG | 0o600
+        site = inventory.LayoutSite.PACKAGE_MANIFEST
+        for observed, expected in (
+            (SimpleNamespace(st_dev=27, st_uid=os.geteuid(), st_mode=safe_mode), 'device'),
+            (SimpleNamespace(st_dev=29, st_uid=os.geteuid() + 1, st_mode=safe_mode), 'owner'),
+        ):
+            with self.subTest(expected=expected), self.assertRaises(inventory.Refused) as error:
+                inventory.owned_input(observed, 29, site)
+            self.assertEqual(str(error.exception), f'layout:package-manifest:{expected}')
+
+    def test_required_module_plane_and_reserved_scaffolds_remain_strict(self):
+        bin_dir = self.modules / '.bin'
+        bin_dir.mkdir()
+        bin_dir.chmod(0o720)
+        self.bad('layout:bin-scaffold:writable')
+        bin_dir.rmdir()
+        pnpm = self.modules / inventory.APP[0] / 'dist' / 'node_modules' / '.pnpm'
+        pnpm.mkdir(parents=True)
+        pnpm.chmod(0o720)
+        self.bad('layout:pnpm-scaffold:writable')
+        shutil.rmtree(self.modules)
+        self.bad('layout:module-plane:absent')
 
     def test_entry_and_cumulative_input_bounds_fail(self):
         with patch.object(inventory, 'MAX_TOTAL_ENTRIES', 2):

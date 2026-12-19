@@ -19,18 +19,37 @@ def result(code=0, stdout=b'', stderr=b''):
 
 
 class Diagnostics(unittest.TestCase):
-    def expect(self, action, fault):
+    def expect(self, action, fault, detail=None):
         stdout, stderr = StringIO(), StringIO()
         with patch.object(witness, 'main', action), redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(witness.exit_code(), 1)
         self.assertEqual(stdout.getvalue(), '')
-        self.assertEqual(stderr.getvalue(), f'{PREFIX}[{fault.value}]\n')
+        label = fault.value if detail is None else fault.value + ':' + detail
+        self.assertEqual(stderr.getvalue(), f'{PREFIX}[{label}]\n')
         self.assertNotIn(CANARY, stderr.getvalue())
 
     def test_exact_child_refusal_does_not_become_success(self):
         for payload, code in witness.CHILD_FAULTS.items():
             with self.subTest(code=code):
                 self.expect(lambda: witness.child_response(result(1, b'', payload)), code)
+
+    def test_layout_role_and_problem_require_exact_closed_response(self):
+        for payload, detail in witness.LAYOUT_RESPONSES.items():
+            with self.subTest(detail=detail):
+                self.expect(lambda: witness.child_response(result(1, b'', payload)),
+                            witness.Fault.CLI_LAYOUT_REFUSAL, detail)
+        pin = b'Installed npm inventory: layout:reviewed-pin:writable\n'
+        directory = b'Installed npm inventory: layout:dist-dir:seen-regular\n'
+        for r in (
+            result(1, b'', pin + CANARY.encode()),
+            result(1, b'', directory + pin),
+            result(1, b'{}', directory),
+            result(2, b'', pin),
+            result(1, b'', b'Installed npm inventory: layout:reviewed-pin:seen-regular\n'),
+            result(1, b'', b'Installed npm inventory: untrusted_installed_layout\n'),
+            result(1, b'', b'Installed npm inventory: layout:' + CANARY.encode() + b':writable\n'),
+        ):
+            self.expect(lambda: witness.child_response(r), witness.Fault.INVENTORY_RESPONSE)
 
     def test_malformed_or_unrecognized_child_diagnostics_are_not_exposed(self):
         selected = next(iter(witness.CHILD_FAULTS))

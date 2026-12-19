@@ -4,6 +4,8 @@ from collections import Counter
 from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
+from enum import Enum
+import errno
 import hashlib
 import json
 import math
@@ -48,6 +50,40 @@ class Refused(ValueError):
     """Errors carry only fixed report codes, never data from a manifest or path."""
 
 
+class LayoutSite(Enum):
+    SOURCE_ANCESTOR = 'source-ancestor'
+    PIN_ANCESTOR = 'pin-ancestor'
+    OUTPUT_ANCESTOR = 'output-ancestor'
+    REVIEWED_PIN = 'reviewed-pin'
+    ROOT_INPUT = 'root-input'
+    APP_ROOT = 'app-root'
+    MODULE_PLANE = 'module-plane'
+    PACKAGE_DIR = 'package-dir'
+    PACKAGE_MANIFEST = 'package-manifest'
+    NPM_SCOPE = 'npm-scope'
+    DIST_DIR = 'dist-dir'
+    BIN_SCAFFOLD = 'bin-scaffold'
+    PNPM_SCAFFOLD = 'pnpm-scaffold'
+    YARN_MARKER = 'yarn-marker'
+
+
+class LayoutProblem(Enum):
+    DEVICE = 'device'
+    OWNER = 'owner'
+    WRITABLE = 'writable'
+    ALIAS = 'alias'
+    ABSENT = 'absent'
+    OPEN = 'open'
+    SEEN_SYMLINK = 'seen-symlink'
+    SEEN_REGULAR = 'seen-regular'
+    SEEN_SPECIAL = 'seen-special'
+
+
+def layout_refusal(site, problem):
+    # Never interpolate a filename, stat value, path, or OS exception.
+    return Refused(f'layout:{site.value}:{problem.value}')
+
+
 def require(ok, reason):
     if not ok:
         raise Refused(reason)
@@ -90,7 +126,7 @@ def path_arg(value):
 
 
 @contextmanager
-def absolute_dir(path):
+def absolute_dir(path, site=LayoutSite.SOURCE_ANCESTOR):
     # Check every ancestor, not just the final name. Keep the authorization
     # anchored to the opened inode; never resolve an input symlink.
     parts = path.parts
@@ -104,24 +140,31 @@ def absolute_dir(path):
             os.close(fd)
             fd = nxt
             key = inode(os.fstat(fd))
-            require(key not in seen, 'aliased_absolute_directory')
+            if key in seen:
+                raise layout_refusal(site, LayoutProblem.ALIAS)
             seen.add(key)
         yield fd, seen
     finally:
         os.close(fd)
 
 
-def owned_input(info, device):
-    require(info.st_dev == device and info.st_uid in (0, os.geteuid())
-            and not stat.S_IMODE(info.st_mode) & 0o022, 'untrusted_installed_layout')
+def owned_input(info, device, site):
+    # Exactly the previous admission requirements; only their failure labels
+    # are distinguished. Device/owner/mode values themselves are never shown.
+    if info.st_dev != device:
+        raise layout_refusal(site, LayoutProblem.DEVICE)
+    if info.st_uid not in (0, os.geteuid()):
+        raise layout_refusal(site, LayoutProblem.OWNER)
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        raise layout_refusal(site, LayoutProblem.WRITABLE)
 
 
-def plain_bytes(directory, name, limit, device, reason):
+def plain_bytes(directory, name, limit, device, reason, site):
     try:
         with os.fdopen(os.open(name, FILE, dir_fd=directory), 'rb') as stream:
             info = os.fstat(stream.fileno())
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit, reason)
-            owned_input(info, device)
+            owned_input(info, device, site)
             raw = stream.read(limit + 1)
             ident = fingerprint(info)
             require(len(raw) == info.st_size and fingerprint(os.fstat(stream.fileno())) == ident
@@ -175,7 +218,8 @@ def check_artifact_inputs(app_fd, known):
     device = os.fstat(app_fd).st_dev
     installed = {}
     for leaf, digest in known.items():
-        raw = plain_bytes(app_fd, leaf, CONTRACT_LIMIT, device, 'missing_or_unsafe_artifact_input')
+        raw = plain_bytes(app_fd, leaf, CONTRACT_LIMIT, device, 'missing_or_unsafe_artifact_input',
+                          LayoutSite.ROOT_INPUT)
         require(hashlib.sha256(raw).hexdigest() == digest, 'installed_artifact_pin_drift')
         installed[leaf] = raw
     return installed
@@ -185,9 +229,9 @@ def load_pin(app_fd):
     # The trusted, source-reviewed repository provides the two exact input
     # digests and the fixed Yarn source parser. Nothing is loaded from Node.
     pin_dir = ROOT / 'v2' / 'dependencies'
-    with absolute_dir(pin_dir) as (fd, _):
+    with absolute_dir(pin_dir, LayoutSite.PIN_ANCESTOR) as (fd, _):
         device = os.fstat(fd).st_dev
-        sums = plain_bytes(fd, 'SHA256SUMS', 512, device, 'invalid_reviewed_pin')
+        sums = plain_bytes(fd, 'SHA256SUMS', 512, device, 'invalid_reviewed_pin', LayoutSite.REVIEWED_PIN)
         require(hashlib.sha256(sums).hexdigest() == CONTRACT_PIN, 'invalid_reviewed_pin')
     known = {}
     for row in sums.decode('ascii').splitlines():
@@ -265,6 +309,25 @@ def package_record(doc, slot, bundled):
     return Component(observed, version, bundled, signature, ident, review)
 
 
+def failed_directory_open(parent, part, error):
+    # Called only after the exact safe open already refused. Observe the
+    # immediate entry without following it to narrow the type failure;
+    # missing/raced/ambiguous observations remain generic open failures.
+    if error.errno in (errno.ENOTDIR, errno.ELOOP):
+        try:
+            mode = os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode
+        except OSError:
+            pass
+        else:
+            if stat.S_ISLNK(mode):
+                return LayoutProblem.SEEN_SYMLINK
+            if stat.S_ISREG(mode):
+                return LayoutProblem.SEEN_REGULAR
+            if not stat.S_ISDIR(mode):
+                return LayoutProblem.SEEN_SPECIAL
+    return LayoutProblem.OPEN
+
+
 class Walk:
     """Descriptor-backed roots of the named npm layouts only, not arbitrary package contents."""
     def __init__(self, app_fd, pin):
@@ -278,20 +341,22 @@ class Walk:
         self.reserved_pnpm = 0
 
     @contextmanager
-    def child(self, parent, part, *, optional=False):
+    def child(self, parent, part, site, *, optional=False):
         try:
             fd = os.open(part, DIR, dir_fd=parent)
         except FileNotFoundError:
-            require(optional, 'missing_installed_directory')
+            if not optional:
+                raise layout_refusal(site, LayoutProblem.ABSENT) from None
             yield None
             return
-        except OSError:
-            raise Refused('unsafe_installed_directory') from None
+        except OSError as error:
+            raise layout_refusal(site, failed_directory_open(parent, part, error)) from None
         try:
             info = os.fstat(fd)
-            owned_input(info, self.device)
+            owned_input(info, self.device, site)
             key = inode(info)
-            require(key not in self.seen, 'aliased_installed_directory')
+            if key in self.seen:
+                raise layout_refusal(site, LayoutProblem.ALIAS)
             self.seen.add(key)
             yield fd
             before = fingerprint(info)
@@ -313,8 +378,9 @@ class Walk:
     def visit(self, plane, slot, scope, path, bundled, top):
         name = '/'.join((*scope, slot))
         require(name_ok(name) and len(path) <= MAX_PARTS and len(self.paths) < MAX_ENTRIES, 'invalid_npm_package_slot')
-        with self.child(plane, slot) as fd:
-            raw = plain_bytes(fd, 'package.json', MANIFEST_LIMIT, self.device, 'missing_or_unsafe_package_manifest')
+        with self.child(plane, slot, LayoutSite.PACKAGE_DIR) as fd:
+            raw = plain_bytes(fd, 'package.json', MANIFEST_LIMIT, self.device, 'missing_or_unsafe_package_manifest',
+                              LayoutSite.PACKAGE_MANIFEST)
             self.manifest_bytes += len(raw)
             require(self.manifest_bytes <= MAX_BYTES, 'installed_manifest_byte_bound')
             record = package_record(document(raw), name, bundled)
@@ -324,30 +390,33 @@ class Walk:
                 require(record.version == self.pin.direct[name], 'direct_dependency_pin_drift')
             self.paths[(*path, 'package.json')] = record
             self.plane(fd, 'node_modules', (*path, 'node_modules'), bundled)
-            with self.child(fd, 'dist', optional=True) as dist:
+            with self.child(fd, 'dist', LayoutSite.DIST_DIR, optional=True) as dist:
                 if dist is not None:
                     self.plane(dist, 'node_modules', (*path, 'dist', 'node_modules'), True)
 
     def plane(self, parent, name, path, bundled, *, top=False):
         require(len(path) <= MAX_PARTS, 'installed_nesting_bound')
-        with self.child(parent, name, optional=not top) as fd:
+        with self.child(parent, name, LayoutSite.MODULE_PLANE, optional=not top) as fd:
             if fd is None:
                 return
             top_names = set()
             for part in self.listed(fd):
                 if part == '.bin' or (part == '.pnpm' and bundled):
-                    with self.child(fd, part) as ignored:
+                    site = LayoutSite.BIN_SCAFFOLD if part == '.bin' else LayoutSite.PNPM_SCAFFOLD
+                    with self.child(fd, part, site):
                         if part == '.pnpm':
                             self.reserved_pnpm += 1
                     continue  # No launcher targets or non-layout vendor fragments.
                 if top and part == '.yarn-integrity':
                     meta = os.stat(part, dir_fd=fd, follow_symlinks=False)
-                    owned_input(meta, self.device)
-                    require(stat.S_ISREG(meta.st_mode), 'unsafe_installed_metadata')
+                    if not stat.S_ISREG(meta.st_mode):
+                        problem = LayoutProblem.SEEN_SYMLINK if stat.S_ISLNK(meta.st_mode) else LayoutProblem.SEEN_SPECIAL
+                        raise layout_refusal(LayoutSite.YARN_MARKER, problem)
+                    owned_input(meta, self.device, LayoutSite.YARN_MARKER)
                     continue  # No Yarn cache/config/metadata contents.
                 if part.startswith('@'):
                     require(SCOPE.fullmatch(part) is not None, 'invalid_npm_scope')
-                    with self.child(fd, part) as scope:
+                    with self.child(fd, part, LayoutSite.NPM_SCOPE) as scope:
                         slots = self.listed(scope)
                         require(bool(slots), 'empty_npm_scope')
                         for slot in slots:
@@ -361,7 +430,7 @@ class Walk:
 
     def scan(self):
         before = os.fstat(self.app_fd)
-        owned_input(before, self.device)
+        owned_input(before, self.device, LayoutSite.APP_ROOT)
         self.plane(self.app_fd, 'node_modules', ('node_modules',), False, top=True)
         require(fingerprint(os.fstat(self.app_fd)) == fingerprint(before), 'input_changed_during_scan')
         return self.paths, self.reserved_pnpm
@@ -425,7 +494,8 @@ def main(argv=None):
     try:
         app, output = path_arg(args.app), path_arg(args.output)
         require(output.name.endswith('.json') and not output.is_relative_to(app), 'private_output_outside_app_required')
-        with absolute_dir(app) as (source, _), absolute_dir(output.parent) as (destination, parents):
+        with absolute_dir(app) as (source, _), \
+                absolute_dir(output.parent, LayoutSite.OUTPUT_ANCESTOR) as (destination, parents):
             source_info = os.fstat(source)
             info = os.fstat(destination)
             require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
@@ -435,7 +505,8 @@ def main(argv=None):
             survey = Walk(source, pins)
             paths, opaque = survey.scan()
             check_artifact_inputs(source, {'package.json': pins.manifest, 'yarn.lock': pins.lock})
-            with absolute_dir(app) as (again, _), absolute_dir(output.parent) as (out_again, _):
+            with absolute_dir(app) as (again, _), \
+                    absolute_dir(output.parent, LayoutSite.OUTPUT_ANCESTOR) as (out_again, _):
                 require(inode(info) not in survey.seen and fingerprint(os.fstat(source)) == fingerprint(source_info)
                         and fingerprint(os.fstat(again)) == fingerprint(source_info)
                         and fingerprint(os.fstat(out_again)) == fingerprint(info),
