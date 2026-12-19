@@ -485,6 +485,11 @@ def verify(code, rows):
         root, prior = form_kind_import_ci.exercise(client, login, viewer, node, app, NATIVE_ENV, import_tmp,
                                                    dictionary_query, school)
         form_kind_prepare_ci.exercise(client, root, prior, node, app, NATIVE_ENV, import_tmp, dictionary_query)
+        # INT-02 requires the native Multer spool under this entirely private
+        # app. Never run it in the protected main smoke application.
+        import form_kind_reconcile_ci
+        form_kind_reconcile_ci.verify_isolated(database, app, storage, Path(node), import_tmp, root,
+                                               dictionary_query, unit + '-server.service')
     finally:
         try:
             if any(not stop_fixture_unit(name) for name in sorted(pending)) or (server_started and listener(PORT)):
