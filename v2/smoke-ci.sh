@@ -60,6 +60,9 @@ python3 "$source_dir/bootstrap-app.py" --app "$work/app" --runtime "$APP_ENV_PAT
   --storage "$STORAGE_PATH" --database otkrytie_v2_ci --db-user otkrytie_v2_ci --port 13000
 cd "$work/app"
 test ! -e .env
+# Read actual pinned dependencies after bootstrap/profile initialization, but
+# before the first long-lived native listener. No private SBOM is uploaded.
+python3 -B "$source_dir/installed_npm_inventory_ci.py" "$work"
 if grep -q '^INIT_ROOT_PASSWORD=' "$APP_ENV_PATH"; then
   echo 'Bootstrap secret remained in runtime' >&2
   exit 1
