@@ -1,6 +1,7 @@
 """Independent physical witness for the private, read-only installed npm command."""
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
@@ -132,6 +133,8 @@ class SetupPhase(Enum):
     AFTER_APP_MODE = 'after-app-mode'
     AFTER_MODE = 'after-mode'
     FINAL = 'final'
+    MARKER_INITIAL = 'marker-initial'
+    MARKER_AFTER = 'marker-after'
 
 
 class SetupReason(Enum):
@@ -173,6 +176,9 @@ class SetupReason(Enum):
     AFTER_MODE = 'after-mode'
     AFTER_NOOP_CHANGED = 'after-noop-changed'
     FINAL_STAMP = 'final-stamp'
+    MARKER_PLANE_OPEN = 'marker-plane-open'
+    MARKER_PLANE_CUSTODY = 'marker-plane-custody'
+    MARKER_PLANE_BINDING = 'marker-plane-binding'
 
 
 class SetupRefused(StageRefused):
@@ -493,12 +499,19 @@ def verified_input(app, name, descriptor, uid, device, digest, phase):
     return info
 
 
-def tighten_mode(descriptor, target, failure, denied):
-    with setup_io(failure):
+def tighten_mode(descriptor, target, failure, denied, phase=None):
+    with setup_io(failure, phase):
         try:
             os.fchmod(descriptor, target)
         except PermissionError:
-            raise SetupRefused(denied) from None
+            raise SetupRefused(denied, phase) from None
+
+
+@dataclass(frozen=True, repr=False)
+class GeneratedBinding:
+    work: tuple
+    app: tuple
+    pins: tuple
 
 
 def prepare_generated_root_inputs(work):
@@ -592,6 +605,118 @@ def prepare_generated_root_inputs(work):
             final = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.FINAL)
             setup_check(entry_stamp(final) == expected, SetupReason.FINAL_STAMP)
         check_parents()
+        return GeneratedBinding(entry_stamp(top), entry_stamp(root),
+                                tuple((leaf, expected) for leaf, _, _, expected in checked))
+
+
+YARN_MARKER = '.yarn-integrity'
+
+
+@contextmanager
+def reopen_generated_stage(work, binding, phase=None):
+    # Re-open the exact already-validated fixture, not a supplied install
+    # path under broad permissions. Keep the name+inode checks independent
+    # of the descriptors used for any later mode operation.
+    with ExitStack() as descriptors:
+        with setup_io(SetupReason.STAGING_BINDING, phase):
+            setup_check(type(binding) is GeneratedBinding and work.is_absolute()
+                        and work.resolve(strict=True) == work and os.geteuid() != 0, SetupReason.SCOPE, phase)
+            outer = os.open(work, ROOT_SOURCE_DIR)
+            descriptors.callback(os.close, outer)
+            top = os.fstat(outer)
+            setup_check(top.st_uid == os.geteuid() and stat.S_IMODE(top.st_mode) == 0o700,
+                        SetupReason.STAGING_BINDING, phase)
+        with setup_io(SetupReason.APP_BINDING, phase):
+            app = os.open('app', ROOT_SOURCE_DIR, dir_fd=outer)
+            descriptors.callback(os.close, app)
+            root = os.fstat(app)
+            setup_check(root.st_uid == top.st_uid and root.st_dev == top.st_dev and root.st_ino != top.st_ino
+                        and not stat.S_IMODE(root.st_mode) & 0o022, SetupReason.APP_BINDING, phase)
+
+        def check():
+            with setup_io(SetupReason.STAGING_BINDING, phase):
+                setup_check(entry_stamp(os.fstat(outer)) == entry_stamp(os.stat(work, follow_symlinks=False))
+                            == binding.work, SetupReason.STAGING_BINDING, phase)
+            with setup_io(SetupReason.APP_BINDING, phase):
+                setup_check(entry_stamp(os.fstat(app)) == entry_stamp(os.stat('app', dir_fd=outer, follow_symlinks=False))
+                            == binding.app, SetupReason.APP_BINDING, phase)
+            with setup_io(SetupReason.BEFORE_PAIR_BINDING, phase):
+                expected = dict(binding.pins)
+                setup_check(len(binding.pins) == len(expected) == 2 and expected.keys() == PINS.keys(),
+                            SetupReason.BEFORE_PAIR_BINDING, phase)
+                for leaf in PINS:
+                    setup_check(entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False)) == expected[leaf],
+                                SetupReason.BEFORE_PAIR_BINDING, phase)
+
+        check()
+        yield app, root, check
+        check()
+
+
+def verified_marker(plane, descriptor, uid, device, phase):
+    # Yarn Classic writes this auxiliary cache marker. Its contents are
+    # opaque to custody: we check the bounded bytes only for preservation,
+    # never use its cached dependency/URL values as proof or print them.
+    with setup_io(SetupReason.INPUT_STAT, phase):
+        info = os.fstat(descriptor)
+    setup_check(stat.S_ISREG(info.st_mode), SetupReason.INPUT_TYPE, phase)
+    setup_check(info.st_uid == uid, SetupReason.INPUT_OWNER, phase)
+    setup_check(info.st_dev == device, SetupReason.INPUT_DEVICE, phase)
+    setup_check(info.st_nlink == 1, SetupReason.INPUT_LINKS, phase)
+    setup_check(0 < info.st_size <= ROOT_SOURCE_LIMIT, SetupReason.INPUT_SIZE, phase)
+    with setup_io(SetupReason.INPUT_READ, phase), os.fdopen(descriptor, 'rb', closefd=False) as file:
+        file.seek(0)
+        raw = file.read(ROOT_SOURCE_LIMIT + 1)
+    setup_check(len(raw) == info.st_size, SetupReason.INPUT_LENGTH, phase)
+    stamp = entry_stamp(info)
+    with setup_io(SetupReason.INPUT_BINDING, phase):
+        setup_check(entry_stamp(os.fstat(descriptor))
+                    == entry_stamp(os.stat(YARN_MARKER, dir_fd=plane, follow_symlinks=False)) == stamp,
+                    SetupReason.INPUT_BINDING, phase)
+    return info, sha(raw)
+
+
+def prepare_generated_yarn_marker(work, binding):
+    initial_phase, final_phase = SetupPhase.MARKER_INITIAL, SetupPhase.MARKER_AFTER
+    with (stage(Fault.ROOT_INPUT_SETUP), reopen_generated_stage(work, binding, initial_phase) as (app, root, check),
+          ExitStack() as descriptors):
+        with setup_io(SetupReason.MARKER_PLANE_OPEN, initial_phase):
+            plane = os.open('node_modules', ROOT_SOURCE_DIR, dir_fd=app)
+            descriptors.callback(os.close, plane)
+            module = os.fstat(plane)
+        setup_check(stat.S_ISDIR(module.st_mode) and module.st_uid == root.st_uid and module.st_dev == root.st_dev
+                    and module.st_ino not in (root.st_ino, binding.work[0][1])
+                    and not stat.S_IMODE(module.st_mode) & 0o022,
+                    SetupReason.MARKER_PLANE_CUSTODY, initial_phase)
+
+        def check_plane(phase):
+            check()
+            with setup_io(SetupReason.MARKER_PLANE_BINDING, phase):
+                setup_check(entry_stamp(os.fstat(plane))
+                            == entry_stamp(os.stat('node_modules', dir_fd=app, follow_symlinks=False))
+                            == entry_stamp(module), SetupReason.MARKER_PLANE_BINDING, phase)
+
+        check_plane(initial_phase)
+        with setup_io(SetupReason.INPUT_OPEN, initial_phase):
+            descriptor = os.open(YARN_MARKER, ROOT_SOURCE_FILE, dir_fd=plane)
+            descriptors.callback(os.close, descriptor)
+        initial, digest = verified_marker(plane, descriptor, root.st_uid, root.st_dev, initial_phase)
+        mode = stat.S_IMODE(initial.st_mode)
+        target = mode & ~0o022
+        setup_check(mode == target or not mode & 0o7000, SetupReason.INPUT_SPECIAL_BITS, initial_phase)
+        check_plane(initial_phase)
+        with setup_io(SetupReason.BEFORE_CHMOD_BINDING, initial_phase):
+            setup_check(entry_stamp(os.fstat(descriptor))
+                        == entry_stamp(os.stat(YARN_MARKER, dir_fd=plane, follow_symlinks=False))
+                        == entry_stamp(initial), SetupReason.BEFORE_CHMOD_BINDING, initial_phase)
+        if mode != target:
+            tighten_mode(descriptor, target, SetupReason.CHMOD_IO, SetupReason.CHMOD_DENIED, initial_phase)
+        final, current_digest = verified_marker(plane, descriptor, root.st_uid, root.st_dev, final_phase)
+        setup_check(current_digest == digest, SetupReason.INPUT_DIGEST, final_phase)
+        setup_check(entry_identity(final) == entry_identity(initial), SetupReason.AFTER_IDENTITY, final_phase)
+        setup_check(stat.S_IMODE(final.st_mode) == target, SetupReason.AFTER_MODE, final_phase)
+        setup_check(mode != target or entry_stamp(final) == entry_stamp(initial), SetupReason.AFTER_NOOP_CHANGED, final_phase)
+        check_plane(final_phase)
 
 
 def pre_listener():
@@ -605,6 +730,36 @@ def pre_listener():
         raise StageRefused(Fault.LISTENER_PRESENT)
 
 
+def report_refused_layout(work, binding):
+    # Supplemental evidence only. In particular, neither an empty report
+    # nor a partial walk can approve a layout the normal witness refused.
+    try:
+        from installed_npm_custody_survey_ci import describe
+        with reopen_generated_stage(work, binding) as (app, _, check):
+            summary = describe(app)
+            check()
+    except EXPECTED_ERRORS:
+        summary = 'Installed npm witness: read-only custody observation [partial] fixture observation refused'
+    print(summary, file=sys.stderr, flush=True)
+
+
+def verify_generated_fixture(work):
+    # The scanner creates and removes its private temporary output below
+    # this sibling directory, not directly within the custody-bound work
+    # directory. Its expected output activity is not app/outer name drift.
+    with stage(Fault.PRIVATE_OUTPUT_LIFECYCLE), tempfile.TemporaryDirectory(prefix='installed-npm-review-', dir=work) as output:
+        binding = prepare_generated_root_inputs(work)
+        print('Installed npm witness: verified disposable generated root input custody; exact bytes unchanged', flush=True)
+        prepare_generated_yarn_marker(work, binding)
+        print('Installed npm witness: verified disposable Yarn marker custody; exact bytes unchanged', flush=True)
+        try:
+            verify(work / 'app', Path(output))
+        except StageRefused as error:
+            if error.code is Fault.CLI_LAYOUT_REFUSAL:
+                report_refused_layout(work, binding)
+            raise
+
+
 def main():
     with stage(Fault.HOSTED_CONTEXT):
         require(len(sys.argv) == 2 and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT'))
@@ -615,9 +770,7 @@ def main():
                 and stat.S_IMODE(work.stat().st_mode) == 0o700 and work.stat().st_uid == os.geteuid()
                 and Path.cwd() == work / 'app', 'wrong dedicated pre-listener work directory')
     pre_listener()
-    prepare_generated_root_inputs(work)
-    print('Installed npm witness: verified disposable generated root input custody; exact bytes unchanged', flush=True)
-    verify(work / 'app', work)
+    verify_generated_fixture(work)
 
 
 def exit_code():

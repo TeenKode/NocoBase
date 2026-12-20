@@ -1,6 +1,6 @@
 """Directed tests for the hosted witness's closed, redacted diagnostics."""
 from collections import Counter
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import installed_npm_inventory_ci as witness
+import installed_npm_custody_survey_ci as survey
 
 CANARY = 'NEVER_ECHO_PRIVATE_WITNESS_CANARY_9142'
 PREFIX = 'Installed npm witness: scoped native pre-listener proof refused '
@@ -99,13 +100,23 @@ class Diagnostics(unittest.TestCase):
         main = witness.main
         work = Path('/opt/otkrytie-v2-ci.Ab123Z')
         calls = []
+        binding = object()
+        output = work / 'private-witness-output'
+
+        def prepared(path):
+            calls.append(('setup', path))
+            return binding
+
         with patch.object(witness.sys, 'argv', ['witness', str(work)]), \
                 patch.dict(witness.os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
                 patch.object(witness.os, 'geteuid', return_value=1234), \
                 patch.object(witness.Path, 'resolve', return_value=work), \
                 patch.object(witness.Path, 'stat', return_value=SimpleNamespace(st_mode=0o700, st_uid=1234)), \
                 patch.object(witness.Path, 'cwd', return_value=work / 'app'), \
-                patch.object(witness, 'prepare_generated_root_inputs', side_effect=lambda x: calls.append(('setup', x))), \
+                patch.object(witness.tempfile, 'TemporaryDirectory', return_value=nullcontext(str(output))), \
+                patch.object(witness, 'prepare_generated_root_inputs', side_effect=prepared), \
+                patch.object(witness, 'prepare_generated_yarn_marker', side_effect=lambda x, y: calls.append(('marker', x, y))), \
+                patch.object(witness, 'report_refused_layout') as report, \
                 patch.object(witness, 'verify', side_effect=lambda x, y: calls.append(('verify', x, y))):
             with patch.object(witness, 'pre_listener', side_effect=witness.StageRefused(witness.Fault.LISTENER_PRESENT)):
                 self.expect(main, witness.Fault.LISTENER_PRESENT)
@@ -113,7 +124,19 @@ class Diagnostics(unittest.TestCase):
             with patch.object(witness, 'pre_listener', side_effect=lambda: calls.append(('idle',))), \
                     redirect_stdout(StringIO()):
                 main()
-            self.assertEqual(calls, [('idle',), ('setup', work), ('verify', work / 'app', work)])
+            self.assertEqual(calls, [('idle',), ('setup', work), ('marker', work, binding), ('verify', work / 'app', output)])
+            report.assert_not_called()
+            for code in (witness.Fault.CLI_LAYOUT_REFUSAL, witness.Fault.OUTPUT_PROJECTION):
+                refusal = witness.StageRefused(code)
+                with patch.object(witness, 'pre_listener'), patch.object(witness, 'verify', side_effect=refusal), \
+                        redirect_stdout(StringIO()), self.assertRaises(witness.StageRefused) as seen:
+                    main()
+                self.assertIs(seen.exception, refusal)
+                if code is witness.Fault.CLI_LAYOUT_REFUSAL:
+                    report.assert_called_once_with(work, binding)
+                else:
+                    report.assert_not_called()
+                report.reset_mock()
 
     def test_setup_diagnostics_allow_only_typed_phases_and_reasons(self):
         for phase in (None,*witness.SetupPhase):
@@ -525,6 +548,249 @@ class GeneratedRootInputCustody(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), 0o750)
         self.assertEqual(self.stamp(first), first_before)
         self.assertNotEqual(second.read_bytes(), raw)
+
+
+class YarnMarkerCustody(unittest.TestCase):
+    expect = Diagnostics.expect
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        self.app = self.work / 'app'
+        self.app.mkdir(mode=0o700)
+        self.plane = self.app / 'node_modules'
+        self.plane.mkdir(mode=0o700)
+        for name in witness.PINS:
+            path = self.app / name
+            path.write_bytes((witness.ROOT / 'v2' / 'dependencies' / name).read_bytes())
+            path.chmod(0o600)
+        self.marker = self.plane / witness.YARN_MARKER
+        self.raw = ('bounded opaque cache ' + CANARY).encode('ascii')
+        self.marker.write_bytes(self.raw)
+        self.marker.chmod(0o664)
+        child = self.plane / 'separate'
+        child.mkdir(mode=0o700)
+        peer_manifest = child / 'package.json'
+        peer_manifest.write_bytes(b'{"name":"separate","version":"1.0.0"}')
+        peer_manifest.chmod(0o600)
+        self.peer = child / witness.YARN_MARKER
+        self.peer.write_bytes(self.raw)
+        self.peer.chmod(0o666)
+        self.binding = witness.prepare_generated_root_inputs(self.work)
+
+    def prepare(self):
+        witness.prepare_generated_yarn_marker(self.work, self.binding)
+
+    def refuse(self, detail):
+        with patch.object(os, 'fchmod', wraps=os.fchmod) as mode:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, detail)
+            mode.assert_not_called()
+
+    def test_only_fixed_marker_mode_changes_bytes_inode_and_all_peers_remain(self):
+        identity = witness.entry_identity(self.marker.lstat())
+        others = (self.work, self.app, self.plane, self.peer, *(self.app / k for k in witness.PINS))
+        before = {p: witness.entry_stamp(p.lstat()) for p in others}
+        real_mode = os.fchmod
+        calls = []
+
+        def observed(fd, mode):
+            calls.append((witness.entry_identity(os.fstat(fd)), mode))
+            real_mode(fd, mode)
+
+        with patch.object(os, 'fchmod', side_effect=observed):
+            self.prepare()
+            safe_stamp = witness.entry_stamp(self.marker.lstat())
+            self.prepare()
+        self.assertEqual(calls, [(identity, 0o644)])
+        self.assertEqual(witness.entry_stamp(self.marker.lstat()), safe_stamp)
+        self.assertEqual(witness.entry_identity(self.marker.lstat()), identity)
+        self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), 0o644)
+        self.assertEqual(self.marker.read_bytes(), self.raw)
+        self.assertEqual({p: witness.entry_stamp(p.lstat()) for p in others}, before)
+
+    def test_marker_absent_or_untrusted_type_link_or_extent_never_chmods(self):
+        for shape, detail in (('absent', 'input-open'), ('symlink', 'input-open'), ('hardlink', 'input-links'),
+                              ('fifo', 'input-type'), ('directory', 'input-type'), ('empty', 'input-size')):
+            with self.subTest(shape=shape):
+                self.marker.unlink()
+                if shape == 'symlink':
+                    self.marker.symlink_to(self.peer)
+                elif shape == 'hardlink':
+                    os.link(self.peer, self.marker)
+                elif shape == 'fifo':
+                    os.mkfifo(self.marker)
+                elif shape == 'directory':
+                    self.marker.mkdir()
+                elif shape == 'empty':
+                    self.marker.touch()
+                self.refuse('marker-initial:' + detail)
+                if shape == 'directory':
+                    self.marker.rmdir()
+                elif shape != 'absent':
+                    self.marker.unlink()
+                self.marker.write_bytes(self.raw)
+                self.marker.chmod(0o664)
+        with patch.object(witness, 'ROOT_SOURCE_LIMIT', len(self.raw) - 1):
+            self.refuse('marker-initial:input-size')
+        self.assertEqual(self.peer.read_bytes(), self.raw)
+        self.assertEqual(stat.S_IMODE(self.peer.stat().st_mode), 0o666)
+
+    def test_foreign_marker_identity_and_unrelated_mode_bits_refuse(self):
+        expected = self.marker.stat()
+        real_stat = os.fstat
+
+        def sample(fd, field, value):
+            st = real_stat(fd)
+            if st.st_ino != expected.st_ino or st.st_dev != expected.st_dev:
+                return st
+            fields = ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mode', 'st_mtime_ns', 'st_ctime_ns')
+            return SimpleNamespace(**{f: value if f == field else getattr(st, f) for f in fields})
+
+        for field, value, tag in (('st_uid', expected.st_uid + 1, 'input-owner'),
+                                  ('st_dev', expected.st_dev + 1, 'input-device')):
+            with self.subTest(field=field), patch.object(os, 'fstat', side_effect=lambda fd: sample(fd, field, value)):
+                self.refuse('marker-initial:' + tag)
+        self.marker.chmod(0o1664)
+        self.refuse('marker-initial:input-special-bits')
+        self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), 0o1664)
+
+    def test_module_plane_or_prior_root_binding_drift_refuses_before_any_change(self):
+        self.plane.chmod(0o775)
+        self.refuse('marker-initial:marker-plane-custody')
+        self.assertEqual(stat.S_IMODE(self.plane.stat().st_mode), 0o775)
+        self.plane.chmod(0o700)
+        (self.app / 'package.json').chmod(0o640)
+        self.refuse('marker-initial:before-pair-binding')
+        self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), 0o664)
+
+    def test_marker_fd_does_not_chmod_a_late_replacement(self):
+        before = self.marker.lstat().st_ino
+        saved = self.plane / 'original-cache'
+        real_mode = os.fchmod
+
+        def replace_name(fd, mode):
+            self.assertEqual(os.fstat(fd).st_ino, before)
+            self.marker.rename(saved)
+            self.marker.write_bytes(self.raw)
+            self.marker.chmod(0o666)
+            real_mode(fd, mode)
+
+        with patch.object(os, 'fchmod', side_effect=replace_name) as mode:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'marker-after:input-binding')
+            self.assertEqual(mode.call_count, 1)
+        self.assertNotEqual(self.marker.lstat().st_ino, before)
+        self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), 0o666)
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o644)
+
+    def test_refusal_reports_real_aggregate_after_temporary_output_activity(self):
+        writable = self.plane / 'writable-slot'
+        writable.mkdir()
+        writable.chmod(0o775)
+        (writable / 'package.json').write_bytes(b'diagnostic must not open this branch')
+        refusal = witness.StageRefused(witness.Fault.CLI_LAYOUT_REFUSAL, 'package-dir:writable')
+        before = set(self.work.iterdir())
+
+        def simulate_readback(app, output):
+            self.assertEqual(app, self.app)
+            self.assertEqual(output.parent, self.work)
+            self.assertNotEqual(output, app)
+            with tempfile.TemporaryDirectory(dir=output) as result:
+                (Path(result) / CANARY).write_bytes(b'ephemeral output')
+            raise refusal
+
+        stderr = StringIO()
+        with patch.object(witness, 'verify', side_effect=simulate_readback), redirect_stdout(StringIO()), \
+                redirect_stderr(stderr), self.assertRaises(witness.StageRefused) as observed:
+            witness.verify_generated_fixture(self.work)
+        self.assertIs(observed.exception, refusal)
+        self.assertEqual(stderr.getvalue().strip(),
+                         'Installed npm witness: read-only custody observation [partial] package-dir:writable')
+        self.assertEqual(set(self.work.iterdir()), before)
+
+    def test_marker_bytes_are_rechecked_after_mode_only_operation(self):
+        real_mode = os.fchmod
+
+        def change_bytes(fd, mode):
+            real_mode(fd, mode)
+            self.marker.write_bytes(self.raw[:-1] + bytes([self.raw[-1] ^ 1]))
+
+        with patch.object(os, 'fchmod', side_effect=change_bytes) as mode:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'marker-after:input-digest')
+            self.assertEqual(mode.call_count, 1)
+        self.assertNotEqual(self.marker.read_bytes(), self.raw)
+
+
+class CustodyObservation(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        self.app = self.work / 'app'
+        self.plane = self.app / 'node_modules'
+        self.app.mkdir(mode=0o700)
+        self.plane.mkdir(mode=0o700)
+        (self.plane / '.yarn-integrity').write_bytes(b'unrelated opaque metadata diagnostic never reads')
+        (self.plane / '.yarn-integrity').chmod(0o600)
+        fd = os.open(self.app, survey.DIR_FLAGS)
+        self.addCleanup(os.close, fd)
+        self.fd = fd
+
+    def test_simultaneous_roles_bounded_partial_without_descending_or_printing_names(self):
+        blocked = self.plane / ('private-' + CANARY.lower())
+        blocked.mkdir(mode=0o700)
+        blocked.chmod(0o775)
+        unsafe = blocked / 'package.json'
+        unsafe.write_bytes(b'diagnostic must not visit this subtree')
+        unsafe.chmod(0o666)
+        scoped = self.plane / '@safe-scope' / 'separate'
+        scoped.mkdir(parents=True)
+        manifest = scoped / 'package.json'
+        manifest.write_bytes(b'metadata-only file, parser must not be invoked')
+        manifest.chmod(0o664)
+        target = self.work / CANARY
+        target.mkdir()
+        (scoped / 'dist').symlink_to(target, target_is_directory=True)
+        wrapper = self.plane / 'vendor'
+        pnpm = wrapper / 'dist' / 'node_modules' / '.pnpm'
+        pnpm.mkdir(parents=True)
+        (wrapper / 'package.json').write_bytes(b'declared ordinary slot fixture')
+        binary = self.plane / '.bin'
+        binary.mkdir(mode=0o700)
+        (binary / CANARY).symlink_to(target)
+        (pnpm / CANARY).symlink_to(target)
+        for directory in (scoped, scoped.parent, wrapper, wrapper / 'dist', pnpm.parent, pnpm):
+            directory.chmod(0o700)
+        (wrapper / 'package.json').chmod(0o600)
+        original = {p: witness.entry_stamp(p.lstat())
+                    for p in (blocked, unsafe, manifest, target, binary, pnpm)}
+        visited = set()
+        scan = os.scandir
+
+        def observe(fd):
+            visited.add(os.fstat(fd).st_ino)
+            return scan(fd)
+
+        with patch.object(os, 'scandir', side_effect=observe), patch.object(os, 'fchmod') as chmod:
+            text = survey.describe(self.fd)
+            chmod.assert_not_called()
+        self.assertEqual(text, 'Installed npm witness: read-only custody observation [partial] '
+                               'dist-dir:link, package-dir:writable, package-manifest:writable')
+        self.assertNotIn(CANARY, text)
+        self.assertFalse(visited & {d.stat().st_ino for d in (blocked, target, binary, pnpm)})
+        self.assertEqual({p: witness.entry_stamp(p.lstat()) for p in original}, original)
+
+    def test_count_and_time_limits_and_generic_fallback_are_sanitized(self):
+        with patch.object(survey, 'MAX_VISITS', 1):
+            self.assertEqual(survey.describe(self.fd),
+                             'Installed npm witness: read-only custody observation [partial] survey:limit')
+        with patch.object(survey, 'SECONDS', 0):
+            self.assertIn('[partial] survey:limit', survey.describe(self.fd))
+        stderr = StringIO()
+        with patch.object(witness, 'reopen_generated_stage', side_effect=PermissionError(CANARY)), redirect_stderr(stderr):
+            witness.report_refused_layout(self.work, None)
+        self.assertEqual(stderr.getvalue().strip(),
+                         'Installed npm witness: read-only custody observation [partial] fixture observation refused')
 
 
 if __name__ == '__main__':
