@@ -241,20 +241,24 @@ class GeneratedRootInputCustody(unittest.TestCase):
     def test_already_safe_is_no_fchmod_and_keeps_full_stamps(self):
         self.pins['package.json'].chmod(0o444)
         self.pins['yarn.lock'].chmod(0o640)
+        self.app.chmod(0o1750)
         before = {p: self.stamp(x) for p, x in self.pins.items()}
+        app_before = self.stamp(self.app)
         with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
             self.prepare()
             chmod.assert_not_called()
         self.assertEqual({p: self.stamp(x) for p, x in self.pins.items()}, before)
+        self.assertEqual(self.stamp(self.app), app_before)
         self.assertEqual(self.digest(), witness.PINS)
 
     def test_invalid_second_pin_leaves_first_mode_bytes_and_inode_unchanged(self):
         first, second = self.pins.values()
         first.chmod(0o664)
-        before = self.stamp(first)
+        self.app.chmod(0o775)
+        before = self.stamp(first), self.stamp(self.app)
         second.write_bytes(second.read_bytes() + bytes([10]))
         self.refuse_without_chmod('initial:input-digest')
-        self.assertEqual(self.stamp(first), before)
+        self.assertEqual((self.stamp(first), self.stamp(self.app)), before)
         self.assertEqual(witness.sha(first.read_bytes()), witness.PINS['package.json'])
 
     def test_hardlink_symlink_fifo_and_directory_refuse_before_either_fchmod(self):
@@ -334,7 +338,8 @@ class GeneratedRootInputCustody(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o644)
         self.assertEqual(self.stamp(second), second_before)
 
-    def test_second_fchmod_failure_stops_without_restoring_unsafe_bits(self):
+    def test_second_pin_fchmod_failure_stops_without_restoring_unsafe_bits(self):
+        self.app.chmod(0o770)
         for file in self.pins.values():
             file.chmod(0o664)
         last = self.pins['yarn.lock'].stat().st_ino
@@ -347,7 +352,8 @@ class GeneratedRootInputCustody(unittest.TestCase):
 
         with patch.object(witness.os, 'fchmod', side_effect=fail_second) as chmod:
             self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'chmod-denied')
-            self.assertEqual(chmod.call_count, 2)
+            self.assertEqual(chmod.call_count, 3)
+        self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), 0o750)
         self.assertEqual(self.modes(), {'package.json': 0o644, 'yarn.lock': 0o664})
         self.assertEqual(self.digest(), witness.PINS)
 
@@ -380,7 +386,40 @@ class GeneratedRootInputCustody(unittest.TestCase):
                 self.assertNotEqual(first.read_bytes(), saved)
                 first.write_bytes(saved)
 
-    def test_application_directory_alias_or_writable_boundary_refuses(self):
+    def test_app_and_either_pin_tighten_only_their_observed_write_bits(self):
+        nested = self.app / 'node_modules'
+        nested.mkdir()
+        nested.chmod(0o775)
+        unaffected = {p: self.stamp(p) for p in (self.workspace, self.other, nested)}
+        chmod_real = os.fchmod
+        for name, app_mode, pin_mode in (('package.json', 0o775, 0o664), ('yarn.lock', 0o757, 0o646)):
+            with self.subTest(leaf=name):
+                for p in self.pins.values():
+                    p.chmod(0o640)
+                self.app.chmod(app_mode)
+                pin = self.pins[name]
+                pin.chmod(pin_mode)
+                identities = {p: witness.entry_identity(p.stat()) for p in (self.app, *self.pins.values())}
+                peer = next(x for x in self.pins.values() if x != pin)
+                peer_stamp = self.stamp(peer)
+                calls = []
+
+                def capture(fd, mode):
+                    calls.append((witness.entry_identity(os.fstat(fd)), mode))
+                    chmod_real(fd, mode)
+
+                with patch.object(os, 'fchmod', side_effect=capture):
+                    self.prepare()
+                self.assertEqual(calls, [(identities[self.app], app_mode & ~0o022),
+                                         (identities[pin], pin_mode & ~0o022)])
+                self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), app_mode & ~0o022)
+                self.assertEqual(stat.S_IMODE(pin.stat().st_mode), pin_mode & ~0o022)
+                self.assertEqual(self.digest(), witness.PINS)
+                self.assertEqual(self.stamp(peer), peer_stamp)
+                self.assertEqual({p: witness.entry_identity(p.stat()) for p in identities}, identities)
+                self.assertEqual({p: self.stamp(p) for p in unaffected}, unaffected)
+
+    def test_app_symlink_wrong_parent_or_writable_special_bits_refuse_untouched(self):
         location = self.workspace / 'other-app'
         self.app.rename(location)
         self.app.symlink_to(location, target_is_directory=True)
@@ -388,7 +427,104 @@ class GeneratedRootInputCustody(unittest.TestCase):
         self.app.unlink()
         location.rename(self.app)
         self.app.chmod(0o770)
-        self.refuse_without_chmod('app-writable')
+        self.workspace.chmod(0o770)
+        self.refuse_without_chmod('staging-mode')
+        self.workspace.chmod(0o700)
+        self.app.chmod(0o1770)
+        self.refuse_without_chmod('app-special-bits')
+        self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), 0o1770)
+
+    def test_app_foreign_owner_device_or_aliased_inode_refuses(self):
+        self.app.chmod(0o770)
+        expected = self.app.stat()
+        outer = self.workspace.stat()
+        saved = self.stamp(self.app)
+        inspect = os.fstat
+
+        def fstat(fd, field, val):
+            observed = inspect(fd)
+            if observed.st_ino != expected.st_ino or observed.st_dev != expected.st_dev:
+                return observed
+            return SimpleNamespace(**{key: val if key == field else getattr(observed, key)
+                                      for key in ('st_mode', 'st_uid', 'st_dev', 'st_ino')})
+
+        for field, val, reason in (('st_uid', expected.st_uid + 1, 'app-owner'),
+                                   ('st_dev', expected.st_dev + 1, 'app-device'),
+                                   ('st_ino', outer.st_ino, 'app-alias')):
+            with self.subTest(field=field), patch.object(os, 'fstat', side_effect=lambda fd: fstat(fd, field, val)):
+                self.refuse_without_chmod(reason)
+            self.assertEqual(self.stamp(self.app), saved)
+
+    def test_staging_name_must_remain_bound_to_the_original_directory(self):
+        self.app.chmod(0o775)
+        self.pins['package.json'].chmod(0o664)
+        before = {p: self.stamp(p) for p in (self.workspace, self.app, *self.pins.values())}
+        real_stat = os.stat
+
+        def replaced_staging(name, *args, **kwargs):
+            observed = real_stat(name, *args, **kwargs)
+            if name != self.workspace or kwargs.get('follow_symlinks') is not False:
+                return observed
+            fields = ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mode', 'st_mtime_ns', 'st_ctime_ns')
+            return SimpleNamespace(**{f: getattr(observed, f) + (f == 'st_ino') for f in fields})
+
+        with patch.object(os, 'stat', side_effect=replaced_staging):
+            self.refuse_without_chmod('staging-binding')
+        self.assertEqual({p: self.stamp(p) for p in before}, before)
+
+    def test_app_mode_error_or_unapplied_chmod_stops_before_leaf_modes(self):
+        self.app.chmod(0o770)
+        self.pins['package.json'].chmod(0o664)
+        before = {p: self.stamp(p) for p in (self.app, *self.pins.values())}
+        for effect, detail in ((PermissionError(CANARY), 'app-chmod-denied'), (None, 'app-after-mode')):
+            with self.subTest(detail=detail), patch.object(os, 'fchmod', side_effect=effect) as chmod:
+                self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, detail)
+                self.assertEqual(chmod.call_count, 1)
+                self.assertEqual({p: self.stamp(p) for p in before}, before)
+
+    def test_app_fd_change_cannot_rewrite_a_replacement_directory(self):
+        self.app.chmod(0o770)
+        first = self.pins['package.json']
+        first.chmod(0o664)
+        approved = self.app.stat().st_ino
+        saved = self.workspace / 'original-app'
+        baseline = {x.name: self.stamp(x) for x in self.pins.values()}
+        chmod_real = os.fchmod
+
+        def replace_name(fd, mode):
+            self.assertEqual(os.fstat(fd).st_ino, approved)
+            self.app.rename(saved)
+            self.app.mkdir()
+            self.app.chmod(0o777)
+            chmod_real(fd, mode)
+
+        with patch.object(os, 'fchmod', side_effect=replace_name) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'staging-binding')
+            self.assertEqual(chmod.call_count, 1)
+        self.assertNotEqual(self.app.stat().st_ino, approved)
+        self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), 0o777)
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o750)
+        self.assertEqual({n: self.stamp(saved / n) for n in baseline}, baseline)
+
+    def test_both_pins_are_reverified_after_app_mode_before_leaf_chmod(self):
+        self.app.chmod(0o770)
+        first, second = self.pins.values()
+        first.chmod(0o664)
+        first_before = self.stamp(first)
+        chmod_real = os.fchmod
+        raw = second.read_bytes()
+
+        def drift_after_app(fd, mode):
+            chmod_real(fd, mode)
+            self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+            second.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+
+        with patch.object(os, 'fchmod', side_effect=drift_after_app) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'after-app-mode:input-digest')
+            self.assertEqual(chmod.call_count, 1)
+        self.assertEqual(stat.S_IMODE(self.app.stat().st_mode), 0o750)
+        self.assertEqual(self.stamp(first), first_before)
+        self.assertNotEqual(second.read_bytes(), raw)
 
 
 if __name__ == '__main__':

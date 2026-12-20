@@ -129,6 +129,7 @@ class StageRefused(ValueError):
 
 class SetupPhase(Enum):
     INITIAL = 'initial'
+    AFTER_APP_MODE = 'after-app-mode'
     AFTER_MODE = 'after-mode'
     FINAL = 'final'
 
@@ -141,7 +142,12 @@ class SetupReason(Enum):
     APP_OPEN = 'app-open'
     APP_OWNER = 'app-owner'
     APP_DEVICE = 'app-device'
-    APP_WRITABLE = 'app-writable'
+    APP_ALIAS = 'app-alias'
+    APP_SPECIAL_BITS = 'app-special-bits'
+    APP_CHMOD_DENIED = 'app-chmod-denied'
+    APP_CHMOD_IO = 'app-chmod-io'
+    APP_AFTER_IDENTITY = 'app-after-identity'
+    APP_AFTER_MODE = 'app-after-mode'
     STAGING_BINDING = 'staging-binding'
     APP_BINDING = 'app-binding'
     INPUT_OPEN = 'input-open'
@@ -487,6 +493,14 @@ def verified_input(app, name, descriptor, uid, device, digest, phase):
     return info
 
 
+def tighten_mode(descriptor, target, failure, denied):
+    with setup_io(failure):
+        try:
+            os.fchmod(descriptor, target)
+        except PermissionError:
+            raise SetupRefused(denied) from None
+
+
 def prepare_generated_root_inputs(work):
     """CI setup only; called after the hosted, private-workdir and idle-listener gates."""
     with stage(Fault.ROOT_INPUT_SETUP), ExitStack() as descriptors:
@@ -504,9 +518,15 @@ def prepare_generated_root_inputs(work):
             app = os.open('app', ROOT_SOURCE_DIR, dir_fd=outer)
             descriptors.callback(os.close, app)
             root = os.fstat(app)
+        setup_check(stat.S_ISDIR(root.st_mode), SetupReason.APP_OPEN)
         setup_check(root.st_uid == uid, SetupReason.APP_OWNER)
         setup_check(root.st_dev == top.st_dev, SetupReason.APP_DEVICE)
-        setup_check(not stat.S_IMODE(root.st_mode) & 0o022, SetupReason.APP_WRITABLE)
+        setup_check(root.st_ino != top.st_ino, SetupReason.APP_ALIAS)
+        app_mode = stat.S_IMODE(root.st_mode)
+        app_target = app_mode & ~0o022
+        # Do not ask the kernel to change an exceptional writable directory
+        # mode; fchmod can otherwise drop unrelated special bits (e.g. SGID).
+        setup_check(app_mode == app_target or not app_mode & 0o7000, SetupReason.APP_SPECIAL_BITS)
 
         def check_parents():
             with setup_io(SetupReason.STAGING_BINDING):
@@ -536,17 +556,33 @@ def prepare_generated_root_inputs(work):
         check_parents()
         for leaf, _, fd, initial, _ in files:
             check_input_start(leaf, fd, initial, SetupReason.BEFORE_PAIR_BINDING)
+        if app_mode != app_target:
+            # The stock generator may retain write bits on this exact app
+            # directory. It is reachable here only through the private 0700
+            # runner staging directory. Do not chmod a path or its contents.
+            check_parents()
+            tighten_mode(app, app_target, SetupReason.APP_CHMOD_IO, SetupReason.APP_CHMOD_DENIED)
+            with setup_io(SetupReason.APP_AFTER_IDENTITY):
+                tightened = os.fstat(app)
+            setup_check(stat.S_ISDIR(tightened.st_mode) and entry_identity(tightened) == entry_identity(root),
+                        SetupReason.APP_AFTER_IDENTITY)
+            setup_check(stat.S_IMODE(tightened.st_mode) == app_target, SetupReason.APP_AFTER_MODE)
+            root = tightened
+            check_parents()
+            # Revalidate both pinned files after the boundary change before
+            # starting either file's own optional mode tightening.
+            for leaf, digest, fd, initial, _ in files:
+                observed = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.AFTER_APP_MODE)
+                setup_check(entry_stamp(observed) == entry_stamp(initial),
+                            SetupReason.BEFORE_CHMOD_BINDING, SetupPhase.AFTER_APP_MODE)
+            check_parents()
         checked = []
         for leaf, digest, fd, initial, target in files:
             check_parents()
             check_input_start(leaf, fd, initial, SetupReason.BEFORE_CHMOD_BINDING)
             needs_change = stat.S_IMODE(initial.st_mode) != target
             if needs_change:
-                with setup_io(SetupReason.CHMOD_IO):
-                    try:
-                        os.fchmod(fd, target)
-                    except PermissionError:
-                        raise SetupRefused(SetupReason.CHMOD_DENIED) from None
+                tighten_mode(fd, target, SetupReason.CHMOD_IO, SetupReason.CHMOD_DENIED)
             after = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.AFTER_MODE)
             setup_check(entry_identity(after) == entry_identity(initial), SetupReason.AFTER_IDENTITY)
             setup_check(stat.S_IMODE(after.st_mode) == target, SetupReason.AFTER_MODE)
