@@ -127,6 +127,70 @@ class StageRefused(ValueError):
         self.layout_detail = layout_detail
 
 
+class SetupPhase(Enum):
+    INITIAL = 'initial'
+    AFTER_MODE = 'after-mode'
+    FINAL = 'final'
+
+
+class SetupReason(Enum):
+    SCOPE = 'scope'
+    STAGING_OPEN = 'staging-open'
+    STAGING_OWNER = 'staging-owner'
+    STAGING_MODE = 'staging-mode'
+    APP_OPEN = 'app-open'
+    APP_OWNER = 'app-owner'
+    APP_DEVICE = 'app-device'
+    APP_WRITABLE = 'app-writable'
+    STAGING_BINDING = 'staging-binding'
+    APP_BINDING = 'app-binding'
+    INPUT_OPEN = 'input-open'
+    INPUT_STAT = 'input-stat'
+    INPUT_TYPE = 'input-type'
+    INPUT_OWNER = 'input-owner'
+    INPUT_DEVICE = 'input-device'
+    INPUT_LINKS = 'input-links'
+    INPUT_SIZE = 'input-size'
+    INPUT_OWNER_READ = 'input-owner-read'
+    INPUT_EXECUTE = 'input-execute'
+    INPUT_SPECIAL_BITS = 'input-special-bits'
+    INPUT_READ = 'input-read'
+    INPUT_LENGTH = 'input-length'
+    INPUT_DIGEST = 'input-digest'
+    INPUT_DESCRIPTOR = 'input-descriptor'
+    INPUT_BINDING = 'input-binding'
+    BEFORE_PAIR_BINDING = 'before-pair-binding'
+    BEFORE_CHMOD_BINDING = 'before-chmod-binding'
+    CHMOD_DENIED = 'chmod-denied'
+    CHMOD_IO = 'chmod-io'
+    AFTER_IDENTITY = 'after-identity'
+    AFTER_MODE = 'after-mode'
+    AFTER_NOOP_CHANGED = 'after-noop-changed'
+    FINAL_STAMP = 'final-stamp'
+
+
+class SetupRefused(StageRefused):
+    def __init__(self, reason: SetupReason, phase: SetupPhase | None = None):
+        super().__init__(Fault.ROOT_INPUT_SETUP)
+        self.reason = reason
+        self.phase = phase
+
+
+@contextmanager
+def setup_io(reason, phase=None):
+    try:
+        yield
+    except StageRefused:
+        raise
+    except EXPECTED_ERRORS:
+        raise SetupRefused(reason, phase) from None
+
+
+def setup_check(value, reason, phase=None):
+    if not value:
+        raise SetupRefused(reason, phase)
+
+
 @contextmanager
 def stage(code):
     try:
@@ -397,49 +461,72 @@ def entry_stamp(info):
     return entry_identity(info), info.st_mode, info.st_ctime_ns
 
 
-def verified_input(app, name, descriptor, uid, device, digest):
-    info = os.fstat(descriptor)
-    mode = stat.S_IMODE(info.st_mode)
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_dev == device
-            and info.st_nlink == 1 and 0 < info.st_size <= ROOT_SOURCE_LIMIT and bool(mode & 0o400)
-            and not mode & 0o7111, 'generated root file is not an owned regular review input')
-    with os.fdopen(descriptor, 'rb', closefd=False) as file:
+def verified_input(app, name, descriptor, uid, device, digest, phase):
+    with setup_io(SetupReason.INPUT_STAT, phase):
+        info = os.fstat(descriptor)
+        mode = stat.S_IMODE(info.st_mode)
+    setup_check(stat.S_ISREG(info.st_mode), SetupReason.INPUT_TYPE, phase)
+    setup_check(info.st_uid == uid, SetupReason.INPUT_OWNER, phase)
+    setup_check(info.st_dev == device, SetupReason.INPUT_DEVICE, phase)
+    setup_check(info.st_nlink == 1, SetupReason.INPUT_LINKS, phase)
+    setup_check(0 < info.st_size <= ROOT_SOURCE_LIMIT, SetupReason.INPUT_SIZE, phase)
+    setup_check(bool(mode & 0o400), SetupReason.INPUT_OWNER_READ, phase)
+    setup_check(not mode & 0o111, SetupReason.INPUT_EXECUTE, phase)
+    setup_check(not mode & 0o7000, SetupReason.INPUT_SPECIAL_BITS, phase)
+    with setup_io(SetupReason.INPUT_READ, phase), os.fdopen(descriptor, 'rb', closefd=False) as file:
         file.seek(0)
         raw = file.read(ROOT_SOURCE_LIMIT + 1)
     stamp = entry_stamp(info)
-    require(len(raw) == info.st_size and sha(raw) == digest
-            and entry_stamp(os.fstat(descriptor)) == stamp
-            and entry_stamp(os.stat(name, dir_fd=app, follow_symlinks=False)) == stamp,
-            'generated root file failed reviewed bytes or descriptor binding')
+    setup_check(len(raw) == info.st_size, SetupReason.INPUT_LENGTH, phase)
+    setup_check(sha(raw) == digest, SetupReason.INPUT_DIGEST, phase)
+    with setup_io(SetupReason.INPUT_DESCRIPTOR, phase):
+        setup_check(entry_stamp(os.fstat(descriptor)) == stamp, SetupReason.INPUT_DESCRIPTOR, phase)
+    with setup_io(SetupReason.INPUT_BINDING, phase):
+        setup_check(entry_stamp(os.stat(name, dir_fd=app, follow_symlinks=False)) == stamp,
+                    SetupReason.INPUT_BINDING, phase)
     return info
 
 
 def prepare_generated_root_inputs(work):
     """CI setup only; called after the hosted, private-workdir and idle-listener gates."""
     with stage(Fault.ROOT_INPUT_SETUP), ExitStack() as descriptors:
-        uid = os.geteuid()
-        require(uid != 0 and work.is_absolute() and work.resolve(strict=True) == work
-                and PINS.keys() == {'package.json', 'yarn.lock'}, 'unapproved generated input boundary')
-        outer = os.open(work, ROOT_SOURCE_DIR)
-        descriptors.callback(os.close, outer)
-        top = os.fstat(outer)
-        require(top.st_uid == uid and stat.S_IMODE(top.st_mode) == 0o700, 'fixture staging not owned and private')
-        app = os.open('app', ROOT_SOURCE_DIR, dir_fd=outer)
-        descriptors.callback(os.close, app)
-        root = os.fstat(app)
-        require(root.st_uid == uid and root.st_dev == top.st_dev
-                and not stat.S_IMODE(root.st_mode) & 0o022, 'generated app directory custody differs')
+        with setup_io(SetupReason.SCOPE):
+            uid = os.geteuid()
+            setup_check(uid != 0 and work.is_absolute() and work.resolve(strict=True) == work
+                        and PINS.keys() == {'package.json', 'yarn.lock'}, SetupReason.SCOPE)
+        with setup_io(SetupReason.STAGING_OPEN):
+            outer = os.open(work, ROOT_SOURCE_DIR)
+            descriptors.callback(os.close, outer)
+            top = os.fstat(outer)
+        setup_check(top.st_uid == uid, SetupReason.STAGING_OWNER)
+        setup_check(stat.S_IMODE(top.st_mode) == 0o700, SetupReason.STAGING_MODE)
+        with setup_io(SetupReason.APP_OPEN):
+            app = os.open('app', ROOT_SOURCE_DIR, dir_fd=outer)
+            descriptors.callback(os.close, app)
+            root = os.fstat(app)
+        setup_check(root.st_uid == uid, SetupReason.APP_OWNER)
+        setup_check(root.st_dev == top.st_dev, SetupReason.APP_DEVICE)
+        setup_check(not stat.S_IMODE(root.st_mode) & 0o022, SetupReason.APP_WRITABLE)
 
         def check_parents():
-            require(entry_stamp(os.fstat(outer)) == entry_stamp(os.stat(work, follow_symlinks=False)) == entry_stamp(top)
-                    and entry_stamp(os.fstat(app)) == entry_stamp(os.stat('app', dir_fd=outer, follow_symlinks=False))
-                    == entry_stamp(root), 'generated fixture directory binding changed')
+            with setup_io(SetupReason.STAGING_BINDING):
+                setup_check(entry_stamp(os.fstat(outer)) == entry_stamp(os.stat(work, follow_symlinks=False))
+                            == entry_stamp(top), SetupReason.STAGING_BINDING)
+            with setup_io(SetupReason.APP_BINDING):
+                setup_check(entry_stamp(os.fstat(app)) == entry_stamp(os.stat('app', dir_fd=outer, follow_symlinks=False))
+                            == entry_stamp(root), SetupReason.APP_BINDING)
+
+        def check_input_start(leaf, fd, initial, reason):
+            with setup_io(reason):
+                setup_check(entry_stamp(os.fstat(fd)) == entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False))
+                            == entry_stamp(initial), reason)
 
         files = []
         for leaf, digest in PINS.items():
-            fd = os.open(leaf, ROOT_SOURCE_FILE, dir_fd=app)
-            descriptors.callback(os.close, fd)
-            initial = verified_input(app, leaf, fd, uid, root.st_dev, digest)
+            with setup_io(SetupReason.INPUT_OPEN, SetupPhase.INITIAL):
+                fd = os.open(leaf, ROOT_SOURCE_FILE, dir_fd=app)
+                descriptors.callback(os.close, fd)
+            initial = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.INITIAL)
             target = stat.S_IMODE(initial.st_mode) & ~0o022
             files.append((leaf, digest, fd, initial, target))
 
@@ -448,24 +535,26 @@ def prepare_generated_root_inputs(work):
         # permissions. Already acceptable mode bits are left alone.
         check_parents()
         for leaf, _, fd, initial, _ in files:
-            require(entry_stamp(os.fstat(fd)) == entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False))
-                    == entry_stamp(initial), 'generated root file changed before mode tightening')
+            check_input_start(leaf, fd, initial, SetupReason.BEFORE_PAIR_BINDING)
         checked = []
         for leaf, digest, fd, initial, target in files:
             check_parents()
-            require(entry_stamp(os.fstat(fd)) == entry_stamp(os.stat(leaf, dir_fd=app, follow_symlinks=False))
-                    == entry_stamp(initial), 'generated root file changed before descriptor chmod')
+            check_input_start(leaf, fd, initial, SetupReason.BEFORE_CHMOD_BINDING)
             needs_change = stat.S_IMODE(initial.st_mode) != target
             if needs_change:
-                os.fchmod(fd, target)
-            after = verified_input(app, leaf, fd, uid, root.st_dev, digest)
-            require(entry_identity(after) == entry_identity(initial) and stat.S_IMODE(after.st_mode) == target
-                    and (needs_change or entry_stamp(after) == entry_stamp(initial)),
-                    'generated root pin metadata changed beyond the exact mode tightening')
+                with setup_io(SetupReason.CHMOD_IO):
+                    try:
+                        os.fchmod(fd, target)
+                    except PermissionError:
+                        raise SetupRefused(SetupReason.CHMOD_DENIED) from None
+            after = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.AFTER_MODE)
+            setup_check(entry_identity(after) == entry_identity(initial), SetupReason.AFTER_IDENTITY)
+            setup_check(stat.S_IMODE(after.st_mode) == target, SetupReason.AFTER_MODE)
+            setup_check(needs_change or entry_stamp(after) == entry_stamp(initial), SetupReason.AFTER_NOOP_CHANGED)
             checked.append((leaf, digest, fd, entry_stamp(after)))
         for leaf, digest, fd, expected in checked:
-            final = verified_input(app, leaf, fd, uid, root.st_dev, digest)
-            require(entry_stamp(final) == expected, 'generated root pin changed after private mode verification')
+            final = verified_input(app, leaf, fd, uid, root.st_dev, digest, SetupPhase.FINAL)
+            setup_check(entry_stamp(final) == expected, SetupReason.FINAL_STAMP)
         check_parents()
 
 
@@ -497,11 +586,14 @@ def main():
 
 def exit_code():
     detail = None
+    setup = None
     try:
         main()
     except StageRefused as error:
         code = error.code
         detail = error.layout_detail
+        if isinstance(error, SetupRefused):
+            setup = error
     except EXPECTED_ERRORS:
         code = Fault.INTERNAL
     else:
@@ -509,10 +601,14 @@ def exit_code():
     # Never interpolate child stderr, exception messages, counts, or paths.
     if not isinstance(code, Fault):
         code = Fault.INTERNAL
+    label = code.value
     if code is Fault.CLI_LAYOUT_REFUSAL and type(detail) is str and detail in LAYOUT_DETAILS:
-        label = code.value + ':' + detail
-    else:
-        label = code.value
+        label += ':' + detail
+    if (code is Fault.ROOT_INPUT_SETUP and setup is not None and type(setup.reason) is SetupReason
+            and (setup.phase is None or type(setup.phase) is SetupPhase)):
+        if setup.phase is not None:
+            label += ':' + setup.phase.value
+        label += ':' + setup.reason.value
     print('Installed npm witness: scoped native pre-listener proof refused [' + label + ']', file=sys.stderr)
     return 1
 

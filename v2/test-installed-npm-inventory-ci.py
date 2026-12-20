@@ -115,6 +115,19 @@ class Diagnostics(unittest.TestCase):
                 main()
             self.assertEqual(calls, [('idle',), ('setup', work), ('verify', work / 'app', work)])
 
+    def test_setup_diagnostics_allow_only_typed_phases_and_reasons(self):
+        for phase in (None,*witness.SetupPhase):
+            for reason in witness.SetupReason:
+                detail = reason.value if phase is None else phase.value + ':' + reason.value
+                def refuse():
+                    raise witness.SetupRefused(reason, phase) from OSError(CANARY)
+                with self.subTest(detail=detail):
+                    self.expect(refuse, witness.Fault.ROOT_INPUT_SETUP, detail)
+        for reason, phase in ((CANARY, None), (witness.SetupReason.INPUT_DIGEST, CANARY)):
+            def refuse_untyped():
+                raise witness.SetupRefused(reason, phase)
+            self.expect(refuse_untyped, witness.Fault.ROOT_INPUT_SETUP)
+
     def test_raw_os_error_and_nested_stage_never_appear(self):
         def nested():
             with witness.stage(witness.Fault.PRIVATE_OUTPUT_LIFECYCLE):
@@ -199,9 +212,9 @@ class GeneratedRootInputCustody(unittest.TestCase):
     def prepare(self):
         witness.prepare_generated_root_inputs(self.workspace)
 
-    def refuse_without_chmod(self):
+    def refuse_without_chmod(self, detail):
         with patch.object(witness.os, 'fchmod', wraps=os.fchmod) as chmod:
-            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, detail)
             chmod.assert_not_called()
 
     def test_each_root_input_tightens_only_unsafe_write_bits(self):
@@ -240,7 +253,7 @@ class GeneratedRootInputCustody(unittest.TestCase):
         first.chmod(0o664)
         before = self.stamp(first)
         second.write_bytes(second.read_bytes() + bytes([10]))
-        self.refuse_without_chmod()
+        self.refuse_without_chmod('initial:input-digest')
         self.assertEqual(self.stamp(first), before)
         self.assertEqual(witness.sha(first.read_bytes()), witness.PINS['package.json'])
 
@@ -252,7 +265,8 @@ class GeneratedRootInputCustody(unittest.TestCase):
         external = self.workspace / CANARY
         external.write_bytes(data)
         outside = self.stamp(external)
-        for shape in ('symlink', 'hardlink', 'fifo', 'directory'):
+        for shape, diagnostic in (('symlink', 'initial:input-open'), ('hardlink', 'initial:input-links'),
+                                  ('fifo', 'initial:input-type'), ('directory', 'initial:input-type')):
             with self.subTest(shape=shape):
                 second.unlink()
                 if shape == 'symlink':
@@ -263,7 +277,7 @@ class GeneratedRootInputCustody(unittest.TestCase):
                     os.mkfifo(second)
                 else:
                     second.mkdir()
-                self.refuse_without_chmod()
+                self.refuse_without_chmod(diagnostic)
                 self.assertEqual(self.stamp(first), initial)
                 if shape == 'directory':
                     second.rmdir()
@@ -289,11 +303,14 @@ class GeneratedRootInputCustody(unittest.TestCase):
             sample[field] = val
             return SimpleNamespace(**sample)
 
-        for field, changed in (('st_dev', expected.st_dev + 1), ('st_uid', expected.st_uid + 1)):
+        for field, changed, detail in (('st_dev', expected.st_dev + 1, 'initial:input-device'),
+                                       ('st_uid', expected.st_uid + 1, 'initial:input-owner')):
             with self.subTest(field=field), patch.object(witness.os, 'fstat', side_effect=lambda fd: fstat(fd, field, changed)):
-                self.refuse_without_chmod()
+                self.refuse_without_chmod(detail)
         second.chmod(0o744)
-        self.refuse_without_chmod()
+        self.refuse_without_chmod('initial:input-execute')
+        second.chmod(0o2644)
+        self.refuse_without_chmod('initial:input-special-bits')
         self.assertEqual(self.stamp(first), initial)
 
     def test_descriptor_chmod_cannot_modify_a_replacement_path(self):
@@ -310,7 +327,7 @@ class GeneratedRootInputCustody(unittest.TestCase):
             real_chmod(descriptor, mode)
 
         with patch.object(witness.os, 'fchmod', side_effect=replace_at_first_chmod) as chmod:
-            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'after-mode:input-binding')
             self.assertEqual(chmod.call_count, 1)
         self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o666)
         self.assertNotEqual(first.stat().st_ino, saved.stat().st_ino)
@@ -329,20 +346,49 @@ class GeneratedRootInputCustody(unittest.TestCase):
             real_chmod(descriptor, mode)
 
         with patch.object(witness.os, 'fchmod', side_effect=fail_second) as chmod:
-            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP)
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'chmod-denied')
             self.assertEqual(chmod.call_count, 2)
         self.assertEqual(self.modes(), {'package.json': 0o644, 'yarn.lock': 0o664})
         self.assertEqual(self.digest(), witness.PINS)
+
+    def test_chmod_is_reported_as_not_applied_before_any_success(self):
+        first = self.pins['package.json']
+        first.chmod(0o664)
+        before = self.stamp(first)
+        with patch.object(witness.os, 'fchmod', return_value=None) as chmod:
+            self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, 'after-mode')
+            self.assertEqual(chmod.call_count, 1)
+        self.assertEqual(self.stamp(first), before)
+
+    def test_post_mode_and_final_pin_drift_are_distinct(self):
+        first, second = self.pins.values()
+        saved = first.read_bytes()
+        real_chmod = os.fchmod
+        for trigger, detail in (('first', 'after-mode:input-digest'), ('second', 'final:input-digest')):
+            with self.subTest(trigger=trigger):
+                for pin in self.pins.values():
+                    pin.chmod(0o664)
+                watched = (first if trigger == 'first' else second).stat().st_ino
+
+                def inject(real_fd, mode):
+                    real_chmod(real_fd, mode)
+                    if os.fstat(real_fd).st_ino == watched:
+                        first.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+
+                with patch.object(witness.os, 'fchmod', side_effect=inject):
+                    self.expect(self.prepare, witness.Fault.ROOT_INPUT_SETUP, detail)
+                self.assertNotEqual(first.read_bytes(), saved)
+                first.write_bytes(saved)
 
     def test_application_directory_alias_or_writable_boundary_refuses(self):
         location = self.workspace / 'other-app'
         self.app.rename(location)
         self.app.symlink_to(location, target_is_directory=True)
-        self.refuse_without_chmod()
+        self.refuse_without_chmod('app-open')
         self.app.unlink()
         location.rename(self.app)
         self.app.chmod(0o770)
-        self.refuse_without_chmod()
+        self.refuse_without_chmod('app-writable')
 
 
 if __name__ == '__main__':
